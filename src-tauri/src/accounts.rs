@@ -44,6 +44,30 @@ pub fn delete_tokens(store: &dyn Store, user_id: i64) -> Result<()> {
     store.delete(&token_key(user_id))
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct ManagedAgentPat {
+    pub id: i64,
+    pub token: String,
+    pub origin: String,
+}
+
+fn agent_pat_key(user_id: i64) -> String {
+    format!("agent-pat-{user_id}")
+}
+
+pub fn load_agent_pat(store: &dyn Store, user_id: i64) -> Result<Option<ManagedAgentPat>> {
+    Ok(store.get(&agent_pat_key(user_id))?.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+pub fn save_agent_pat(store: &dyn Store, user_id: i64, pat: &ManagedAgentPat) -> Result<()> {
+    let value = serde_json::to_string(pat).map_err(|e| Error::Other(e.to_string()))?;
+    store.set(&agent_pat_key(user_id), &value)
+}
+
+pub fn delete_agent_pat(store: &dyn Store, user_id: i64) -> Result<()> {
+    store.delete(&agent_pat_key(user_id))
+}
+
 fn password_key(user_id: i64) -> String {
     format!("password.{user_id}")
 }

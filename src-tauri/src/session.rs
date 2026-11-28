@@ -16,11 +16,20 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::accounts::{self, AccountInfo, Accounts};
-use crate::api::{admin_origin, Client, Tokens, User, DEFAULT_ORIGIN};
+use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat};
+use crate::api::{admin_origin, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
 use crate::error::{Error, Result};
+use crate::mcp::READONLY_SCOPES;
 
 const DEVICE: &str = "device";
+const ASSISTANT_SOURCE: &str = "desktop_assistant";
+const ASSISTANT_NAME: &str = "Cloudborne Desktop · Built-in Assistant";
+
+fn is_readonly_assistant(token: &AgentToken) -> bool {
+    token.status == "active" && token.revoked_at.is_none() && token.source == ASSISTANT_SOURCE
+        && token.scopes.len() == READONLY_SCOPES.len()
+        && READONLY_SCOPES.iter().all(|scope| token.scopes.iter().any(|granted| granted == scope))
+}
 
 /// Named secrets: tokens, the account list and the device ID.
 pub trait Store: Send + Sync {
@@ -153,6 +162,8 @@ pub struct Session {
     pub client: Client,
     store: Box<dyn Store>,
     accounts: Mutex<Accounts>,
+    /// Serializes PAT provisioning with sign-in, sign-out and account removal.
+    assistant_pat: Mutex<()>,
     /// Pending 2FA login between the two login steps.
     pub pending_2fa: Mutex<Option<Pending2fa>>,
 }
@@ -166,6 +177,7 @@ impl Session {
         Ok(Self {
             client: Client::new(&origin, &admin, &device_id(store.as_ref()))?,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
+            assistant_pat: Mutex::new(()),
             store,
             pending_2fa: Mutex::new(None),
         })
@@ -193,6 +205,7 @@ impl Session {
     /// `remember` the password is kept for one-click sign-in later; without it
     /// any remembered one is forgotten.
     pub async fn add(&self, user: &User, t: Tokens, remember: Option<&str>) -> Result<()> {
+        let _guard = self.assistant_pat.lock().await;
         accounts::save_tokens(self.store.as_ref(), user.id, &t)?;
         let has = match remember {
             // Signing in worked either way; a password that failed to save is just not offered later.
@@ -283,6 +296,8 @@ impl Session {
     /// Signs an account out on the relay and forgets it. Removing the active
     /// account hands over to the next signed-in one; returns the new active id.
     pub async fn remove(&self, user_id: i64) -> Result<Option<i64>> {
+        let _guard = self.assistant_pat.lock().await;
+        let deleted_pat = self.clear_agent_pat(user_id).await;
         let gone = {
             let mut a = self.accounts.lock().await;
             let gone = a.remove(user_id);
@@ -294,6 +309,7 @@ impl Session {
         }
         accounts::delete_tokens(self.store.as_ref(), user_id)?;
         let _ = accounts::delete_password(self.store.as_ref(), user_id);
+        deleted_pat?;
         Ok(self.accounts.lock().await.active_signed_in())
     }
 
@@ -301,19 +317,79 @@ impl Session {
     /// its remembered password, if any) so it is one click to come back; the
     /// next signed-in account takes over. Returns the new active id.
     pub async fn logout(&self) -> Result<Option<i64>> {
-        let (id, tokens) = {
+        let _guard = self.assistant_pat.lock().await;
+        let Some(id) = self.accounts.lock().await.active else { return Ok(None) };
+        let deleted_pat = self.clear_agent_pat(id).await;
+        let tokens = {
             let mut a = self.accounts.lock().await;
-            let Some(id) = a.active else { return Ok(None) };
             let tokens = a.get(id).and_then(|x| x.tokens.clone());
             a.log_out(id);
             self.save_index(&a);
-            (id, tokens)
+            tokens
         };
         if let Some(t) = tokens {
             self.client.logout(t.refresh_token.as_deref()).await;
         }
         accounts::delete_tokens(self.store.as_ref(), id)?;
+        deleted_pat?;
         Ok(self.accounts.lock().await.active_signed_in())
+    }
+
+    pub async fn ensure_agent_pat(&self, user_id: i64) -> Result<Option<String>> {
+        let _guard = self.assistant_pat.lock().await;
+        match self.provision_agent_pat(user_id).await {
+            Ok(token) => Ok(Some(token)),
+            Err(Error::AgentTokensUnsupported) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn provision_agent_pat(&self, user_id: i64) -> Result<String> {
+        let c = &self.client;
+        let stored = accounts::load_agent_pat(self.store.as_ref(), user_id)?;
+        let existing = self.authed_as(user_id, |a| async move { c.agent_tokens_list(&a).await }).await?;
+        let cached = stored.filter(|pat| pat.origin == c.origin());
+        let old = cached.as_ref().and_then(|pat| existing.iter().find(|token| token.id == pat.id));
+        if let Some(pat) = cached.filter(|pat| !pat.token.is_empty() && old.is_some_and(is_readonly_assistant)) {
+            return Ok(pat.token);
+        }
+
+        let req = &CreateAgentTokenRequest {
+            name: ASSISTANT_NAME.into(),
+            scopes: READONLY_SCOPES.map(String::from).to_vec(),
+            expires_in_days: None,
+            allowed_ips: None,
+            source: Some(ASSISTANT_SOURCE.into()),
+        };
+        let created = self.authed_as(user_id, |a| async move { c.agent_token_create(&a, req).await }).await?;
+        let id = created.agent_token.id;
+        if created.token.is_empty() || !is_readonly_assistant(&created.agent_token) {
+            self.revoke_agent_pat(user_id, id).await;
+            return Err(Error::Api(crate::lang::tr("中转站未返回只读助手令牌", "The relay did not return a read-only assistant token").into()));
+        }
+        let pat = ManagedAgentPat { id, token: created.token, origin: c.origin().into() };
+        if let Err(error) = accounts::save_agent_pat(self.store.as_ref(), user_id, &pat) {
+            self.revoke_agent_pat(user_id, id).await;
+            return Err(error);
+        }
+        if let Some(old) = old.filter(|old| old.id != id && old.status == "active") {
+            self.revoke_agent_pat(user_id, old.id).await;
+        }
+        Ok(pat.token)
+    }
+
+    async fn revoke_agent_pat(&self, user_id: i64, id: i64) {
+        let c = &self.client;
+        let _ = self.authed_as(user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await;
+    }
+
+    async fn clear_agent_pat(&self, user_id: i64) -> Result<()> {
+        if let Ok(Some(pat)) = accounts::load_agent_pat(self.store.as_ref(), user_id) {
+            if pat.origin == self.client.origin() {
+                self.revoke_agent_pat(user_id, pat.id).await;
+            }
+        }
+        accounts::delete_agent_pat(self.store.as_ref(), user_id)
     }
 
     async fn access(&self, id: i64) -> Result<String> {
@@ -386,5 +462,126 @@ impl Session {
     {
         let id = self.active().await.ok_or(Error::Unauthorized)?;
         self.authed_as(id, f).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_relay::{ok, serve, token};
+    use serde_json::{json, Value};
+
+    fn session(path: &std::path::Path, origin: &str) -> Session {
+        Session {
+            client: Client::new(origin, origin, "test-device").unwrap(),
+            store: Box::new(FileStore::new(path.into())),
+            accounts: Mutex::new(Accounts::default()),
+            assistant_pat: Mutex::new(()),
+            pending_2fa: Mutex::new(None),
+        }
+    }
+
+    async fn sign_in(s: &Session, id: i64) {
+        let user = serde_json::from_value(json!({"id": id, "email": "user@example.com"})).unwrap();
+        let tokens = Tokens { access_token: format!("dummy-jwt-{id}"), refresh_token: Some("dummy-refresh".into()) };
+        s.add(&user, tokens, None).await.unwrap();
+    }
+
+    fn assistant_token(id: i64) -> Value {
+        let mut meta = token();
+        meta["id"] = json!(id);
+        meta["name"] = json!(ASSISTANT_NAME);
+        meta["source"] = json!(ASSISTANT_SOURCE);
+        meta["scopes"] = json!(READONLY_SCOPES);
+        meta
+    }
+
+    #[tokio::test]
+    async fn concurrent_turns_share_a_managed_readonly_pat_and_logout_revokes_it() {
+        let meta = assistant_token(7);
+        let (origin, seen) = serve(vec![
+            ok(json!([])), ok(json!({"token": "dummy-pat", "agent_token": meta})),
+            ok(json!([meta])), ok(json!({"id": 7, "revoked": true})), ok(Value::Null),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 3).await;
+        let (first, second) = tokio::join!(s.ensure_agent_pat(3), s.ensure_agent_pat(3));
+        assert_eq!(first.unwrap().as_deref(), Some("dummy-pat"));
+        assert_eq!(second.unwrap().as_deref(), Some("dummy-pat"));
+        let raw = s.store.get("agent-pat-3").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), json!({"id": 7, "token": "dummy-pat", "origin": origin}));
+        assert!(s.store.get(accounts::INDEX).unwrap().is_some_and(|v| !v.contains("dummy-pat")));
+        assert_eq!(s.logout().await.unwrap(), None);
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/user/agent-tokens?include_revoked=false "));
+        let body = requests[1].split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+            "name": ASSISTANT_NAME, "scopes": READONLY_SCOPES, "source": ASSISTANT_SOURCE
+        }));
+        assert!(requests[2].starts_with("GET /api/v1/user/agent-tokens?include_revoked=false "));
+        assert!(requests[3].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+        assert!(requests[4].starts_with("POST /api/v1/auth/logout "));
+    }
+
+    #[tokio::test]
+    async fn assistant_pat_recreates_on_origin_change_or_inactive_token() {
+        for old_origin in [Some("https://previous.example"), None] {
+            let mut revoked = assistant_token(7);
+            revoked["status"] = json!("revoked");
+            let (origin, seen) = serve(vec![
+                ok(json!([revoked])), ok(json!({"token": "dummy-new", "agent_token": assistant_token(8)})),
+            ]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let s = session(dir.path(), &origin);
+            sign_in(&s, 3).await;
+            let pat = ManagedAgentPat { id: 7, token: "dummy-old".into(), origin: old_origin.unwrap_or(&origin).into() };
+            accounts::save_agent_pat(s.store.as_ref(), 3, &pat).unwrap();
+            assert_eq!(s.ensure_agent_pat(3).await.unwrap().as_deref(), Some("dummy-new"));
+            let stored = accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().unwrap();
+            assert_eq!(stored.id, 8);
+            assert_eq!(stored.origin, origin);
+            assert_eq!(seen.await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_falls_back_when_list_or_create_is_unsupported() {
+        for list_supported in [false, true] {
+            let mut responses = vec![];
+            if list_supported {
+                responses.push(ok(json!([])));
+            }
+            responses.push(("404 Not Found", "404 page not found".into()));
+            let (origin, seen) = serve(responses).await;
+            let dir = tempfile::tempdir().unwrap();
+            let s = session(dir.path(), &origin);
+            sign_in(&s, 3).await;
+            assert!(s.ensure_agent_pat(3).await.unwrap().is_none());
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+            assert_eq!(seen.await.unwrap().len(), if list_supported { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_an_inactive_account_clears_its_pat_even_when_revoke_fails() {
+        let (origin, seen) = serve(vec![
+            ("503 Service Unavailable", r#"{"code":503,"message":"offline"}"#.into()), ok(Value::Null),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 3).await;
+        sign_in(&s, 4).await;
+        for id in [3, 4] {
+            let pat = ManagedAgentPat { id: id + 10, token: format!("dummy-pat-{id}"), origin: origin.clone() };
+            accounts::save_agent_pat(s.store.as_ref(), id, &pat).unwrap();
+        }
+        assert_eq!(s.remove(3).await.unwrap(), Some(4));
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 4).unwrap().is_some());
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/13 "));
+        assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-jwt-3")));
     }
 }

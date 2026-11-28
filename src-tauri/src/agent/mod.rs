@@ -85,6 +85,7 @@ fn codex_home(root: &Path) -> PathBuf {
 
 const PROVIDER: &str = "cloudborne";
 const KEY_ENV: &str = "CLOUDBORNE_AGENT_KEY";
+const PAT_ENV: &str = "CLOUDBORNE_AGENT_PAT";
 
 /// Our Codex home's config: the relay as the only provider, nothing that
 /// phones home or nags about updates. The model may ask the user questions
@@ -94,17 +95,17 @@ const KEY_ENV: &str = "CLOUDBORNE_AGENT_KEY";
 /// Codex trusts the folder it runs in and then layers `<folder>/.codex/config.toml`
 /// over this file. Run in the home folder, that is the user's own Codex config
 /// (their MCP servers, memories, features), so `work` is marked untrusted.
-fn write_config(home: &Path, origin: &str, work: &Path) -> Result<()> {
-    let base = format!("{}/v1", origin.trim_end_matches('/'));
+fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool) -> Result<()> {
+    let base = toml_string(&format!("{}/v1", origin.trim_end_matches('/')));
     let work = toml_string(&work.to_string_lossy());
-    let text = format!(
+    let mut text = format!(
         "model_provider = \"{PROVIDER}\"\n\
          check_for_update_on_startup = false\n\
          suppress_unstable_features_warning = true\n\
          \n\
          [model_providers.{PROVIDER}]\n\
          name = \"Cloudborne\"\n\
-         base_url = {base:?}\n\
+         base_url = {base}\n\
          wire_api = \"responses\"\n\
          env_key = \"{KEY_ENV}\"\n\
          \n\
@@ -118,9 +119,16 @@ fn write_config(home: &Path, origin: &str, work: &Path) -> Result<()> {
          default_mode_request_user_input = true\n\
          memories = false\n\
          \n\
+         [shell_environment_policy]\n\
+         exclude = [\"{PAT_ENV}\"]\n\
+         \n\
          [projects.{work}]\n\
          trust_level = \"untrusted\"\n"
     );
+    if has_cloudborne_mcp {
+        let endpoint = toml_string(&crate::mcp::url(origin));
+        text.push_str(&format!("\n[mcp_servers.cloudborne]\nurl = {endpoint}\nbearer_token_env_var = \"{PAT_ENV}\"\n"));
+    }
     crate::fsx::write_atomic(&home.join("config.toml"), &text)
 }
 
@@ -173,6 +181,7 @@ fn is_retry_notice(msg: &str) -> bool {
 pub struct Prepared {
     pub api_key: String,
     pub origin: String,
+    pub agent_pat: Option<String>,
 }
 
 /// Runs one turn to completion, streaming events to `ch` and recording the
@@ -268,7 +277,7 @@ async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>) -> Result<Pa
 /// piped stdio.
 fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Result<tokio::process::Command> {
     let home = codex_home(root);
-    write_config(&home, &prep.origin, work)?;
+    write_config(&home, &prep.origin, work, prep.agent_pat.is_some())?;
     let mut cmd = tokio::process::Command::new(bin);
     // A GUI app's PATH is minimal; give the agent the user's usual tool dirs,
     // plus the ripgrep that ships with the runtime.
@@ -286,6 +295,20 @@ fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Concurrent turns share the history directory. Keep this process's MCP
+    // selection even if another turn rewrites config.toml before it is read.
+    let endpoint = toml_string(&crate::mcp::url(&prep.origin));
+    let server = match &prep.agent_pat {
+        Some(pat) => {
+            cmd.env(PAT_ENV, pat);
+            format!("{{ url = {endpoint}, enabled = true, bearer_token_env_var = \"{PAT_ENV}\" }}")
+        }
+        None => {
+            cmd.env_remove(PAT_ENV);
+            format!("{{ url = {endpoint}, enabled = false }}")
+        }
+    };
+    cmd.arg("-c").arg(format!("mcp_servers.cloudborne={server}"));
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -339,7 +362,7 @@ async fn drive_exec(
         .arg("-c")
         .arg(format!(
             "developer_instructions={}",
-            toml_string(&instructions::text(&opts.lang, &work, &prep.origin))
+            toml_string(&instructions::text(&opts.lang, &work, &prep.origin, prep.agent_pat.is_some()))
         ));
     if let Some(thread) = &session.thread_id {
         cmd.arg("resume");
@@ -500,12 +523,44 @@ mod tests {
     #[test]
     fn config_keeps_the_users_own_codex_config_out() {
         let dir = tempfile::tempdir().unwrap();
-        write_config(dir.path(), "https://api.example.com/", Path::new("/Users/a \"b\"")).unwrap();
+        write_config(dir.path(), "https://api.example.com/", Path::new("/Users/a \"b\""), false).unwrap();
         let doc: toml_edit::DocumentMut = std::fs::read_to_string(dir.path().join("config.toml")).unwrap().parse().unwrap();
         assert_eq!(doc["model_providers"]["cloudborne"]["base_url"].as_str(), Some("https://api.example.com/v1"));
         assert_eq!(doc["projects"]["/Users/a \"b\""]["trust_level"].as_str(), Some("untrusted"));
         assert_eq!(doc["features"]["memories"].as_bool(), Some(false));
         assert_eq!(doc["features"]["default_mode_request_user_input"].as_bool(), Some(true));
+        assert!(doc.get("mcp_servers").is_none());
+    }
+
+    #[test]
+    fn codex_command_mounts_mcp_with_an_environment_reference_and_clears_it_on_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        let mut prep = Prepared {
+            api_key: "dummy-key".into(),
+            origin: "https://relay.example/".into(),
+            agent_pat: Some("dummy-pat".into()),
+        };
+        let cfg = codex_home(root).join("config.toml");
+        let cmd = codex_command(root, Path::new("codex"), &prep, &work).unwrap();
+        let env = cmd.as_std().get_envs().find(|(k, _)| *k == PAT_ENV).unwrap().1;
+        assert_eq!(env.and_then(|v| v.to_str()), Some("dummy-pat"));
+        assert!(cmd.as_std().get_args().all(|arg| !arg.to_string_lossy().contains("dummy-pat")));
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("dummy-pat"));
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let server = &doc["mcp_servers"]["cloudborne"];
+        assert_eq!(server["url"].as_str(), Some("https://relay.example/api/v1/mcp"));
+        assert_eq!(server["bearer_token_env_var"].as_str(), Some(PAT_ENV));
+        let exclude = doc["shell_environment_policy"]["exclude"].as_array().unwrap();
+        assert_eq!(exclude.get(0).and_then(toml_edit::Value::as_str), Some(PAT_ENV));
+
+        prep.agent_pat = None;
+        let cmd = codex_command(root, Path::new("codex"), &prep, &work).unwrap();
+        assert!(matches!(cmd.as_std().get_envs().find(|(k, _)| *k == PAT_ENV), Some((_, None))));
+        let doc: toml_edit::DocumentMut = std::fs::read_to_string(&cfg).unwrap().parse().unwrap();
+        assert!(doc.get("mcp_servers").is_none());
     }
 
     #[test]

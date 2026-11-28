@@ -23,9 +23,34 @@ fn tool_lines(home: &Path) -> String {
         .join("\n")
 }
 
-pub fn text(lang: &str, home: &Path, origin: &str) -> String {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertises_readonly_tools_only_when_cloudborne_mcp_is_mounted() {
+        let home = tempfile::tempdir().unwrap();
+        let with_mcp = text("en", home.path(), "https://relay.example", true);
+        let without_mcp = text("en", home.path(), "https://relay.example", false);
+        for detail in ["Read-only Cloudborne MCP", "channel health", "masked API keys"] {
+            assert!(with_mcp.contains(detail));
+            assert!(!without_mcp.contains(detail));
+        }
+        assert!(with_mcp.contains("Never print full API keys or tokens"));
+        assert!(without_mcp.contains("Never show an API key or token in full"));
+    }
+}
+
+pub fn text(lang: &str, home: &Path, origin: &str, has_cloudborne_mcp: bool) -> String {
     let reply = if lang.starts_with("zh") { "Simplified Chinese" } else { "English" };
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+    let mcp = if has_cloudborne_mcp {
+        "\nRead-only Cloudborne MCP tools can check account balance, groups and pricing, recent usage and errors, \
+channel health, billing history, and masked API keys. Use them alongside local config files to diagnose issues. \
+Never print full API keys or tokens in replies, command output, or logs.\n"
+    } else {
+        ""
+    };
     format!(
         "You are the assistant inside Cloudborne, a desktop app that connects AI coding tools to the \
 Cloudborne relay ({origin}). You run on the user's own computer with full access to it. The user \
@@ -51,7 +76,7 @@ ANTHROPIC_* take precedence and are a common cause of problems. Skills live in ~
 
 Current state:
 {tools}
-
+{mcp}
 Rules:
 - Look before you change anything, and find the actual cause before fixing.
 - Copy a file to `<name>.bak-<timestamp>` before editing it.

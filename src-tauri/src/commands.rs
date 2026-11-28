@@ -878,10 +878,10 @@ fn agent_candidates(groups: Vec<Group>, keys: &[ApiKey]) -> Vec<AgentCandidate> 
 /// GPT chat models. Video and image groups are OpenAI groups too but list
 /// none, so a group's list is read before the agent settles there; a key made
 /// in a group that turns out to have none is removed again.
-async fn agent_key(s: &Session) -> Result<(ApiKey, AgentModels)> {
+async fn agent_key(s: &Session, user_id: i64) -> Result<(ApiKey, AgentModels)> {
     let c = &s.client;
-    let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    let keys = s.authed(|a| async move { c.keys(&a).await }).await?;
+    let groups = s.authed_as(user_id, |a| async move { c.groups(&a).await }).await?;
+    let keys = s.authed_as(user_id, |a| async move { c.keys(&a).await }).await?;
     for AgentCandidate { group, own, other } in agent_candidates(groups, &keys) {
         if let Some(k) = own {
             let models = agent_model_list(c.models(&k.key).await?);
@@ -901,16 +901,16 @@ async fn agent_key(s: &Session) -> Result<(ApiKey, AgentModels)> {
             if models.models.is_empty() {
                 continue;
             }
-            let k = s.authed(|a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
+            let k = s.authed_as(user_id, |a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
             return Ok((k, models));
         }
-        let k = s.authed(|a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
+        let k = s.authed_as(user_id, |a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
         let models = agent_model_list(c.models(&k.key).await?);
         if !models.models.is_empty() {
             return Ok((k, models));
         }
         let id = k.id;
-        let _ = s.authed(|a| async move { c.delete_key(&a, id).await }).await;
+        let _ = s.authed_as(user_id, |a| async move { c.delete_key(&a, id).await }).await;
     }
     Err(agent::not_available())
 }
@@ -945,7 +945,8 @@ fn version_key(id: &str) -> Vec<u32> {
 
 #[tauri::command]
 pub async fn agent_models(s: State<'_, Session>) -> Result<AgentModels> {
-    Ok(agent_key(s.inner()).await?.1)
+    let user_id = s.active().await.ok_or(Error::Unauthorized)?;
+    Ok(agent_key(s.inner(), user_id).await?.1)
 }
 
 #[tauri::command]
@@ -989,15 +990,24 @@ pub async fn agent_send(
     channel: Channel<agent::Event>,
 ) -> Result<String> {
     let id = options.session.clone();
-    let key = match agent_key(s.inner()).await {
-        Ok((k, _)) => k,
+    let prepared = async {
+        let user_id = s.active().await.ok_or(Error::Unauthorized)?;
+        let user_id = if user_id == crate::accounts::UNKNOWN { s.profile(user_id).await?.id } else { user_id };
+        let (key, _) = agent_key(s.inner(), user_id).await?;
+        let agent_pat = s.ensure_agent_pat(user_id).await?;
+        if s.active().await != Some(user_id) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(agent::Prepared { api_key: key.key, origin: s.client.origin().to_string(), agent_pat })
+    }.await;
+    let prep = match prepared {
+        Ok(prep) => prep,
         Err(e) => {
             let kind = if matches!(e, Error::Unauthorized) { "auth" } else { agent::classify(&e.to_string()) };
             let _ = channel.send(agent::Event::Failed { kind, message: e.to_string() });
             return Ok(id);
         }
     };
-    let prep = agent::Prepared { api_key: key.key, origin: s.client.origin().to_string() };
     let runs = runs.inner().clone();
     tauri::async_runtime::spawn(async move {
         let ch = channel.clone();
