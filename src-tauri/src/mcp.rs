@@ -1,12 +1,14 @@
 //! Cloudborne MCP entries in the local Claude Code and Codex configs.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::api::{AgentToken, CreatedAgentToken};
 use crate::error::{Error, Result};
@@ -145,12 +147,25 @@ fn claude_entry(config: &Map<String, Value>) -> Option<&Value> {
 }
 
 fn is_claude_managed(entry: &Value, origin: &str, authorization_hash: &str) -> bool {
-    entry.get("type").and_then(Value::as_str) == Some("http")
+    entry.as_object().is_some_and(|entry| entry.len() == 3)
+        && entry.get("type").and_then(Value::as_str) == Some("http")
         && entry.get("url").and_then(Value::as_str) == Some(url(origin).as_str())
+        && entry.get("headers").and_then(Value::as_object).is_some_and(|headers| headers.len() == 1)
         && entry
             .pointer("/headers/Authorization")
             .and_then(Value::as_str)
             .is_some_and(|authorization| hash(authorization) == authorization_hash)
+}
+
+fn has_sensitive_keys(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            matches!(key.to_ascii_lowercase().as_str(), "headers" | "env" | "authorization" | "token" | "secret" | "key")
+                || has_sensitive_keys(value)
+        }),
+        Value::Array(array) => array.iter().any(has_sensitive_keys),
+        _ => false,
+    }
 }
 
 fn connect_claude(
@@ -183,6 +198,12 @@ fn connect_claude(
             config.contains_key("mcpServers"),
         ),
     };
+    if has_sensitive_keys(&previous) {
+        return Err(Error::Config(tr(
+            "Claude 的 cloudborne MCP 条目包含凭据配置，无法覆盖",
+            "The existing Claude cloudborne MCP entry contains credential settings and cannot be overwritten",
+        ).into()));
+    }
     let auth = format!("Bearer {token}");
     let entry = json!({"type": "http", "url": url(origin), "headers": {"Authorization": auth}});
     config
@@ -293,8 +314,26 @@ fn is_codex_managed(doc: &DocumentMut, origin: &str, authorization_hash: &str) -
             .is_some_and(|authorization| hash(authorization) == authorization_hash)
 }
 
+fn same_table(left: &Table, right: &Table) -> bool {
+    left.is_implicit() == right.is_implicit()
+        && left.is_dotted() == right.is_dotted()
+        && left.len() == right.len()
+        && left.iter().all(|(key, item)| {
+            right.get(key).is_some_and(|other| match (item, other) {
+                (Item::Table(left), Item::Table(right)) => same_table(left, right),
+                (Item::ArrayOfTables(left), Item::ArrayOfTables(right)) => {
+                    left.len() == right.len() && left.iter().zip(right.iter()).all(|(a, b)| same_table(a, b))
+                }
+                (Item::Value(left), Item::Value(right)) => {
+                    left.to_string().trim() == right.to_string().trim()
+                }
+                _ => false,
+            })
+        })
+}
+
 fn strip_codex(text: &str, mut block: Range<usize>, added_newline: bool) -> Result<String> {
-    let complete = codex_toml(text)?;
+    let mut complete = codex_toml(text)?;
     let marked = codex_toml(&text[block.clone()])?;
     if !codex_has_server(&complete) || !codex_has_server(&marked) {
         return Err(Error::Config(
@@ -306,10 +345,23 @@ fn strip_codex(text: &str, mut block: Range<usize>, added_newline: bool) -> Resu
     }
     let mut outside = text.to_owned();
     outside.replace_range(block, "");
-    if codex_has_server(&codex_toml(&outside)?) {
+    let conflict = || Error::Config(tr(
+        "移除 Cloudborne MCP 标记块会改变其他 Codex TOML 配置的归属",
+        "Removing the Cloudborne MCP block would change other Codex TOML settings or their table ownership",
+    ).into());
+    let stripped = codex_toml(&outside).map_err(|_| conflict())?;
+    if codex_has_server(&stripped) {
         return Err(Error::Config(
             "Codex Cloudborne MCP server is outside the marked block".into(),
         ));
+    }
+    let servers = complete.get_mut("mcp_servers").and_then(Item::as_table_mut).ok_or_else(conflict)?;
+    servers.remove(SERVER);
+    if servers.is_empty() && servers.is_implicit() {
+        complete.remove("mcp_servers");
+    }
+    if !same_table(complete.as_table(), stripped.as_table()) {
+        return Err(conflict());
     }
     Ok(outside)
 }
@@ -414,16 +466,52 @@ fn set_metadata(state: &mut state::State, tool: String, metadata: Option<McpMeta
     }
 }
 
+struct Snapshot(Option<String>);
+
+impl Snapshot {
+    fn read(path: &Path) -> Result<Self> {
+        let bytes = Self::read_bytes(path)?;
+        let text = bytes.map(String::from_utf8).transpose().map_err(|error| {
+            Error::io(path, std::io::Error::new(ErrorKind::InvalidData, error.utf8_error()))
+        })?;
+        Ok(Self(text))
+    }
+
+    fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(path, error)),
+        }
+    }
+
+    fn text(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        if Self::read_bytes(path)?.as_deref() != self.0.as_deref().map(str::as_bytes) {
+            return Err(Error::Config(tr(
+                "MCP 配置在操作期间被修改，请重试",
+                "MCP config changed during the operation. Please retry",
+            ).into()));
+        }
+        Ok(())
+    }
+}
+
 fn apply(
     home: &Path,
     tool: McpTool,
     mut state: state::State,
-    raw: &str,
+    snapshot: &Snapshot,
     new: &str,
     metadata: Option<McpMetadata>,
 ) -> Result<()> {
     let id = tool.id().to_owned();
-    if raw == new {
+    let path = tool.path(home);
+    snapshot.check(&path)?;
+    if snapshot.text() == new {
         set_metadata(&mut state, id, metadata);
         return state::save(home, &state);
     }
@@ -435,19 +523,14 @@ fn apply(
         next: metadata,
     });
     state::save(home, &state)?;
-    let changed = fsx::replace_verified(&tool.path(home), new, |landed| {
-        if landed != new {
-            return Err(Error::Config(
-                "MCP config changed during verification".into(),
-            ));
-        }
-        Ok(())
-    });
-    // If this bookkeeping write fails, the recovery record is still enough.
-    if let Ok(recovered) = load(home) {
-        let _ = state::save(home, &recovered);
+    let changed = fsx::backup(&path)
+        .and_then(|_| fsx::write_atomic_checked(&path, new, || snapshot.check(&path)));
+    if let Some(change) = state.pending_mcp.take().filter(|_| changed.is_ok()) {
+        set_metadata(&mut state, change.tool, change.next);
     }
-    changed.map(|_| ())
+    // A failed bookkeeping write can be recovered from the config fingerprint.
+    let _ = state::save(home, &state);
+    changed
 }
 
 fn is_connected(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Result<bool> {
@@ -506,11 +589,12 @@ pub fn connect(
 ) -> Result<McpToolStatus> {
     let _guard = state::lock_config()?;
     let state = load(home)?;
-    let raw = fsx::read_or_empty(&tool.path(home))?;
+    let snapshot = Snapshot::read(&tool.path(home))?;
+    let raw = snapshot.text();
     let previous = state.mcp.get(tool.id());
     let (new, restore) = match tool {
-        McpTool::Claude => connect_claude(&raw, origin, &created.token, previous)?,
-        McpTool::Codex => connect_codex(&raw, origin, &created.token, previous)?,
+        McpTool::Claude => connect_claude(raw, origin, &created.token, previous)?,
+        McpTool::Codex => connect_codex(raw, origin, &created.token, previous)?,
     };
     let token = &created.agent_token;
     let metadata = McpMetadata {
@@ -522,22 +606,23 @@ pub fn connect(
         restore,
     };
     let status = tool.status(home, true, Some(&metadata));
-    apply(home, tool, state, &raw, &new, Some(metadata))?;
+    apply(home, tool, state, &snapshot, &new, Some(metadata))?;
     Ok(status)
 }
 
 pub fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMetadata>)> {
     let _guard = state::lock_config()?;
     let state = load(home)?;
-    let raw = fsx::read_or_empty(&tool.path(home))?;
+    let snapshot = Snapshot::read(&tool.path(home))?;
+    let raw = snapshot.text();
     let metadata = state.mcp.get(tool.id());
     let new = match tool {
-        McpTool::Claude => disconnect_claude(&raw, metadata)?,
-        McpTool::Codex => disconnect_codex(&raw, metadata)?,
+        McpTool::Claude => disconnect_claude(raw, metadata)?,
+        McpTool::Codex => disconnect_codex(raw, metadata)?,
     };
     let removed = metadata.cloned();
     if removed.is_some() || new != raw {
-        apply(home, tool, state, &raw, &new, None)?;
+        apply(home, tool, state, &snapshot, &new, None)?;
     }
     Ok((tool.status(home, false, None), removed))
 }
@@ -709,6 +794,62 @@ mod tests {
         assert!(!raw.contains("dummy-first"));
         disconnect(home, tool).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn codex_disconnect_rejects_a_key_reparented_after_the_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Codex;
+        let path = tool.path(home);
+        let original = "[mcp_servers.other]\ncommand = \"example\"\n";
+        fsx::write_atomic(&path, original).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+        let edited = format!("{}timeout = 5\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &edited).unwrap();
+
+        let error = disconnect(home, tool).err().unwrap().to_string();
+        assert!(error.contains("table ownership") || error.contains("配置的归属"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+        assert_eq!(state::load(home).unwrap().mcp["codex"].token_id, 7);
+    }
+
+    #[test]
+    fn claude_never_snapshots_credentials_from_an_unmanaged_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let path = tool.path(home);
+        for key in ["Headers", "eNv", "Authorization", "TOKEN", "Secret", "KEY"] {
+            let raw = json!({"mcpServers":{"cloudborne":{"nested":[{(key):"dummy-sensitive"}]}}}).to_string();
+            fs::write(&path, &raw).unwrap();
+            let error = connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).err().unwrap().to_string();
+            assert!(error.contains("credential settings") || error.contains("凭据配置"), "{error}");
+            assert!(!error.contains("dummy-sensitive"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert!(!state::path(home).exists());
+        }
+    }
+
+    #[test]
+    fn stale_snapshot_leaves_external_config_and_metadata_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let path = tool.path(home);
+        let absent = Snapshot::read(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(absent.check(&path).is_err());
+
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+        let snapshot = Snapshot::read(&path).unwrap();
+        let original = fs::read_to_string(state::path(home)).unwrap();
+        fs::write(&path, b"external edit").unwrap();
+        let error = apply(home, tool, load(home).unwrap(), &snapshot, "{}", None).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("Please retry") || error.contains("请重试"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"external edit");
+        assert_eq!(fs::read_to_string(state::path(home)).unwrap(), original);
     }
 
     #[test]

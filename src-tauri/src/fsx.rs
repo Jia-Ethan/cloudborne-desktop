@@ -29,6 +29,14 @@ pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
 /// Writes through a sibling temp file and renames it over `path`, so readers
 /// never observe a half-written config. Keeps the original file's permissions.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    write_atomic_checked(path, contents, || Ok(()))
+}
+
+pub fn write_atomic_checked(
+    path: &Path,
+    contents: &str,
+    before_rename: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::Config(format!("no parent dir: {}", path.display())))?;
@@ -50,6 +58,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
         }
         file.sync_all().map_err(|e| Error::io(&tmp, e))?;
         drop(file);
+        before_rename()?;
         fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
     })();
     if result.is_err() {
