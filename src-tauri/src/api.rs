@@ -79,6 +79,76 @@ pub struct ApiKey {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToken {
+    pub id: i64,
+    pub name: String,
+    pub token_prefix: String,
+    pub scopes: Vec<String>,
+    pub allowed_ips: Vec<String>,
+    pub source: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub last_used_ip: String,
+    pub last_used_ua: String,
+    pub revoked_at: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CreateAgentTokenRequest {
+    pub name: String,
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_days: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CreatedAgentToken {
+    pub token: String,
+    pub agent_token: AgentToken,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateAgentTokenRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentTokenAuditLog {
+    pub id: i64,
+    pub created_at: String,
+    pub action: String,
+    pub method: String,
+    pub path: String,
+    pub status_code: i64,
+    pub latency_ms: i64,
+    pub client_ip: String,
+    pub user_agent: String,
+    pub extra: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentTokenAuditLogPage {
+    pub items: Vec<AgentTokenAuditLog>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+const AGENT_TOKENS_PATH: &str = "/api/v1/user/agent-tokens";
+
 /// Days of spend shown per key; matches the web console.
 pub const KEY_COST_DAYS: u32 = 7;
 
@@ -227,7 +297,15 @@ impl Client {
     /// Sends an authenticated request. Any 401 (expired, revoked, missing
     /// token) means the access token is no longer good.
     async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
-        match self.send_raw(req).await {
+        self.send_authenticated(req, false).await
+    }
+
+    async fn send_authenticated<T: DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+        agent_tokens_collection: bool,
+    ) -> Result<T> {
+        match self.send_raw(req, agent_tokens_collection).await {
             Err(Unauth401(_)) => Err(Error::Unauthorized),
             Err(Other(e)) => Err(e),
             Ok(v) => Ok(v),
@@ -237,7 +315,7 @@ impl Client {
     /// Sends a login-type request, where a 401 carries a message for the user
     /// (wrong password, bad 2FA code) rather than meaning "session expired".
     async fn send_public<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
-        match self.send_raw(req).await {
+        match self.send_raw(req, false).await {
             Err(Unauth401(Some(env))) => Err(Error::Api(friendly(&env))),
             Err(Unauth401(None)) => Err(Error::Api(bad_credentials().into())),
             Err(Other(e)) => Err(e),
@@ -245,9 +323,16 @@ impl Client {
         }
     }
 
-    async fn send_raw<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> std::result::Result<T, RawErr> {
+    async fn send_raw<T: DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+        agent_tokens_collection: bool,
+    ) -> std::result::Result<T, RawErr> {
         let resp = req.send().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let status = resp.status();
+        if agent_tokens_collection && matches!(status.as_u16(), 404 | 405 | 501) {
+            return Err(Other(Error::AgentTokensUnsupported));
+        }
         let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let parsed = serde_json::from_str::<Envelope>(&body);
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -457,6 +542,42 @@ impl Client {
         self.key_page(access).await
     }
 
+    pub async fn agent_tokens_list(&self, access: &str) -> Result<Vec<AgentToken>> {
+        let req = self.http.get(self.url(AGENT_TOKENS_PATH))
+            .query(&[("include_revoked", false)])
+            .bearer_auth(access);
+        self.send_authenticated(req, true).await
+    }
+
+    pub async fn agent_token_create(&self, access: &str, req: &CreateAgentTokenRequest) -> Result<CreatedAgentToken> {
+        let req = self.http.post(self.url(AGENT_TOKENS_PATH)).bearer_auth(access).json(req);
+        self.send_authenticated(req, true).await
+    }
+
+    pub async fn agent_token_update(&self, access: &str, id: i64, req: &UpdateAgentTokenRequest) -> Result<AgentToken> {
+        self.send(self.http.patch(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access).json(req)).await
+    }
+
+    pub async fn agent_token_revoke(&self, access: &str, id: i64) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Revoked {
+            id: i64,
+            revoked: bool,
+        }
+        let result: Revoked = self.send(self.http.delete(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access)).await?;
+        if result.id != id || !result.revoked {
+            return Err(Error::Api(tr("中转站未确认令牌已撤销", "The relay did not confirm token revocation").into()));
+        }
+        Ok(())
+    }
+
+    pub async fn agent_token_audit_logs(&self, access: &str, id: i64, page: i64, page_size: i64) -> Result<AgentTokenAuditLogPage> {
+        let req = self.http.get(self.url(&format!("{AGENT_TOKENS_PATH}/{id}/audit-logs")))
+            .query(&[("page", page), ("page_size", page_size)])
+            .bearer_auth(access);
+        self.send(req).await
+    }
+
     /// Every key with all the fields the relay sends, for the keys page.
     pub async fn keys_full(&self, access: &str) -> Result<Vec<serde_json::Map<String, Value>>> {
         self.key_page(access).await
@@ -580,8 +701,116 @@ pub fn parse_model_ids(v: &Value) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_relay {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    pub async fn serve(responses: Vec<(&'static str, String)>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut seen = vec![];
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![];
+                loop {
+                    assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                        let content_length = headers.lines().filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .map_or(0, |(_, size)| size.trim().parse::<usize>().unwrap());
+                        if bytes.len() >= end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                seen.push(String::from_utf8(bytes).unwrap());
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (origin, task)
+    }
+
+    pub fn ok(data: Value) -> (&'static str, String) {
+        ("200 OK", json!({"code": 0, "message": "success", "data": data}).to_string())
+    }
+
+    pub fn token() -> Value {
+        json!({
+            "id": 7, "name": "Example", "token_prefix": "pat-test", "scopes": ["profile:read"],
+            "allowed_ips": [], "source": "desktop_local_mcp", "expires_at": null,
+            "last_used_at": null, "last_used_ip": "", "last_used_ua": "", "revoked_at": null,
+            "status": "active", "created_at": "2026-11-28T12:00:00Z", "updated_at": "2026-11-28T12:00:00Z"
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_token_requests_and_responses_match_the_relay_contract() {
+        let token = test_relay::token();
+        let audit = json!({"items": [{"id": 9, "created_at": "2026-11-28T12:00:00Z", "action": "list",
+            "method": "GET", "path": "/api/v1/mcp", "status_code": 200, "latency_ms": 4,
+            "client_ip": "127.0.0.1", "user_agent": "test", "extra": {"result": "ok"}}],
+            "total": 1, "page": 2, "page_size": 10});
+        let created = json!({"token": "dummy-pat", "agent_token": token});
+        let (origin, seen) = test_relay::serve(vec![
+            test_relay::ok(json!([token])), test_relay::ok(created.clone()), test_relay::ok(token.clone()),
+            test_relay::ok(json!({"id": 7, "revoked": true})), test_relay::ok(audit.clone()),
+        ]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        let create = json!({"name": "Example", "scopes": ["profile:read"], "expires_in_days": 7,
+            "allowed_ips": ["127.0.0.1"], "source": "desktop_local_mcp"});
+        let patch = json!({"allowed_ips": [], "scopes": ["keys:read"]});
+        let list = c.agent_tokens_list("test-jwt").await.unwrap();
+        assert_eq!(serde_json::to_value(list).unwrap(), json!([token]));
+        let result = c.agent_token_create("test-jwt", &serde_json::from_value(create.clone()).unwrap()).await.unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), created);
+        let result = c.agent_token_update("test-jwt", 7, &serde_json::from_value(patch.clone()).unwrap()).await.unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), token);
+        c.agent_token_revoke("test-jwt", 7).await.unwrap();
+        let result = c.agent_token_audit_logs("test-jwt", 7, 2, 10).await.unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), audit);
+
+        let seen = seen.await.unwrap();
+        for (request, line) in seen.iter().zip([
+            "GET /api/v1/user/agent-tokens?include_revoked=false HTTP/1.1",
+            "POST /api/v1/user/agent-tokens HTTP/1.1",
+            "PATCH /api/v1/user/agent-tokens/7 HTTP/1.1",
+            "DELETE /api/v1/user/agent-tokens/7 HTTP/1.1",
+            "GET /api/v1/user/agent-tokens/7/audit-logs?page=2&page_size=10 HTTP/1.1",
+        ]) {
+            assert_eq!(request.lines().next(), Some(line));
+            assert!(request.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-jwt")));
+        }
+        for (index, expected) in [(1, create), (2, patch)] {
+            let body = seen[index].split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn agent_token_create_accepts_null_expiry_and_omitted_options() {
+        let req: CreateAgentTokenRequest = serde_json::from_value(json!({
+            "name": "Example", "scopes": ["keys:read"], "expires_in_days": null
+        })).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), json!({"name": "Example", "scopes": ["keys:read"]}));
+    }
+
+    #[tokio::test]
+    async fn agent_token_collection_reports_an_unsupported_relay() {
+        let (origin, _) = test_relay::serve(vec![("404 Not Found", "404 page not found".into())]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        assert!(matches!(c.agent_tokens_list("test-jwt").await, Err(Error::AgentTokensUnsupported)));
+    }
 
     // Must match desktopDeviceID in the relay's internal/service/session_binding.go.
     #[test]

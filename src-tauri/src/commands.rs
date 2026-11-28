@@ -9,6 +9,7 @@ use crate::agent;
 use crate::ddz;
 
 use crate::api::{ApiKey, Group, LoginOutcome, Method, UsageKind, User};
+use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::error::{Error, Result};
 use crate::install::{self, InstallStarted};
 use crate::lang::tr;
@@ -119,6 +120,45 @@ pub async fn account_add_begin(s: State<'_, Session>) -> Result<Vec<AccountInfo>
 pub async fn account_remove(s: State<'_, Session>, user_id: i64) -> Result<Option<User>> {
     s.remove(user_id).await?;
     me(s).await
+}
+
+#[tauri::command]
+pub async fn agent_tokens_list(s: State<'_, Session>) -> Result<Vec<AgentToken>> {
+    let c = &s.client;
+    s.authed(|a| async move { c.agent_tokens_list(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn agent_token_create(s: State<'_, Session>, req: CreateAgentTokenRequest) -> Result<CreatedAgentToken> {
+    let c = &s.client;
+    let req = &req;
+    s.authed(|a| async move { c.agent_token_create(&a, req).await }).await
+}
+
+#[tauri::command]
+pub async fn agent_token_update(s: State<'_, Session>, id: i64, req: UpdateAgentTokenRequest) -> Result<AgentToken> {
+    let c = &s.client;
+    let req = &req;
+    s.authed(|a| async move { c.agent_token_update(&a, id, req).await }).await
+}
+
+#[tauri::command]
+pub async fn agent_token_revoke(s: State<'_, Session>, id: i64) -> Result<()> {
+    let c = &s.client;
+    s.authed(|a| async move { c.agent_token_revoke(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn agent_token_audit_logs(
+    s: State<'_, Session>,
+    id: i64,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> Result<AgentTokenAuditLogPage> {
+    let c = &s.client;
+    s.authed(|a| async move {
+        c.agent_token_audit_logs(&a, id, page.unwrap_or(1), page_size.unwrap_or(20)).await
+    }).await
 }
 
 #[derive(Serialize)]
