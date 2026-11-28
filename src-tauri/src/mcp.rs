@@ -10,16 +10,18 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, Table};
 
-use crate::api::{AgentToken, CreatedAgentToken};
+use crate::api::{AgentToken, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::error::{Error, Result};
 use crate::fsx;
 use crate::lang::tr;
-use crate::state::{self, McpChange, McpMetadata, McpRestore};
+use crate::session::Session;
+use crate::state::{self, McpChange, McpExpiry, McpMetadata, McpRestore};
 use crate::tools::{self, detect, ToolId};
 
 const SERVER: &str = "cloudborne";
 const BEGIN: &str = "# >>> cloudborne-mcp";
 const END: &str = "# <<< cloudborne-mcp";
+static MCP_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const READONLY_SCOPES: [&str; 5] = [
     "profile:read",
     "pricing:read",
@@ -119,6 +121,16 @@ pub struct McpToolStatus {
 pub struct McpConnectResult {
     pub tool: McpToolStatus,
     pub token: AgentToken,
+    pub previous_token_revoked: Option<bool>,
+    pub warning: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct McpDisconnectResult {
+    pub tool: McpToolStatus,
+    pub token_revoked: bool,
+    pub revoke_error: Option<String>,
+    pub unrevoked_token_id: Option<i64>,
 }
 
 fn hash(text: &str) -> String {
@@ -580,16 +592,34 @@ pub fn statuses(home: &Path) -> Result<Vec<McpToolStatus>> {
         .collect()
 }
 
-pub fn connect(
+fn can_patch(previous: &McpMetadata, scopes: &[String], expires_in_days: Option<i32>) -> bool {
+    let subset = scopes.iter().all(|scope| previous.scopes.contains(scope));
+    let same_expiry = previous.expiry.as_ref().is_some_and(|expiry| expiry.requested_days == expires_in_days);
+    let narrowing = READONLY_SCOPES.iter().all(|scope| scopes.iter().any(|requested| requested == scope))
+        && scopes.len() == READONLY_SCOPES.len()
+        && previous.scopes.iter().any(|scope| scope == "keys:write" || scope == "settings:write");
+    subset && (same_expiry || narrowing)
+}
+
+fn confirms_patch(token: &AgentToken, id: i64, scopes: &[String]) -> bool {
+    token.id == id
+        && token.status == "active"
+        && token.revoked_at.is_none()
+        && token.scopes.len() == scopes.len()
+        && scopes.iter().all(|scope| token.scopes.contains(scope))
+}
+
+fn install(
     home: &Path,
     tool: McpTool,
     user_id: i64,
     origin: &str,
+    snapshot: &Snapshot,
+    expires_in_days: Option<i32>,
     created: &CreatedAgentToken,
 ) -> Result<McpToolStatus> {
     let _guard = state::lock_config()?;
     let state = load(home)?;
-    let snapshot = Snapshot::read(&tool.path(home))?;
     let raw = snapshot.text();
     let previous = state.mcp.get(tool.id());
     let (new, restore) = match tool {
@@ -603,14 +633,148 @@ pub fn connect(
         scopes: token.scopes.clone(),
         user_id,
         origin: origin.trim_end_matches('/').into(),
+        expiry: Some(McpExpiry { requested_days: expires_in_days }),
         restore,
     };
     let status = tool.status(home, true, Some(&metadata));
-    apply(home, tool, state, &snapshot, &new, Some(metadata))?;
+    apply(home, tool, state, snapshot, &new, Some(metadata))?;
     Ok(status)
 }
 
-pub fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMetadata>)> {
+pub async fn connect_tool(
+    session: &Session,
+    home: &Path,
+    tool: McpTool,
+    preset: &str,
+    expires_in_days: Option<i32>,
+) -> Result<McpConnectResult> {
+    let req = &CreateAgentTokenRequest {
+        name: format!("Cloudborne Desktop · {} MCP", tool.name()),
+        scopes: preset_scopes(preset)?,
+        expires_in_days,
+        allowed_ips: None,
+        source: Some("desktop_local_mcp".into()),
+    };
+    let _operation = MCP_OPERATION.lock().await;
+    let (snapshot, previous, connected) = {
+        let _guard = state::lock_config()?;
+        let snapshot = Snapshot::read(&tool.path(home))?;
+        let state = load(home)?;
+        let connected = is_connected(tool, snapshot.text(), state.mcp.get(tool.id()))?;
+        (snapshot, state.mcp.get(tool.id()).cloned(), connected)
+    };
+    let user_id = session.active_identified().await?;
+    let client = &session.client;
+    let origin = client.origin();
+    let same_owner = previous.as_ref().filter(|meta| meta.user_id == user_id && meta.origin == origin);
+    if let Some(meta) = same_owner.filter(|meta| connected && can_patch(meta, &req.scopes, expires_in_days)) {
+        let id = meta.token_id;
+        let patch = &UpdateAgentTokenRequest { name: None, allowed_ips: None, scopes: Some(req.scopes.clone()) };
+        if let Ok(token) = session.authed_as(user_id, |a| async move { client.agent_token_update(&a, id, patch).await }).await {
+            if confirms_patch(&token, id, &req.scopes) {
+                let still_active = session.active().await == Some(user_id);
+                let _guard = state::lock_config()?;
+                let mut state = load(home)?;
+                let mut meta = meta.clone();
+                meta.scopes.clone_from(&token.scopes);
+                meta.token_prefix.clone_from(&token.token_prefix);
+                let status = tool.status(home, true, Some(&meta));
+                set_metadata(&mut state, tool.id().into(), Some(meta));
+                state::save(home, &state)?;
+                snapshot.check(&tool.path(home))?;
+                if !still_active {
+                    return Err(Error::Unauthorized);
+                }
+                return Ok(McpConnectResult { tool: status, token, previous_token_revoked: None, warning: None });
+            }
+        }
+    }
+
+    snapshot.check(&tool.path(home))?;
+    if session.active().await != Some(user_id) {
+        return Err(Error::Unauthorized);
+    }
+    let created = session.authed_as(user_id, |a| async move { client.agent_token_create(&a, req).await }).await?;
+    let installed = if session.active().await == Some(user_id) {
+        install(home, tool, user_id, origin, &snapshot, expires_in_days, &created)
+    } else {
+        Err(Error::Unauthorized)
+    };
+    let status = match installed {
+        Ok(status) => status,
+        Err(error) => {
+            let id = created.agent_token.id;
+            if let Err(revoke_error) = revoke_token(session, user_id, id).await {
+                return Err(Error::Other(format!("{error}. {}", revoke_warning(id, &revoke_error))));
+            }
+            return Err(error);
+        }
+    };
+    let (previous_token_revoked, warning) = match previous {
+        Some(meta) if meta.token_id != created.agent_token.id || meta.user_id != user_id || meta.origin != origin => {
+            match revoke_previous(session, Some(user_id), &meta).await {
+                Ok(()) => (Some(true), None),
+                Err(error) => (Some(false), Some(error)),
+            }
+        }
+        _ => (None, None),
+    };
+    Ok(McpConnectResult { tool: status, token: created.agent_token, previous_token_revoked, warning })
+}
+
+async fn revoke_token(session: &Session, user_id: i64, id: i64) -> Result<()> {
+    let client = &session.client;
+    session.authed_as(user_id, |a| async move { client.agent_token_revoke(&a, id).await }).await
+}
+
+fn revoke_warning(id: i64, error: &Error) -> String {
+    let reason = match error {
+        Error::Unauthorized => tr("账号未登录", "Account is signed out"),
+        Error::Network(_) => tr("网络错误", "Network error"),
+        _ => tr("中转站未确认撤销", "The relay did not confirm revocation"),
+    };
+    crate::tr_fmt!("令牌 {id} 未确认撤销（{reason}）", "Token {id} was not confirmed revoked ({reason})")
+}
+
+async fn revoke_previous(
+    session: &Session,
+    user_id: Option<i64>,
+    meta: &McpMetadata,
+) -> std::result::Result<(), String> {
+    if user_id != Some(meta.user_id) || meta.origin != session.client.origin() {
+        let id = meta.token_id;
+        return Err(crate::tr_fmt!(
+            "令牌 {id} 属于其他账号或中转站，无法撤销",
+            "Token {id} belongs to a different account or relay and could not be revoked"
+        ));
+    }
+    revoke_token(session, meta.user_id, meta.token_id).await.map_err(|error| revoke_warning(meta.token_id, &error))
+}
+
+pub async fn disconnect_tool(
+    session: &Session,
+    home: &Path,
+    tool: McpTool,
+    should_revoke: bool,
+) -> Result<McpDisconnectResult> {
+    let _operation = MCP_OPERATION.lock().await;
+    let (tool, removed) = disconnect(home, tool)?;
+    let mut result = McpDisconnectResult { tool, token_revoked: false, revoke_error: None, unrevoked_token_id: None };
+    if let Some(meta) = removed.filter(|_| should_revoke) {
+        match revoke_previous(session, session.active_identified().await.ok(), &meta).await {
+            Ok(()) => result.token_revoked = true,
+            Err(error) => {
+                result.revoke_error = Some(error);
+                result.unrevoked_token_id = Some(meta.token_id);
+            }
+        }
+    } else if should_revoke {
+        result.revoke_error = Some(tr("没有记录可撤销的令牌", "No tracked token to revoke").into());
+    }
+    Ok(result)
+}
+
+fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMetadata>)> {
     let _guard = state::lock_config()?;
     let state = load(home)?;
     let snapshot = Snapshot::read(&tool.path(home))?;
@@ -636,10 +800,132 @@ mod tests {
 
     const ORIGIN: &str = "https://relay.example";
 
+    fn connect(home: &Path, tool: McpTool, user_id: i64, origin: &str, created: &CreatedAgentToken) -> Result<McpToolStatus> {
+        let snapshot = Snapshot::read(&tool.path(home))?;
+        install(home, tool, user_id, origin, &snapshot, None, created)
+    }
+
     fn created(id: i64, token: &str) -> CreatedAgentToken {
         let mut meta = test_relay::token();
         meta["id"] = json!(id);
         serde_json::from_value(json!({"token": token, "agent_token": meta})).unwrap()
+    }
+
+    fn relay_token(id: i64, preset: &str) -> Value {
+        let mut token = test_relay::token();
+        token["id"] = json!(id);
+        token["scopes"] = json!(preset_scopes(preset).unwrap());
+        token
+    }
+
+    #[tokio::test]
+    async fn reconnect_narrows_in_place_and_persists_scopes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let wide = relay_token(7, "key_manager");
+        let narrow = relay_token(7, "readonly");
+        let (origin, relay) = test_relay::serve(vec![
+            test_relay::ok(json!({"token": "dummy-pat", "agent_token": wide})),
+            test_relay::ok(narrow.clone()),
+            test_relay::ok(narrow),
+        ]).await;
+        let session = crate::session::tests::session(home, &origin);
+        crate::session::tests::sign_in(&session, 3).await;
+        connect_tool(&session, home, tool, "key_manager", Some(30)).await.unwrap();
+        let original = fs::read(tool.path(home)).unwrap();
+        for days in [None, Some(30)] {
+            let result = connect_tool(&session, home, tool, "readonly", days).await.unwrap();
+            assert_eq!(result.token.id, 7);
+            assert_eq!(result.previous_token_revoked, None);
+            assert!(result.warning.is_none());
+            assert_eq!(fs::read(tool.path(home)).unwrap(), original);
+            assert_eq!(state::load(home).unwrap().mcp["claude"].scopes, READONLY_SCOPES);
+        }
+        let requests = relay.await.unwrap();
+        assert!(requests[0].starts_with("POST /api/v1/user/agent-tokens "));
+        for patch in &requests[1..] {
+            assert!(patch.starts_with("PATCH /api/v1/user/agent-tokens/7 "));
+            let body: Value = serde_json::from_str(patch.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body, json!({"scopes": READONLY_SCOPES}));
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_rotates_on_expiry_change_or_failed_patch_and_reports_revoke() {
+        for (days, patch, revoke_ok) in [(Some(60), false, false), (Some(30), true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let tool = McpTool::Claude;
+            let mut responses = vec![test_relay::ok(json!({"token": "dummy-old", "agent_token": relay_token(7, "readonly")}))];
+            if patch {
+                responses.push(("404 Not Found", "{}".into()));
+            }
+            responses.push(test_relay::ok(json!({"token": "dummy-new", "agent_token": relay_token(8, "readonly")})));
+            responses.push(test_relay::ok(json!({"id": 7, "revoked": revoke_ok})));
+            let (origin, relay) = test_relay::serve(responses).await;
+            let session = crate::session::tests::session(home, &origin);
+            crate::session::tests::sign_in(&session, 3).await;
+            connect_tool(&session, home, tool, "readonly", Some(30)).await.unwrap();
+            let value = serde_json::to_value(connect_tool(&session, home, tool, "readonly", days).await.unwrap()).unwrap();
+            assert_eq!(value["tool"]["token_id"], 8);
+            assert_eq!(value["token"]["id"], 8);
+            assert_eq!(value["previous_token_revoked"], revoke_ok);
+            assert_eq!(value["warning"].is_null(), revoke_ok);
+            if !revoke_ok {
+                assert!(value["warning"].as_str().unwrap().contains('7'));
+            }
+            let config = fs::read_to_string(tool.path(home)).unwrap();
+            assert!(config.contains("dummy-new") && !config.contains("dummy-old"));
+            let requests = relay.await.unwrap();
+            assert_eq!(requests.len(), if patch { 4 } else { 3 });
+            if patch {
+                assert!(requests[1].starts_with("PATCH /api/v1/user/agent-tokens/7 "));
+            }
+            assert!(requests[requests.len() - 2].starts_with("POST /api/v1/user/agent-tokens "));
+            assert!(requests.last().unwrap().starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_serializes_confirmed_failed_and_skipped_revokes() {
+        for (owner, matching_origin, should_revoke, confirmed) in [
+            (3, true, true, true),
+            (3, true, true, false),
+            (4, true, true, false),
+            (3, false, true, false),
+            (3, true, false, false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let tool = McpTool::Claude;
+            let sent = should_revoke && owner == 3 && matching_origin;
+            let responses = if sent {
+                vec![test_relay::ok(json!({"id": 7, "revoked": confirmed}))]
+            } else {
+                vec![]
+            };
+            let (origin, relay) = test_relay::serve(responses).await;
+            let session = crate::session::tests::session(home, &origin);
+            crate::session::tests::sign_in(&session, 3).await;
+            crate::session::tests::sign_in(&session, 4).await;
+            crate::session::tests::sign_in(&session, 3).await;
+            let tracked_origin = if matching_origin { &origin } else { ORIGIN };
+            connect(home, tool, owner, tracked_origin, &created(7, "dummy-pat")).unwrap();
+            let result = serde_json::to_value(disconnect_tool(&session, home, tool, should_revoke).await.unwrap()).unwrap();
+            assert_eq!(result["tool"]["connected"], false);
+            assert_eq!(result["token_revoked"], confirmed);
+            let failed = should_revoke && !confirmed;
+            assert_eq!(result["unrevoked_token_id"], if failed { json!(7) } else { Value::Null });
+            assert_eq!(result["revoke_error"].is_string(), failed);
+            assert!(!fs::read_to_string(tool.path(home)).unwrap().contains("dummy-pat"));
+            let requests = relay.await.unwrap();
+            assert_eq!(requests.len(), usize::from(sent));
+            if sent {
+                assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+                assert!(requests[0].contains("Bearer dummy-jwt-3"));
+            }
+        }
     }
 
     #[test]
@@ -918,6 +1204,7 @@ mod tests {
                     scopes: vec!["profile:read".into()],
                     user_id: 3,
                     origin: ORIGIN.into(),
+                    expiry: None,
                     restore,
                 }),
             }),

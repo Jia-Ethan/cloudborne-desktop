@@ -30,7 +30,14 @@ pub struct McpMetadata {
     pub scopes: Vec<String>,
     pub user_id: i64,
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<McpExpiry>,
     pub restore: McpRestore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpExpiry {
+    pub requested_days: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

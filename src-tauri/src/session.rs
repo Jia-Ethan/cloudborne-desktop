@@ -193,6 +193,19 @@ impl Session {
         self.accounts.lock().await.active_signed_in()
     }
 
+    pub async fn active_identified(&self) -> Result<i64> {
+        let id = self.active().await.ok_or(Error::Unauthorized)?;
+        if id != accounts::UNKNOWN {
+            return Ok(id);
+        }
+        let user = self.profile(id).await?;
+        if user.id != accounts::UNKNOWN && self.active().await == Some(user.id) {
+            Ok(user.id)
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
     pub async fn is_logged_in(&self) -> bool {
         self.active().await.is_some()
     }
@@ -466,12 +479,12 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::test_relay::{ok, serve, token};
     use serde_json::{json, Value};
 
-    fn session(path: &std::path::Path, origin: &str) -> Session {
+    pub(crate) fn session(path: &std::path::Path, origin: &str) -> Session {
         Session {
             client: Client::new(origin, origin, "test-device").unwrap(),
             store: Box::new(FileStore::new(path.into())),
@@ -481,7 +494,7 @@ mod tests {
         }
     }
 
-    async fn sign_in(s: &Session, id: i64) {
+    pub(crate) async fn sign_in(s: &Session, id: i64) {
         let user = serde_json::from_value(json!({"id": id, "email": "user@example.com"})).unwrap();
         let tokens = Tokens { access_token: format!("dummy-jwt-{id}"), refresh_token: Some("dummy-refresh".into()) };
         s.add(&user, tokens, None).await.unwrap();

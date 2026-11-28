@@ -13,7 +13,7 @@ use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, Cr
 use crate::error::{Error, Result};
 use crate::install::{self, InstallStarted};
 use crate::lang::tr;
-use crate::mcp::{self, McpConnectResult, McpTool, McpToolStatus};
+use crate::mcp::{self, McpConnectResult, McpDisconnectResult, McpTool, McpToolStatus};
 use crate::accounts::AccountInfo;
 use crate::session::{Pending2fa, Session, SwitchOutcome};
 use crate::tools::{self, detect, Connection, ToolId};
@@ -175,36 +175,13 @@ pub async fn mcp_connect_tool(
     expires_in_days: Option<i32>,
 ) -> Result<McpConnectResult> {
     let tool = McpTool::from_id(&tool)?;
-    let req = &CreateAgentTokenRequest {
-        name: format!("Cloudborne Desktop · {} MCP", tool.name()),
-        scopes: mcp::preset_scopes(&preset)?,
-        expires_in_days,
-        allowed_ips: None,
-        source: Some("desktop_local_mcp".into()),
-    };
-    let user_id = s.active().await.ok_or(Error::Unauthorized)?;
-    let c = &s.client;
-    let created = s.authed_as(user_id, |a| async move { c.agent_token_create(&a, req).await }).await?;
-    match mcp::connect(&tools::home_dir(), tool, user_id, c.origin(), &created) {
-        Ok(tool) => Ok(McpConnectResult { tool, token: created.agent_token }),
-        Err(error) => {
-            let id = created.agent_token.id;
-            let _ = s.authed_as(user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await;
-            Err(error)
-        }
-    }
+    mcp::connect_tool(&s, &tools::home_dir(), tool, &preset, expires_in_days).await
 }
 
 #[tauri::command]
-pub async fn mcp_disconnect_tool(s: State<'_, Session>, tool: String, revoke_token: bool) -> Result<McpToolStatus> {
+pub async fn mcp_disconnect_tool(s: State<'_, Session>, tool: String, revoke_token: bool) -> Result<McpDisconnectResult> {
     let tool = McpTool::from_id(&tool)?;
-    let (status, removed) = mcp::disconnect(&tools::home_dir(), tool)?;
-    let c = &s.client;
-    if let Some(m) = removed.filter(|m| revoke_token && m.origin == c.origin()) {
-        let id = m.token_id;
-        let _ = s.authed_as(m.user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await;
-    }
-    Ok(status)
+    mcp::disconnect_tool(&s, &tools::home_dir(), tool, revoke_token).await
 }
 
 #[derive(Serialize)]
