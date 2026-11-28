@@ -888,6 +888,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_preserves_an_external_edit_during_pat_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let path = tool.path(home);
+        let external = r#"{"theme":"external edit"}"#;
+        fs::write(&path, "{}").unwrap();
+        let edit_path = path.clone();
+        let (origin, relay) = test_relay::serve_with(
+            vec![
+                test_relay::ok(json!({"token": "dummy-pat", "agent_token": relay_token(7, "readonly")})),
+                test_relay::ok(json!({"id": 7, "revoked": true})),
+            ],
+            move |request| {
+                if request.starts_with("POST ") {
+                    fs::write(&edit_path, external).unwrap();
+                }
+            },
+        ).await;
+        let session = crate::session::tests::session(home, &origin);
+        crate::session::tests::sign_in(&session, 3).await;
+
+        let error = connect_tool(&session, home, tool, "readonly", None).await.err().unwrap().to_string();
+        assert!(error.contains("Please retry") || error.contains("请重试"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), external);
+        assert!(!state::path(home).exists());
+        let requests = relay.await.unwrap();
+        assert!(requests[1].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+    }
+
+    #[tokio::test]
     async fn disconnect_serializes_confirmed_failed_and_skipped_revokes() {
         for (owner, matching_origin, should_revoke, confirmed) in [
             (3, true, true, true),

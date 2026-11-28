@@ -714,6 +714,13 @@ pub(crate) mod test_relay {
     use super::*;
 
     pub async fn serve(responses: Vec<(&'static str, String)>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        serve_with(responses, |_| {}).await
+    }
+
+    pub async fn serve_with(
+        responses: Vec<(&'static str, String)>,
+        mut before_response: impl FnMut(&str) + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -733,7 +740,9 @@ pub(crate) mod test_relay {
                         }
                     }
                 }
-                seen.push(String::from_utf8(bytes).unwrap());
+                let request = String::from_utf8(bytes).unwrap();
+                before_response(&request);
+                seen.push(request);
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
