@@ -15,6 +15,7 @@ import { ToolCard } from './components/ToolCard';
 import { UpdateButton } from './components/UpdateButton';
 import { UsageView } from './components/UsageView';
 import { KeysView } from './components/KeysView';
+import { AgentAccessView } from './components/AgentAccessView';
 import { StatusView } from './components/StatusView';
 import { LotteryView } from './components/LotteryView';
 import { DdzView } from './components/DdzView';
@@ -85,7 +86,7 @@ function NavButton({
   );
 }
 
-type View = 'home' | 'task' | 'usage' | 'lottery' | 'ddz' | 'redeem' | 'keys' | 'status' | 'admin' | 'adminUsers' | 'adminUsage' | 'adminLottery' | 'adminDdz';
+type View = 'home' | 'task' | 'usage' | 'lottery' | 'ddz' | 'redeem' | 'keys' | 'agentAccess' | 'status' | 'admin' | 'adminUsers' | 'adminUsage' | 'adminLottery' | 'adminDdz';
 
 export function App() {
   const { t, lang } = useI18n();
@@ -431,6 +432,7 @@ export function App() {
             )}
             <NavButton icon="ticket" label={t('nav.redeem')} rail={rail} selected={view === 'redeem'} onClick={() => setView('redeem')} />
             <NavButton icon="key" label={t('nav.keys')} rail={rail} selected={view === 'keys'} onClick={() => setView('keys')} />
+            <NavButton icon="plug" label={t('nav.agentAccess')} rail={rail} selected={view === 'agentAccess'} onClick={() => setView('agentAccess')} />
             <NavButton icon="pulse" label={t('nav.status')} rail={rail} selected={view === 'status'} onClick={() => setView('status')} />
           </nav>
           {isAdmin(user) && (
@@ -516,6 +518,8 @@ export function App() {
           <UsageView />
         ) : view === 'keys' ? (
           <KeysView onToast={setToast} />
+        ) : view === 'agentAccess' ? (
+          <AgentAccessView onToast={setToast} />
         ) : view === 'status' ? (
           <StatusView />
         ) : view === 'redeem' ? (

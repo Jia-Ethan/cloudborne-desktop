@@ -653,6 +653,80 @@ export type InstallStarted =
   | { kind: 'package'; path: string }
   | { kind: 'needs_node' };
 
+export interface AgentToken {
+  id: number;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  allowed_ips: string[];
+  source: 'manual' | 'desktop_local_mcp' | 'desktop_assistant' | string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  last_used_ip: string;
+  last_used_ua: string;
+  revoked_at: string | null;
+  status: 'active' | 'expired' | 'revoked' | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAgentTokenRequest {
+  name: string;
+  scopes: string[];
+  expires_in_days?: number | null;
+  allowed_ips?: string[];
+  source?: string;
+}
+
+export interface UpdateAgentTokenRequest {
+  name?: string;
+  allowed_ips?: string[];
+  scopes?: string[];
+}
+
+export interface CreatedAgentToken {
+  token: string;
+  agent_token: AgentToken;
+}
+
+export interface AgentTokenAuditLog {
+  id: number;
+  created_at: string;
+  action: string;
+  method: string;
+  path: string;
+  status_code: number;
+  latency_ms: number;
+  client_ip: string;
+  user_agent: string;
+  extra?: Record<string, unknown> | null;
+}
+
+export interface AgentTokenAuditLogPage {
+  items: AgentTokenAuditLog[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type McpToolId = 'claude' | 'codex';
+
+export interface McpToolStatus {
+  id: McpToolId;
+  name: string;
+  installed: boolean;
+  connected: boolean;
+  config_path: string;
+  token_id: number | null;
+  token_prefix: string | null;
+  scopes: string[];
+}
+
+export interface McpConnectResult {
+  tool: McpToolStatus;
+  token: AgentToken;
+}
+
 export const api = {
   login: (email: string, password: string, remember: boolean) => invoke<LoginOutcome>('login', { email, password, remember }),
   login2fa: (code: string) => invoke<LoginOutcome>('login_2fa', { code }),
@@ -680,6 +754,17 @@ export const api = {
   updateKey: (id: number, body: Record<string, unknown>) => invoke<ApiKey>('key_update', { id, body }),
   deleteKey: (id: number) => invoke<void>('key_delete', { id }),
   keyModels: (key: string) => invoke<string[]>('key_models', { key }),
+  agentTokens: () => invoke<AgentToken[]>('agent_tokens_list'),
+  agentTokenCreate: (req: CreateAgentTokenRequest) => invoke<CreatedAgentToken>('agent_token_create', { req }),
+  agentTokenUpdate: (id: number, req: UpdateAgentTokenRequest) => invoke<AgentToken>('agent_token_update', { id, req }),
+  agentTokenRevoke: (id: number) => invoke<void>('agent_token_revoke', { id }),
+  agentTokenAuditLogs: (id: number, page = 1, pageSize = 20) =>
+    invoke<AgentTokenAuditLogPage>('agent_token_audit_logs', { id, page, pageSize }),
+  mcpToolsStatus: () => invoke<McpToolStatus[]>('mcp_tools_status'),
+  mcpConnectTool: (tool: McpToolId, preset: 'readonly' | 'key_manager', expiresInDays?: number | null) =>
+    invoke<McpConnectResult>('mcp_connect_tool', { tool, preset, expiresInDays: expiresInDays ?? null }),
+  mcpDisconnectTool: (tool: McpToolId, revokeToken: boolean) =>
+    invoke<McpToolStatus>('mcp_disconnect_tool', { tool, revokeToken }),
   openCcSwitch: (url: string) => invoke<void>('open_ccswitch', { url }),
   serviceStatus: () => invoke<{ items: Monitor[] }>('service_status'),
   relayOrigin: () => invoke<string>('relay_origin'),
