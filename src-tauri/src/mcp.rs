@@ -241,8 +241,7 @@ fn disconnect_claude(raw: &str, metadata: Option<&McpMetadata>) -> Result<String
 }
 
 fn codex_toml(text: &str) -> Result<DocumentMut> {
-    text.parse()
-        .map_err(|_| Error::Config("~/.codex/config.toml must be valid TOML".into()))
+    fsx::parse_toml(text, "~/.codex/config.toml")
 }
 
 fn codex_block(text: &str) -> Result<Option<Range<usize>>> {
@@ -731,6 +730,16 @@ mod tests {
             assert_eq!(fs::read_to_string(path).unwrap(), original);
             assert!(!state::path(home.path()).exists());
         }
+    }
+
+    #[test]
+    fn codex_mcp_parse_error_contains_only_config_location() {
+        let raw = "[mcp_servers.cloudborne]\nhttp_headers = { Authorization = \"Bearer dummy-sensitive\"\n";
+        let error = codex_toml(raw).unwrap_err();
+        let ipc = serde_json::to_string(&error).unwrap();
+        assert!(ipc.contains("~/.codex/config.toml (line 2, column "));
+        assert!(!ipc.contains("dummy-sensitive"));
+        assert!(!ipc.contains("Authorization"));
     }
 
     #[test]

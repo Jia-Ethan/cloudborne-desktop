@@ -83,6 +83,22 @@ pub fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
+/// TOML diagnostics can include entire config lines, including credentials.
+pub fn parse_toml(text: &str, filename: &str) -> Result<toml_edit::DocumentMut> {
+    text.parse().map_err(|error: toml_edit::TomlError| {
+        let location = error.span().and_then(|span| text.get(..span.start));
+        let detail = match location {
+            Some(prefix) => {
+                let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let column = prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                format!("{filename} (line {line}, column {column})")
+            }
+            None => filename.to_owned(),
+        };
+        Error::Config(detail)
+    })
+}
+
 /// Pretty-prints JSON the way the tools write it (two-space indent), keeping
 /// the original file's trailing-newline choice so a round trip is byte-exact.
 pub fn render_json_like(value: &serde_json::Value, original: &str) -> String {

@@ -24,8 +24,7 @@ pub fn config_path(home: &Path) -> PathBuf {
 }
 
 fn parse(text: &str) -> Result<DocumentMut> {
-    text.parse::<DocumentMut>()
-        .map_err(|e| Error::Config(format!("~/.grok/config.toml: {e}")))
+    fsx::parse_toml(text, "~/.grok/config.toml")
 }
 
 fn toml_str(s: &str) -> String {

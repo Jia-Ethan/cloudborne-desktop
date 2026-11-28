@@ -28,6 +28,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_codex_config_is_redacted_in_ipc_and_instructions() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".codex/config.toml");
+        let raw = format!(
+            "{}\nexperimental_bearer_token = \"dummy-sensitive\" invalid\n{}\n",
+            crate::fsx::BLOCK_BEGIN, crate::fsx::BLOCK_END,
+        );
+        crate::fsx::write_atomic(&config, &raw).unwrap();
+        let error = tools::is_connected(ToolId::Codex, home.path()).unwrap_err();
+        for output in [
+            serde_json::to_string(&error).unwrap(),
+            text("en", home.path(), "https://relay.example", false),
+        ] {
+            assert!(output.contains("~/.codex/config.toml (line 2, column "));
+            assert!(!output.contains("dummy-sensitive"));
+            assert!(!output.contains("experimental_bearer_token"));
+        }
+    }
+
+    #[test]
     fn advertises_readonly_tools_only_when_cloudborne_mcp_is_mounted() {
         let home = tempfile::tempdir().unwrap();
         let with_mcp = text("en", home.path(), "https://relay.example", true);

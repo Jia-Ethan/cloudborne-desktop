@@ -21,8 +21,7 @@ pub fn config_path(home: &Path) -> PathBuf {
 }
 
 fn parse(text: &str) -> Result<DocumentMut> {
-    text.parse::<DocumentMut>()
-        .map_err(|e| Error::Config(format!("~/.codex/config.toml: {e}")))
+    fsx::parse_toml(text, "~/.codex/config.toml")
 }
 
 pub fn is_connected(home: &Path) -> Result<bool> {
