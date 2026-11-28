@@ -927,36 +927,53 @@ pub async fn agent_models(s: State<'_, Session>) -> Result<AgentModels> {
 }
 
 #[tauri::command]
-pub fn agent_sessions() -> Vec<agent::Summary> {
-    agent::store::list(&agent::root())
+pub async fn agent_sessions(s: State<'_, Session>) -> Result<Vec<agent::Summary>> {
+    if s.active().await.is_none() {
+        return Ok(vec![]);
+    }
+    let owner = agent_owner(&s).await?;
+    Ok(agent::store::list(&agent::root(), &owner))
+}
+
+async fn agent_owner(s: &Session) -> Result<agent::store::Owner> {
+    Ok(agent::store::Owner {
+        account_id: s.active_identified().await?,
+        origin: s.client.origin().to_owned(),
+    })
 }
 
 #[tauri::command]
-pub fn agent_session(id: String) -> Result<agent::StoredSession> {
-    let mut s = agent::store::load(&agent::root(), &id)?
-        .ok_or_else(|| Error::Other(tr("找不到这个任务", "Task not found").into()))?;
-    agent::store::settle_interrupted(&mut s);
-    Ok(s)
+pub async fn agent_session(s: State<'_, Session>, id: String) -> Result<agent::StoredSession> {
+    let owner = agent_owner(&s).await?;
+    let mut session = agent::store::load_visible(&agent::root(), &id, &owner)?;
+    agent::store::settle_interrupted(&mut session);
+    Ok(session)
 }
 
 /// Tasks matching a search, read off disk away from the UI thread.
 #[tauri::command]
-pub async fn agent_search(query: String) -> Result<Vec<agent::store::Hit>> {
-    tauri::async_runtime::spawn_blocking(move || agent::store::search(&agent::root(), &query, 50))
+pub async fn agent_search(s: State<'_, Session>, query: String) -> Result<Vec<agent::store::Hit>> {
+    let owner = agent_owner(&s).await?;
+    let search_owner = owner.clone();
+    let hits = tauri::async_runtime::spawn_blocking(move || agent::store::search(&agent::root(), &search_owner, &query, 50))
         .await
-        .map_err(|e| Error::Other(e.to_string()))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if s.active().await != Some(owner.account_id) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(hits)
 }
 
 /// Rename, pin or archive a task from the sidebar.
 #[tauri::command]
-pub fn agent_update_session(id: String, patch: agent::store::Patch) -> Result<agent::Summary> {
-    agent::store::update(&agent::root(), &id, patch)
+pub async fn agent_update_session(s: State<'_, Session>, id: String, patch: agent::store::Patch) -> Result<agent::Summary> {
+    let owner = agent_owner(&s).await?;
+    agent::store::update(&agent::root(), &id, &owner, patch)
 }
 
 #[tauri::command]
-pub async fn agent_delete_session(runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
-    agent::stop(&runs, &id).await;
-    agent::store::delete(&agent::root(), &id)
+pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
+    agent::delete(&runs, agent_owner(&s).await?, id).await
 }
 
 #[tauri::command]
@@ -968,14 +985,14 @@ pub async fn agent_send(
 ) -> Result<String> {
     let id = options.session.clone();
     let prepared = async {
-        let user_id = s.active().await.ok_or(Error::Unauthorized)?;
-        let user_id = if user_id == crate::accounts::UNKNOWN { s.profile(user_id).await?.id } else { user_id };
+        let owner = agent_owner(&s).await?;
+        let user_id = owner.account_id;
         let (key, _) = agent_key(s.inner(), user_id).await?;
         let agent_pat = s.ensure_agent_pat(user_id).await?;
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
-        Ok(agent::Prepared { api_key: key.key, origin: s.client.origin().to_string(), agent_pat })
+        Ok(agent::Prepared { api_key: key.key, owner, agent_pat })
     }.await;
     let prep = match prepared {
         Ok(prep) => prep,
@@ -996,20 +1013,21 @@ pub async fn agent_send(
 }
 
 #[tauri::command]
-pub async fn agent_stop(runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
-    agent::stop(&runs, &id).await;
+pub async fn agent_stop(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
+    agent::stop(&runs, agent_owner(&s).await?, id).await;
     Ok(())
 }
 
 /// The user's answer to a question the agent asked mid-turn.
 #[tauri::command]
 pub async fn agent_answer(
+    s: State<'_, Session>,
     runs: State<'_, agent::SharedRuns>,
     session: String,
     request: String,
     answers: std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<()> {
-    agent::answer(&runs, &session, request, answers).await
+    agent::answer(&runs, agent_owner(&s).await?, session, request, answers).await
 }
 
 #[cfg(test)]

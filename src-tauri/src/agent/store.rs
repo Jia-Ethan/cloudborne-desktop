@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,10 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Codex's thread id, once the first turn has started one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -47,6 +52,33 @@ pub struct Session {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Owner {
+    pub account_id: i64,
+    pub origin: String,
+}
+
+impl Owner {
+    fn owns(&self, session: &Session) -> bool {
+        session.account_id == Some(self.account_id)
+            && session.origin.as_deref() == Some(self.origin.as_str())
+    }
+
+    fn can_read(&self, session: &Session) -> bool {
+        self.owns(session) || (session.account_id.is_none() && session.origin.is_none())
+    }
+}
+
+fn task_not_found() -> Error {
+    Error::Other(crate::lang::tr("找不到这个任务", "Task not found").into())
+}
+
+static WRITES: Mutex<()> = Mutex::new(());
+
+fn lock_writes() -> Result<MutexGuard<'static, ()>> {
+    WRITES.lock().map_err(|_| Error::Other("Task history lock failed".into()))
 }
 
 #[derive(Debug, Serialize)]
@@ -84,7 +116,7 @@ fn path(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir(root).join(format!("{id}.json")))
 }
 
-pub fn load(root: &Path, id: &str) -> Result<Option<Session>> {
+fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     let p = path(root, id)?;
     let text = fsx::read_or_empty(&p)?;
     if text.trim().is_empty() {
@@ -93,9 +125,42 @@ pub fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     serde_json::from_str(&text).map(Some).map_err(|e| Error::Config(format!("{}: {e}", p.display())))
 }
 
-pub fn save(root: &Path, s: &Session) -> Result<()> {
+pub fn load_visible(root: &Path, id: &str, owner: &Owner) -> Result<Session> {
+    let mut session = load(root, id)?.filter(|s| owner.can_read(s)).ok_or_else(task_not_found)?;
+    if !owner.owns(&session) {
+        session.thread_id = None;
+    }
+    Ok(session)
+}
+
+pub(super) fn save(root: &Path, s: &Session) -> Result<()> {
     let text = serde_json::to_string(s).map_err(|e| Error::Other(e.to_string()))?;
     fsx::write_atomic(&path(root, &s.id)?, &text)
+}
+
+pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Turn) -> Result<Session> {
+    let _guard = lock_writes()?;
+    let now = chrono::Utc::now().timestamp();
+    let mut session = match load(root, id)? {
+        Some(session) if owner.owns(&session) => session,
+        Some(_) => return Err(task_not_found()),
+        None => Session {
+            id: id.to_owned(),
+            title,
+            updated_at: now,
+            account_id: Some(owner.account_id),
+            origin: Some(owner.origin.clone()),
+            thread_id: None,
+            turns: vec![],
+            pinned: false,
+            archived: false,
+        },
+    };
+    settle_interrupted(&mut session);
+    session.updated_at = now;
+    session.turns.push(turn);
+    save(root, &session)?;
+    Ok(session)
 }
 
 /// Saves unless the session was deleted meanwhile (a running task whose
@@ -103,25 +168,24 @@ pub fn save(root: &Path, s: &Session) -> Result<()> {
 /// archive marks belong to the sidebar, so a rename during a run outlives
 /// the run's own saves.
 pub fn save_if_present(root: &Path, s: &Session) -> Result<()> {
-    if !path(root, &s.id)?.is_file() {
-        return Ok(());
-    }
-    match load(root, &s.id) {
-        Ok(Some(disk)) => {
+    let _guard = lock_writes()?;
+    match load(root, &s.id)? {
+        Some(disk) if disk.account_id == s.account_id && disk.origin == s.origin => {
             let mut s = s.clone();
             s.title = disk.title;
             s.pinned = disk.pinned;
             s.archived = disk.archived;
             save(root, &s)
         }
-        _ => save(root, s),
+        _ => Ok(()),
     }
 }
 
 /// Applies a sidebar change. `updated_at` stays, so a rename or pin does not
 /// move the task in the list.
-pub fn update(root: &Path, id: &str, patch: Patch) -> Result<Summary> {
-    let mut s = load(root, id)?.ok_or_else(|| Error::Other(format!("no such task: {id}")))?;
+pub fn update(root: &Path, id: &str, owner: &Owner, patch: Patch) -> Result<Summary> {
+    let _guard = lock_writes()?;
+    let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
     if let Some(t) = patch.title {
         let t = t.trim();
         if !t.is_empty() {
@@ -138,7 +202,12 @@ pub fn update(root: &Path, id: &str, patch: Patch) -> Result<Summary> {
     Ok(Summary::of(&s))
 }
 
-pub fn delete(root: &Path, id: &str) -> Result<()> {
+pub fn delete(root: &Path, id: &str, owner: &Owner) -> Result<()> {
+    let _guard = lock_writes()?;
+    let Some(session) = load(root, id)? else { return Ok(()) };
+    if !owner.owns(&session) {
+        return Err(task_not_found());
+    }
     let p = path(root, id)?;
     match fs::remove_file(&p) {
         Ok(()) => Ok(()),
@@ -157,8 +226,8 @@ fn read_all(root: &Path) -> Vec<Session> {
 }
 
 /// Newest first.
-pub fn list(root: &Path) -> Vec<Summary> {
-    let mut out: Vec<Summary> = read_all(root).iter().map(Summary::of).collect();
+pub fn list(root: &Path, owner: &Owner) -> Vec<Summary> {
+    let mut out: Vec<Summary> = read_all(root).iter().filter(|s| owner.can_read(s)).map(Summary::of).collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     out
 }
@@ -174,13 +243,14 @@ pub struct Hit {
 
 /// Tasks whose title, prompts or replies contain `query` (ignoring case):
 /// title matches first, then newest first. Archived tasks are included.
-pub fn search(root: &Path, query: &str, limit: usize) -> Vec<Hit> {
+pub fn search(root: &Path, owner: &Owner, query: &str, limit: usize) -> Vec<Hit> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return vec![];
     }
     let mut hits: Vec<(bool, Hit)> = read_all(root)
         .into_iter()
+        .filter(|s| owner.can_read(s))
         .filter_map(|s| {
             if s.title.to_lowercase().contains(&q) {
                 return Some((true, Hit { task: Summary::of(&s), snippet: None }));
@@ -232,8 +302,13 @@ pub fn settle_interrupted(s: &mut Session) {
 mod tests {
     use super::*;
 
+    fn owner() -> Owner {
+        Owner { account_id: 3, origin: "https://relay.example".into() }
+    }
+
     fn session(id: &str, at: i64) -> Session {
-        Session { id: id.into(), title: "t".into(), updated_at: at, thread_id: None, turns: vec![], pinned: false, archived: false }
+        let owner = owner();
+        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false }
     }
 
     #[test]
@@ -242,14 +317,14 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let running = session(&id, 5);
         save(root.path(), &running).unwrap();
-        let sum = update(root.path(), &id, Patch { title: Some("  Fix Codex  ".into()), pinned: Some(true), archived: None }).unwrap();
+        let sum = update(root.path(), &id, &owner(), Patch { title: Some("  Fix Codex  ".into()), pinned: Some(true), archived: None }).unwrap();
         assert_eq!((sum.title.as_str(), sum.pinned, sum.archived, sum.updated_at), ("Fix Codex", true, false, 5));
         // The turn still holds its stale copy and saves it when it ends.
         save_if_present(root.path(), &running).unwrap();
         let back = load(root.path(), &id).unwrap().unwrap();
         assert_eq!((back.title.as_str(), back.pinned), ("Fix Codex", true));
-        update(root.path(), &id, Patch { archived: Some(true), title: Some("   ".into()), ..Default::default() }).unwrap();
-        let listed = &list(root.path())[0];
+        update(root.path(), &id, &owner(), Patch { archived: Some(true), title: Some("   ".into()), ..Default::default() }).unwrap();
+        let listed = &list(root.path(), &owner())[0];
         assert_eq!((listed.title.as_str(), listed.archived), ("Fix Codex", true));
     }
 
@@ -271,12 +346,12 @@ mod tests {
         for s in [&a, &b, &c] {
             save(root.path(), s).unwrap();
         }
-        let hits = search(root.path(), "  codex ", 10);
+        let hits = search(root.path(), &owner(), "  codex ", 10);
         assert_eq!(hits.iter().map(|h| h.task.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str(), b.id.as_str()]);
         assert!(hits[0].snippet.is_none());
         let snip = hits[1].snippet.as_deref().unwrap();
         assert!(snip.starts_with('…') && snip.contains("CODEX provider"), "{snip}");
-        assert!(search(root.path(), "   ", 10).is_empty());
+        assert!(search(root.path(), &owner(), "   ", 10).is_empty());
     }
 
     #[test]
@@ -285,8 +360,51 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         std::fs::create_dir_all(dir(root.path())).unwrap();
         std::fs::write(path(root.path(), &id).unwrap(), format!(r#"{{"id":"{id}","title":"t","updated_at":1,"turns":[]}}"#)).unwrap();
-        let s = &list(root.path())[0];
+        let s = &list(root.path(), &owner())[0];
         assert!(!s.pinned && !s.archived);
+    }
+
+    #[test]
+    fn session_reads_mutations_and_thread_resume_require_the_same_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let owner = owner();
+        let id = uuid::Uuid::new_v4().to_string();
+        let turn = || Turn { prompt: "private task".into(), images: vec![], items: vec![], status: "running".into(), failure: None };
+        let mut started = begin_turn(root, &id, "private task".into(), &owner, turn()).unwrap();
+        assert_eq!(started.account_id, Some(owner.account_id));
+        assert_eq!(started.origin.as_deref(), Some(owner.origin.as_str()));
+        started.thread_id = Some("private-thread".into());
+        save_if_present(root, &started).unwrap();
+
+        for other in [
+            Owner { account_id: 4, ..owner.clone() },
+            Owner { origin: "https://other.example".into(), ..owner.clone() },
+        ] {
+            assert!(list(root, &other).is_empty());
+            assert!(search(root, &other, "private", 10).is_empty());
+            assert!(load_visible(root, &id, &other).is_err());
+            assert!(update(root, &id, &other, Patch::default()).is_err());
+            assert!(delete(root, &id, &other).is_err());
+            assert!(begin_turn(root, &id, "other task".into(), &other, turn()).is_err());
+        }
+        let own = begin_turn(root, &id, "follow-up".into(), &owner, turn()).unwrap();
+        assert_eq!(own.thread_id.as_deref(), Some("private-thread"));
+        assert_eq!(own.turns.len(), 2);
+        assert_eq!(list(root, &owner)[0].id, id);
+        assert_eq!(search(root, &owner, "private", 10)[0].task.id, id);
+
+        let legacy_id = uuid::Uuid::new_v4().to_string();
+        let mut legacy = session(&legacy_id, 2);
+        legacy.account_id = None;
+        legacy.origin = None;
+        legacy.thread_id = Some("unknown-owner-thread".into());
+        save(root, &legacy).unwrap();
+        assert!(load_visible(root, &legacy_id, &owner).unwrap().thread_id.is_none());
+        assert!(update(root, &legacy_id, &owner, Patch::default()).is_err());
+        assert!(delete(root, &legacy_id, &owner).is_err());
+        assert!(begin_turn(root, &legacy_id, "new title".into(), &owner, turn()).is_err());
+        assert_eq!(load(root, &legacy_id).unwrap().unwrap().thread_id, legacy.thread_id);
     }
 
     #[test]
@@ -296,10 +414,10 @@ mod tests {
         let b = uuid::Uuid::new_v4().to_string();
         save(root.path(), &session(&a, 1)).unwrap();
         save(root.path(), &session(&b, 2)).unwrap();
-        let ids: Vec<_> = list(root.path()).into_iter().map(|s| s.id).collect();
+        let ids: Vec<_> = list(root.path(), &owner()).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec![b.clone(), a.clone()]);
-        delete(root.path(), &b).unwrap();
-        assert_eq!(list(root.path()).len(), 1);
+        delete(root.path(), &b, &owner()).unwrap();
+        assert_eq!(list(root.path(), &owner()).len(), 1);
         assert!(load(root.path(), &b).unwrap().is_none());
     }
 

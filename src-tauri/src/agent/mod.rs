@@ -20,6 +20,7 @@ use std::sync::Arc;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -61,11 +62,17 @@ pub struct SendOptions {
     pub lang: String,
 }
 
-/// Running turns by session id, so Stop and answers to questions can reach them.
+type RunKey = (store::Owner, String);
+
+struct RunningTurn {
+    stop: Option<oneshot::Sender<()>>,
+    answers: mpsc::UnboundedSender<appserver::Answer>,
+}
+
+/// Running turns by owner and session id.
 #[derive(Default)]
 pub struct Runs {
-    stops: Mutex<HashMap<String, oneshot::Sender<()>>>,
-    answers: Mutex<HashMap<String, mpsc::UnboundedSender<appserver::Answer>>>,
+    turns: Mutex<HashMap<RunKey, RunningTurn>>,
     /// Serialises runtime downloads.
     install: Mutex<()>,
 }
@@ -79,8 +86,9 @@ pub fn root() -> PathBuf {
     base.join(name).join("agent")
 }
 
-fn codex_home(root: &Path) -> PathBuf {
-    root.join("codex-home")
+fn codex_home(root: &Path, owner: &store::Owner) -> PathBuf {
+    let relay = format!("{:x}", Sha256::digest(owner.origin.as_bytes()));
+    root.join("codex-home").join(relay).join(owner.account_id.to_string())
 }
 
 const PROVIDER: &str = "cloudborne";
@@ -180,7 +188,7 @@ fn is_retry_notice(msg: &str) -> bool {
 
 pub struct Prepared {
     pub api_key: String,
-    pub origin: String,
+    pub owner: store::Owner,
     pub agent_pat: Option<String>,
 }
 
@@ -188,31 +196,26 @@ pub struct Prepared {
 /// result in the session file.
 pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let root = root();
-    let now = chrono::Utc::now().timestamp();
-    let mut session = store::load(&root, &opts.session)?.unwrap_or_else(|| store::Session {
-        id: opts.session.clone(),
-        title: title_of(&opts.prompt),
-        updated_at: now,
-        thread_id: None,
-        turns: vec![],
-        pinned: false,
-        archived: false,
-    });
-    store::settle_interrupted(&mut session);
-    session.updated_at = now;
-    session.turns.push(store::Turn {
+    let key = (prep.owner.clone(), opts.session.clone());
+    let turn = store::Turn {
         prompt: opts.prompt.clone(),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
         items: vec![],
         status: "running".into(),
         failure: None,
-    });
-    store::save(&root, &session)?;
+    };
 
     let (stop_tx, stop_rx) = oneshot::channel();
     let (answer_tx, answer_rx) = mpsc::unbounded_channel();
-    runs.stops.lock().await.insert(opts.session.clone(), stop_tx);
-    runs.answers.lock().await.insert(opts.session.clone(), answer_tx);
+    let mut session = {
+        let mut turns = runs.turns.lock().await;
+        if turns.contains_key(&key) {
+            return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
+        }
+        let session = store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?;
+        turns.insert(key.clone(), RunningTurn { stop: Some(stop_tx), answers: answer_tx });
+        session
+    };
     let outcome = match runtime_bin(&runs, &root, &ch).await {
         Ok(bin) if std::env::var("CLOUDBORNE_AGENT_RUNNER").is_ok_and(|v| v == "exec") => {
             drive_exec(&root, &bin, &opts, &prep, &mut session, &ch, stop_rx).await
@@ -220,9 +223,6 @@ pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: C
         Ok(bin) => appserver::drive(&root, &bin, &opts, &prep, &mut session, &ch, stop_rx, answer_rx).await,
         Err(e) => Err(e),
     };
-    runs.stops.lock().await.remove(&opts.session);
-    runs.answers.lock().await.remove(&opts.session);
-
     let turn = session.turns.last_mut().expect("turn just pushed");
     let event = match outcome {
         Ok(Outcome::Done) => {
@@ -247,7 +247,9 @@ pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: C
         }
     };
     session.updated_at = chrono::Utc::now().timestamp();
-    store::save_if_present(&root, &session)?;
+    let saved = store::save_if_present(&root, &session);
+    runs.turns.lock().await.remove(&key);
+    saved?;
     let _ = ch.send(event);
     Ok(())
 }
@@ -276,8 +278,8 @@ async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>) -> Result<Pa
 /// (config rewritten each time), the agent's key, the user's usual PATH and
 /// piped stdio.
 fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Result<tokio::process::Command> {
-    let home = codex_home(root);
-    write_config(&home, &prep.origin, work, prep.agent_pat.is_some())?;
+    let home = codex_home(root, &prep.owner);
+    write_config(&home, &prep.owner.origin, work, prep.agent_pat.is_some())?;
     let mut cmd = tokio::process::Command::new(bin);
     // A GUI app's PATH is minimal; give the agent the user's usual tool dirs,
     // plus the ripgrep that ships with the runtime.
@@ -295,9 +297,8 @@ fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Concurrent turns share the history directory. Keep this process's MCP
-    // selection even if another turn rewrites config.toml before it is read.
-    let endpoint = toml_string(&crate::mcp::url(&prep.origin));
+    // Concurrent turns for this account can have different MCP availability.
+    let endpoint = toml_string(&crate::mcp::url(&prep.owner.origin));
     let server = match &prep.agent_pat {
         Some(pat) => {
             cmd.env(PAT_ENV, pat);
@@ -362,7 +363,7 @@ async fn drive_exec(
         .arg("-c")
         .arg(format!(
             "developer_instructions={}",
-            toml_string(&instructions::text(&opts.lang, &work, &prep.origin, prep.agent_pat.is_some()))
+            toml_string(&instructions::text(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some()))
         ));
     if let Some(thread) = &session.thread_id {
         cmd.arg("resume");
@@ -478,16 +479,27 @@ pub fn title_of(prompt: &str) -> String {
     t
 }
 
-pub async fn stop(runs: &Runs, id: &str) {
-    if let Some(tx) = runs.stops.lock().await.remove(id) {
+fn signal_stop(turn: Option<&mut RunningTurn>) {
+    if let Some(tx) = turn.and_then(|turn| turn.stop.take()) {
         let _ = tx.send(());
     }
 }
 
+pub async fn stop(runs: &Runs, owner: store::Owner, id: String) {
+    signal_stop(runs.turns.lock().await.get_mut(&(owner, id)));
+}
+
+pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
+    let mut turns = runs.turns.lock().await;
+    store::delete(&root(), &id, &owner)?;
+    signal_stop(turns.get_mut(&(owner, id)));
+    Ok(())
+}
+
 /// Passes the user's answer to a question to the turn that asked it.
-pub async fn answer(runs: &Runs, session: &str, request: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
-    match runs.answers.lock().await.get(session) {
-        Some(tx) if tx.send((request, answers)).is_ok() => Ok(()),
+pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
+    match runs.turns.lock().await.get(&(owner, session)) {
+        Some(turn) if turn.answers.send((request, answers)).is_ok() => Ok(()),
         _ => Err(Error::Other(tr("这个问题已经失效", "This question is no longer open").into())),
     }
 }
@@ -533,16 +545,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_history_has_a_separate_home_for_each_account_and_origin() {
+        let root = Path::new("test-agent-root");
+        let owner = store::Owner { account_id: 3, origin: "https://relay.example".into() };
+        let own = codex_home(root, &owner);
+        let other_account = store::Owner { account_id: 4, ..owner.clone() };
+        let other_relay = store::Owner { origin: "https://other.example".into(), ..owner.clone() };
+        assert_ne!(own, codex_home(root, &other_account));
+        assert_ne!(own, codex_home(root, &other_relay));
+        assert_eq!(own, codex_home(root, &owner));
+    }
+
+    #[test]
     fn codex_command_mounts_mcp_with_an_environment_reference_and_clears_it_on_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let work = root.join("work");
         let mut prep = Prepared {
             api_key: "dummy-key".into(),
-            origin: "https://relay.example/".into(),
+            owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),
         };
-        let cfg = codex_home(root).join("config.toml");
+        let cfg = codex_home(root, &prep.owner).join("config.toml");
         let cmd = codex_command(root, Path::new("codex"), &prep, &work).unwrap();
         let env = cmd.as_std().get_envs().find(|(k, _)| *k == PAT_ENV).unwrap().1;
         assert_eq!(env.and_then(|v| v.to_str()), Some("dummy-pat"));

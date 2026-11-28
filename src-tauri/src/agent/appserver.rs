@@ -321,7 +321,7 @@ async fn follow(
     conn.call("initialize", initialize_params()).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
-    let text = instructions::text(&opts.lang, work, &prep.origin, prep.agent_pat.is_some());
+    let text = instructions::text(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some());
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
     let started = conn.call(method, params).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
@@ -557,9 +557,9 @@ mod tests {
         let bin = PathBuf::from(std::env::var("CLOUDBORNE_TEST_CODEX").expect("CLOUDBORNE_TEST_CODEX"));
         let origin = std::env::var("CLOUDBORNE_TEST_UPSTREAM").expect("CLOUDBORNE_TEST_UPSTREAM");
         let root = tempfile::tempdir().unwrap();
-        let prep = Prepared { api_key: "sk-mock".into(), origin, agent_pat: None };
+        let prep = Prepared { api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, thread_id: None, turns: vec![], pinned: false, archived: false };
+        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false };
         store::save(root.path(), &session).unwrap();
         let opts = |prompt: &str| SendOptions {
             session: id.clone(),
@@ -649,7 +649,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
         let bin = PathBuf::from(env("CLOUDBORNE_TEST_CODEX"));
-        let prep = Prepared { api_key: env("CLOUDBORNE_TEST_KEY"), origin: env("CLOUDBORNE_TEST_UPSTREAM"), agent_pat: None };
+        let prep = Prepared { api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None };
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         // Built from JSON so the test does not depend on every field Session has.
