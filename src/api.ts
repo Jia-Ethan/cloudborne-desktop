@@ -725,6 +725,15 @@ export interface McpToolStatus {
 export interface McpConnectResult {
   tool: McpToolStatus;
   token: AgentToken;
+  previous_token_revoked: boolean | null;
+  warning: string | null;
+}
+
+export interface McpDisconnectResult {
+  tool: McpToolStatus;
+  token_revoked: boolean;
+  revoke_error: string | null;
+  unrevoked_token_id: number | null;
 }
 
 export const api = {
@@ -764,7 +773,7 @@ export const api = {
   mcpConnectTool: (tool: McpToolId, preset: 'readonly' | 'key_manager', expiresInDays?: number | null) =>
     invoke<McpConnectResult>('mcp_connect_tool', { tool, preset, expiresInDays: expiresInDays ?? null }),
   mcpDisconnectTool: (tool: McpToolId, revokeToken: boolean) =>
-    invoke<McpToolStatus>('mcp_disconnect_tool', { tool, revokeToken }),
+    invoke<McpDisconnectResult>('mcp_disconnect_tool', { tool, revokeToken }),
   openCcSwitch: (url: string) => invoke<void>('open_ccswitch', { url }),
   serviceStatus: () => invoke<{ items: Monitor[] }>('service_status'),
   relayOrigin: () => invoke<string>('relay_origin'),

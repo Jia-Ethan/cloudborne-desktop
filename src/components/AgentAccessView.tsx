@@ -15,7 +15,6 @@ import {
   buildMcpPrompt,
   buildRestPrompt,
   detectPreset,
-  KEY_MANAGER_SCOPES,
   mcpEndpoint,
   openApiEndpoint,
   parseAllowedIps,
@@ -56,7 +55,7 @@ function formatDateTime(iso: string | null | undefined, lang: string): string {
   });
 }
 
-function useCopied(): [boolean, (v: string) => void] {
+function useCopied(onError?: () => void): [boolean, (v: string) => Promise<void>] {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -65,9 +64,17 @@ function useCopied(): [boolean, (v: string) => void] {
   }, [copied]);
   return [
     copied,
-    (v) => {
-      navigator.clipboard.writeText(v).catch(() => {});
-      setCopied(true);
+    async (v) => {
+      try {
+        if (!navigator.clipboard?.writeText) {
+          throw new Error('Clipboard API unavailable');
+        }
+        await navigator.clipboard.writeText(v);
+        setCopied(true);
+      } catch {
+        setCopied(false);
+        onError?.();
+      }
     },
   ];
 }
@@ -97,21 +104,24 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
 
   const load = useCallback(async () => {
     setBusy(true);
-    try {
-      const [orig, toolsRes, tokensRes] = await Promise.all([
-        api.relayOrigin().catch(() => 'https://api.cloudborne.cn'),
-        api.mcpToolsStatus().catch(() => [] as McpToolStatus[]),
-        api.agentTokens(),
-      ]);
-      setOrigin(orig || 'https://api.cloudborne.cn');
-      setMcpTools(toolsRes);
-      setTokens(tokensRes);
-      setError('');
-    } catch (e) {
-      setError(errorText(e, t('common.genericError')));
-    } finally {
-      setBusy(false);
+    const [origRes, toolsRes, tokensRes] = await Promise.allSettled([
+      api.relayOrigin(),
+      api.mcpToolsStatus(),
+      api.agentTokens(),
+    ]);
+    if (origRes.status === 'fulfilled' && origRes.value) {
+      setOrigin(origRes.value);
     }
+    if (toolsRes.status === 'fulfilled') {
+      setMcpTools(toolsRes.value);
+    }
+    if (tokensRes.status === 'fulfilled') {
+      setTokens(tokensRes.value);
+      setError('');
+    } else {
+      setError(errorText(tokensRes.reason, t('common.genericError')));
+    }
+    setBusy(false);
   }, [t]);
 
   useEffect(() => {
@@ -122,7 +132,11 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
     setToolWorking(toolId);
     try {
       const res = await api.mcpConnectTool(toolId, connectPreset, expiryDays(connectExpiry));
-      onToast(t('agentAccess.mcpConnectedToast', { tool: res.tool.name }));
+      if (res.warning) {
+        onToast(res.warning);
+      } else {
+        onToast(t('agentAccess.mcpConnectedToast', { tool: res.tool.name }));
+      }
       setConnectingTool(null);
       await load();
     } catch (e) {
@@ -135,12 +149,21 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
   async function handleDisconnectTool(tool: McpToolStatus, revokeToken: boolean) {
     setToolWorking(tool.id);
     try {
-      await api.mcpDisconnectTool(tool.id, revokeToken);
-      onToast(
-        t(revokeToken ? 'agentAccess.mcpDisconnectedRevokedToast' : 'agentAccess.mcpDisconnectedToast', {
-          tool: tool.name,
-        }),
-      );
+      const res = await api.mcpDisconnectTool(tool.id, revokeToken);
+      if (revokeToken && !res.token_revoked) {
+        onToast(
+          t('agentAccess.mcpDisconnectRevokeFailedToast', {
+            tool: tool.name,
+            reason: res.revoke_error ?? t('common.genericError'),
+          }),
+        );
+      } else {
+        onToast(
+          t(res.token_revoked ? 'agentAccess.mcpDisconnectedRevokedToast' : 'agentAccess.mcpDisconnectedToast', {
+            tool: tool.name,
+          }),
+        );
+      }
       setDisconnectingTool(null);
       await load();
     } catch (e) {
@@ -564,6 +587,7 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
           token={guide.token}
           scopes={guide.scopes}
           initialLang={promptDefaultLang}
+          onToast={onToast}
           onClose={() => setGuide(null)}
         />
       )}
@@ -598,19 +622,23 @@ function TokenFormDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const [customForced, setCustomForced] = useState(false);
   const allowedOnEdit = editing ? new Set(editing.scopes) : null;
-  const preset: AgentScopePreset = detectPreset(scopes);
+  const preset: AgentScopePreset = customForced ? 'custom' : detectPreset(scopes);
 
   function selectPreset(p: Exclude<AgentScopePreset, 'custom'>) {
     if (editing) return;
+    setCustomForced(false);
     setScopes(scopesForPreset(p));
   }
 
   function toggleScope(id: AgentScope) {
     if (allowedOnEdit && !allowedOnEdit.has(id)) return;
-    setScopes((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
+    setScopes((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      setCustomForced(detectPreset(next) === 'custom');
+      return next;
+    });
   }
 
   const ready = name.trim().length > 0 && scopes.length > 0;
@@ -707,7 +735,7 @@ function TokenFormDialog({
                 role="radio"
                 aria-checked={preset === 'custom'}
                 className={preset === 'custom' ? 'on' : ''}
-                onClick={() => setScopes([...KEY_MANAGER_SCOPES, 'keys:delete'])}
+                onClick={() => setCustomForced(true)}
               >
                 {t('agentAccess.presetCustom')}
               </button>
@@ -812,6 +840,7 @@ function SetupGuideDialog({
   token,
   scopes,
   initialLang,
+  onToast,
   onClose,
 }: {
   origin: string;
@@ -819,24 +848,27 @@ function SetupGuideDialog({
   token?: string | null;
   scopes: string[];
   initialLang: PromptLang;
+  onToast: (msg: string) => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const [mode, setMode] = useState<'mcp' | 'rest'>('mcp');
   const [promptLang, setPromptLang] = useState<PromptLang>(initialLang);
   const [clientTab, setClientTab] = useState<'claude' | 'codex' | 'json'>('claude');
+  const [includePlaintext, setIncludePlaintext] = useState(false);
+  const onCopyError = () => onToast(t('agentAccess.copyFailed'));
 
   const promptText =
     mode === 'mcp'
-      ? buildMcpPrompt(origin, scopes, promptLang, token)
-      : buildRestPrompt(origin, scopes, promptLang, token);
+      ? buildMcpPrompt(origin, scopes, promptLang, token, includePlaintext)
+      : buildRestPrompt(origin, scopes, promptLang, token, includePlaintext);
 
   const snippetText =
     clientTab === 'claude'
-      ? buildClaudeCliCommand(origin, token)
+      ? buildClaudeCliCommand(origin, token, includePlaintext)
       : clientTab === 'codex'
-        ? buildCodexTomlSnippet(origin, token)
-        : buildMcpJsonSnippet(origin, token);
+        ? buildCodexTomlSnippet(origin, token, includePlaintext)
+        : buildMcpJsonSnippet(origin, token, includePlaintext);
 
   return (
     <Dialog
@@ -851,11 +883,20 @@ function SetupGuideDialog({
     >
       <div className="form-grid">
         {token && (
-          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
-            <p className="mb-2 text-[12px] font-medium text-amber-800 dark:text-amber-200">
+          <div className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
+            <p className="text-[12px] font-medium text-amber-800 dark:text-amber-200">
               {t('agentAccess.onceOnlyNotice')}
             </p>
-            <Copyable label={t('agentAccess.plaintextToken')} value={token} />
+            <Copyable label={t('agentAccess.plaintextToken')} value={token} onError={onCopyError} />
+            <label className="flex cursor-pointer items-start gap-2 text-[12px] text-amber-900 dark:text-amber-200">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={includePlaintext}
+                onChange={(e) => setIncludePlaintext(e.target.checked)}
+              />
+              <span>{t('agentAccess.includePlaintextToggle')}</span>
+            </label>
           </div>
         )}
 
@@ -905,7 +946,7 @@ function SetupGuideDialog({
 
         <div className="form-row">
           <span>{t('agentAccess.pastePromptLabel')}</span>
-          <CodeBlock code={promptText} />
+          <CodeBlock code={promptText} onError={onCopyError} />
         </div>
 
         {mode === 'mcp' ? (
@@ -942,12 +983,12 @@ function SetupGuideDialog({
                 </button>
               </div>
             </div>
-            <CodeBlock code={snippetText} />
+            <CodeBlock code={snippetText} onError={onCopyError} />
           </div>
         ) : (
           <div className="grid gap-3">
-            <Copyable label="MCP Endpoint" value={mcpEndpoint(origin)} />
-            <Copyable label="OpenAPI Schema" value={openApiEndpoint(origin)} />
+            <Copyable label="MCP Endpoint" value={mcpEndpoint(origin)} onError={onCopyError} />
+            <Copyable label="OpenAPI Schema" value={openApiEndpoint(origin)} onError={onCopyError} />
           </div>
         )}
       </div>
@@ -961,10 +1002,20 @@ function AuditLogDialog({ token, onClose }: { token: AgentToken; onClose: () => 
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
+    setItems(null);
+    setError('');
     api
       .agentTokenAuditLogs(token.id, 1, 30)
-      .then((res) => setItems(res.items))
-      .catch((e) => setError(errorText(e, t('common.genericError'))));
+      .then((res) => {
+        if (!cancelled) setItems(res.items);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errorText(e, t('common.genericError')));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [token.id, t]);
 
   return (
@@ -1024,9 +1075,9 @@ function AuditLogDialog({ token, onClose }: { token: AgentToken; onClose: () => 
   );
 }
 
-function Copyable({ label, value }: { label: string; value: string }) {
+function Copyable({ label, value, onError }: { label: string; value: string; onError?: () => void }) {
   const { t } = useI18n();
-  const [copied, copy] = useCopied();
+  const [copied, copy] = useCopied(onError);
   return (
     <div className="form-row">
       <span>{label}</span>
@@ -1046,9 +1097,9 @@ function Copyable({ label, value }: { label: string; value: string }) {
   );
 }
 
-function CodeBlock({ code }: { code: string }) {
+function CodeBlock({ code, onError }: { code: string; onError?: () => void }) {
   const { t } = useI18n();
-  const [copied, copy] = useCopied();
+  const [copied, copy] = useCopied(onError);
   return (
     <div className="md-code key-code">
       <pre className="whitespace-pre-wrap break-words">{code}</pre>

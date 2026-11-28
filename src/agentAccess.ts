@@ -137,7 +137,8 @@ export function openApiEndpoint(origin: string): string {
   return `${normalizeOrigin(origin)}/api/v1/agent/openapi.json`;
 }
 
-export function tokenOrPlaceholder(token?: string | null): string {
+export function tokenOrPlaceholder(token?: string | null, includePlaintext: boolean = false): string {
+  if (!includePlaintext) return '<YOUR_CLOUDBORNE_PAT>';
   const clean = token?.trim();
   return clean ? clean : '<YOUR_CLOUDBORNE_PAT>';
 }
@@ -168,13 +169,13 @@ export function describeScopesSummary(scopes: string[], lang: PromptLang): strin
   return `${prefix}${names || 'none'}`;
 }
 
-export function buildClaudeCliCommand(origin: string, token?: string | null): string {
-  const t = tokenOrPlaceholder(token);
+export function buildClaudeCliCommand(origin: string, token?: string | null, includePlaintext: boolean = false): string {
+  const t = tokenOrPlaceholder(token, includePlaintext);
   return `claude mcp add --transport http cloudborne ${mcpEndpoint(origin)} --header "Authorization: Bearer ${t}"`;
 }
 
-export function buildCodexTomlSnippet(origin: string, token?: string | null): string {
-  const t = tokenOrPlaceholder(token);
+export function buildCodexTomlSnippet(origin: string, token?: string | null, includePlaintext: boolean = false): string {
+  const t = tokenOrPlaceholder(token, includePlaintext);
   return [
     '[mcp_servers.cloudborne]',
     `url = "${mcpEndpoint(origin)}"`,
@@ -182,8 +183,8 @@ export function buildCodexTomlSnippet(origin: string, token?: string | null): st
   ].join('\n');
 }
 
-export function buildMcpJsonSnippet(origin: string, token?: string | null): string {
-  const t = tokenOrPlaceholder(token);
+export function buildMcpJsonSnippet(origin: string, token?: string | null, includePlaintext: boolean = false): string {
+  const t = tokenOrPlaceholder(token, includePlaintext);
   return JSON.stringify(
     {
       mcpServers: {
@@ -201,8 +202,14 @@ export function buildMcpJsonSnippet(origin: string, token?: string | null): stri
   );
 }
 
-export function buildMcpPrompt(origin: string, scopes: string[], lang: PromptLang, token?: string | null): string {
-  const t = tokenOrPlaceholder(token);
+export function buildMcpPrompt(
+  origin: string,
+  scopes: string[],
+  lang: PromptLang,
+  token?: string | null,
+  includePlaintext: boolean = false,
+): string {
+  const t = tokenOrPlaceholder(token, includePlaintext);
   const endpoint = mcpEndpoint(origin);
   const summary = describeScopesSummary(scopes, lang);
   const hasWrite = scopes.some((s) => s === 'keys:write' || s === 'keys:delete' || s === 'settings:write');
@@ -218,8 +225,12 @@ export function buildMcpPrompt(origin: string, scopes: string[], lang: PromptLan
     if (hasSecretRead) {
       rules.push('3. 该令牌包含存量 Key 明文读取权限，除我明确要求写入本地配置外，不要主动读取或输出任何 Key 明文。');
     }
+    const placeholderNote =
+      t === '<YOUR_CLOUDBORNE_PAT>'
+        ? '（请把下方 `<YOUR_CLOUDBORNE_PAT>` 替换成我单独提供或存于本机环境变量中的令牌）'
+        : '';
     return [
-      '请帮我接入 Cloudborne 中转站的 Remote MCP 服务，用于查看或管理我的账号设置：',
+      `请帮我接入 Cloudborne 中转站的 Remote MCP 服务，用于查看或管理我的账号设置${placeholderNote}：`,
       '- 传输类型：Streamable HTTP',
       `- MCP 地址：${endpoint}`,
       `- 请求头：Authorization: Bearer ${t}`,
@@ -241,8 +252,12 @@ export function buildMcpPrompt(origin: string, scopes: string[], lang: PromptLan
   if (hasSecretRead) {
     rules.push('3. This token can reveal existing API key secrets; never inspect or output plaintext keys unless I explicitly ask you to write them into a local config.');
   }
+  const placeholderNote =
+    t === '<YOUR_CLOUDBORNE_PAT>'
+      ? ' (replace `<YOUR_CLOUDBORNE_PAT>` with the token I provide separately or store in an environment variable)'
+      : '';
   return [
-    'Please connect the Cloudborne Relay Remote MCP server so you can inspect and manage my account settings:',
+    `Please connect the Cloudborne Relay Remote MCP server so you can inspect and manage my account settings${placeholderNote}:`,
     '- Transport: Streamable HTTP',
     `- MCP Endpoint: ${endpoint}`,
     `- Header: Authorization: Bearer ${t}`,
@@ -255,8 +270,14 @@ export function buildMcpPrompt(origin: string, scopes: string[], lang: PromptLan
   ].join('\n');
 }
 
-export function buildRestPrompt(origin: string, scopes: string[], lang: PromptLang, token?: string | null): string {
-  const t = tokenOrPlaceholder(token);
+export function buildRestPrompt(
+  origin: string,
+  scopes: string[],
+  lang: PromptLang,
+  token?: string | null,
+  includePlaintext: boolean = false,
+): string {
+  const t = tokenOrPlaceholder(token, includePlaintext);
   const base = `${normalizeOrigin(origin)}/api/v1`;
   const schemaUrl = openApiEndpoint(origin);
   const summary = describeScopesSummary(scopes, lang);
