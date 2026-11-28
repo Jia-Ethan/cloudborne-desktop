@@ -333,6 +333,9 @@ impl Client {
         if agent_tokens_collection && matches!(status.as_u16(), 404 | 405 | 501) {
             return Err(Other(Error::AgentTokensUnsupported));
         }
+        if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+            return Err(Other(Error::RelayUnavailable(status.as_u16())));
+        }
         let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let parsed = serde_json::from_str::<Envelope>(&body);
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -361,6 +364,9 @@ impl Client {
             } else {
                 friendly(&env)
             })));
+        }
+        if !status.is_success() {
+            return Err(Other(Error::Api(format!("HTTP {status}"))));
         }
         serde_json::from_value(env.data.unwrap_or(Value::Null))
             .map_err(|e| Other(Error::Api(tr_fmt!("响应格式不符：{e}", "Unexpected response format: {e}"))))

@@ -68,6 +68,28 @@ pub fn delete_agent_pat(store: &dyn Store, user_id: i64) -> Result<()> {
     store.delete(&agent_pat_key(user_id))
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingAgentRevoke {
+    pub id: i64,
+    pub origin: String,
+}
+
+pub fn load_pending_agent_revokes(store: &dyn Store, user_id: i64) -> Result<Vec<PendingAgentRevoke>> {
+    let Some(raw) = store.get(&format!("agent-pat-revokes-{user_id}"))? else {
+        return Ok(vec![]);
+    };
+    serde_json::from_str(&raw).map_err(|_| Error::Config("Invalid pending assistant revocation records".into()))
+}
+
+pub fn save_pending_agent_revokes(store: &dyn Store, user_id: i64, pending: &[PendingAgentRevoke]) -> Result<()> {
+    let key = format!("agent-pat-revokes-{user_id}");
+    if pending.is_empty() {
+        return store.delete(&key);
+    }
+    let value = serde_json::to_string(pending).map_err(|e| Error::Other(e.to_string()))?;
+    store.set(&key, &value)
+}
+
 fn password_key(user_id: i64) -> String {
     format!("password.{user_id}")
 }

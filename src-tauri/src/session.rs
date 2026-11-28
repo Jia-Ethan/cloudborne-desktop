@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat};
+use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
 use crate::api::{admin_origin, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
@@ -232,6 +232,10 @@ impl Session {
         a.upsert(user.id, &user.email, &user.username, t);
         a.set_has_password(user.id, has);
         self.save_index(&a);
+        drop(a);
+        if self.retry_pending_agent_revokes(user.id).await.is_err() {
+            eprintln!("cloudborne assistant: could not update pending PAT revocations");
+        }
         Ok(())
     }
 
@@ -310,7 +314,7 @@ impl Session {
     /// account hands over to the next signed-in one; returns the new active id.
     pub async fn remove(&self, user_id: i64) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
-        let deleted_pat = self.clear_agent_pat(user_id).await;
+        self.clear_agent_pat(user_id).await?;
         let gone = {
             let mut a = self.accounts.lock().await;
             let gone = a.remove(user_id);
@@ -322,7 +326,6 @@ impl Session {
         }
         accounts::delete_tokens(self.store.as_ref(), user_id)?;
         let _ = accounts::delete_password(self.store.as_ref(), user_id);
-        deleted_pat?;
         Ok(self.accounts.lock().await.active_signed_in())
     }
 
@@ -332,7 +335,7 @@ impl Session {
     pub async fn logout(&self) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
         let Some(id) = self.accounts.lock().await.active else { return Ok(None) };
-        let deleted_pat = self.clear_agent_pat(id).await;
+        self.clear_agent_pat(id).await?;
         let tokens = {
             let mut a = self.accounts.lock().await;
             let tokens = a.get(id).and_then(|x| x.tokens.clone());
@@ -344,7 +347,6 @@ impl Session {
             self.client.logout(t.refresh_token.as_deref()).await;
         }
         accounts::delete_tokens(self.store.as_ref(), id)?;
-        deleted_pat?;
         Ok(self.accounts.lock().await.active_signed_in())
     }
 
@@ -352,7 +354,15 @@ impl Session {
         let _guard = self.assistant_pat.lock().await;
         match self.provision_agent_pat(user_id).await {
             Ok(token) => Ok(Some(token)),
-            Err(Error::AgentTokensUnsupported) => Ok(None),
+            Err(error @ (Error::AgentTokensUnsupported | Error::RelayUnavailable(_) | Error::Network(_))) => {
+                let reason = match error {
+                    Error::AgentTokensUnsupported => "PAT API unavailable".to_owned(),
+                    Error::RelayUnavailable(status) => format!("HTTP {status}"),
+                    _ => "network error".to_owned(),
+                };
+                eprintln!("cloudborne assistant: continuing without MCP ({reason})");
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -361,10 +371,13 @@ impl Session {
         let c = &self.client;
         let stored = accounts::load_agent_pat(self.store.as_ref(), user_id)?;
         let existing = self.authed_as(user_id, |a| async move { c.agent_tokens_list(&a).await }).await?;
-        let cached = stored.filter(|pat| pat.origin == c.origin());
-        let old = cached.as_ref().and_then(|pat| existing.iter().find(|token| token.id == pat.id));
+        let cached = stored.as_ref().filter(|pat| pat.origin == c.origin());
+        let old = cached.and_then(|pat| existing.iter().find(|token| token.id == pat.id));
         if let Some(pat) = cached.filter(|pat| !pat.token.is_empty() && old.is_some_and(is_readonly_assistant)) {
-            return Ok(pat.token);
+            return Ok(pat.token.clone());
+        }
+        if let Some(pat) = stored.as_ref().filter(|pat| pat.origin != c.origin()) {
+            self.record_pending_agent_revoke(user_id, pat.id, &pat.origin)?;
         }
 
         let req = &CreateAgentTokenRequest {
@@ -377,30 +390,60 @@ impl Session {
         let created = self.authed_as(user_id, |a| async move { c.agent_token_create(&a, req).await }).await?;
         let id = created.agent_token.id;
         if created.token.is_empty() || !is_readonly_assistant(&created.agent_token) {
-            self.revoke_agent_pat(user_id, id).await;
+            self.revoke_or_track_agent_pat(user_id, id, c.origin()).await?;
             return Err(Error::Api(crate::lang::tr("中转站未返回只读助手令牌", "The relay did not return a read-only assistant token").into()));
         }
         let pat = ManagedAgentPat { id, token: created.token, origin: c.origin().into() };
         if let Err(error) = accounts::save_agent_pat(self.store.as_ref(), user_id, &pat) {
-            self.revoke_agent_pat(user_id, id).await;
+            self.revoke_or_track_agent_pat(user_id, id, c.origin()).await?;
             return Err(error);
         }
         if let Some(old) = old.filter(|old| old.id != id && old.status == "active") {
-            self.revoke_agent_pat(user_id, old.id).await;
+            self.revoke_or_track_agent_pat(user_id, old.id, c.origin()).await?;
         }
         Ok(pat.token)
     }
 
-    async fn revoke_agent_pat(&self, user_id: i64, id: i64) {
+    async fn revoke_agent_pat(&self, user_id: i64, id: i64) -> Result<()> {
         let c = &self.client;
-        let _ = self.authed_as(user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await;
+        self.authed_as(user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await
+    }
+
+    fn record_pending_agent_revoke(&self, user_id: i64, id: i64, origin: &str) -> Result<()> {
+        let mut pending = accounts::load_pending_agent_revokes(self.store.as_ref(), user_id)?;
+        let record = PendingAgentRevoke { id, origin: origin.to_owned() };
+        if !pending.contains(&record) {
+            pending.push(record);
+            accounts::save_pending_agent_revokes(self.store.as_ref(), user_id, &pending)?;
+        }
+        Ok(())
+    }
+
+    async fn revoke_or_track_agent_pat(&self, user_id: i64, id: i64, origin: &str) -> Result<()> {
+        if origin != self.client.origin() || self.revoke_agent_pat(user_id, id).await.is_err() {
+            self.record_pending_agent_revoke(user_id, id, origin)?;
+            eprintln!("cloudborne assistant: PAT revocation pending");
+        }
+        Ok(())
+    }
+
+    async fn retry_pending_agent_revokes(&self, user_id: i64) -> Result<()> {
+        let pending = accounts::load_pending_agent_revokes(self.store.as_ref(), user_id)?;
+        let mut remaining = Vec::new();
+        for record in &pending {
+            if record.origin != self.client.origin() || self.revoke_agent_pat(user_id, record.id).await.is_err() {
+                remaining.push(record.clone());
+            }
+        }
+        if remaining.len() != pending.len() {
+            accounts::save_pending_agent_revokes(self.store.as_ref(), user_id, &remaining)?;
+        }
+        Ok(())
     }
 
     async fn clear_agent_pat(&self, user_id: i64) -> Result<()> {
-        if let Ok(Some(pat)) = accounts::load_agent_pat(self.store.as_ref(), user_id) {
-            if pat.origin == self.client.origin() {
-                self.revoke_agent_pat(user_id, pat.id).await;
-            }
+        if let Some(pat) = accounts::load_agent_pat(self.store.as_ref(), user_id)? {
+            self.revoke_or_track_agent_pat(user_id, pat.id, &pat.origin).await?;
         }
         accounts::delete_agent_pat(self.store.as_ref(), user_id)
     }
@@ -578,6 +621,79 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn assistant_falls_back_on_server_or_transport_failure() {
+        for responses in [
+            vec![("503 Service Unavailable", r#"{"code":503,"message":"offline"}"#.into())],
+            vec![ok(json!([])), ("502 Bad Gateway", "gateway unavailable".into())],
+            vec![], // The listener closes before any response can be received.
+        ] {
+            let request_count = responses.len();
+            let (origin, seen) = serve(responses).await;
+            let dir = tempfile::tempdir().unwrap();
+            let s = session(dir.path(), &origin);
+            sign_in(&s, 3).await;
+            assert!(s.ensure_agent_pat(3).await.unwrap().is_none());
+            assert_eq!(s.active().await, Some(3));
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+            assert_eq!(seen.await.unwrap().len(), request_count);
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_propagates_real_unauthorized_but_degrades_when_refresh_is_unavailable() {
+        for refresh_status in ["401 Unauthorized", "503 Service Unavailable"] {
+            let (origin, seen) = serve(vec![
+                ("401 Unauthorized", "{}".into()),
+                (refresh_status, "{}".into()),
+            ]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let s = session(dir.path(), &origin);
+            sign_in(&s, 3).await;
+            let result = s.ensure_agent_pat(3).await;
+            if refresh_status.starts_with("401") {
+                assert!(matches!(result, Err(Error::Unauthorized)));
+            } else {
+                assert!(result.unwrap().is_none());
+                assert_eq!(s.active().await, Some(3));
+            }
+            let requests = seen.await.unwrap();
+            assert!(requests[1].starts_with("POST /api/v1/auth/refresh "));
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_keeps_a_failed_revocation_for_the_next_login_to_the_same_relay() {
+        let (origin, seen) = serve(vec![
+            ("503 Service Unavailable", String::new()), ok(Value::Null),
+            ok(json!({"id": 7, "revoked": true})),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 3).await;
+        let pat = ManagedAgentPat { id: 7, token: "dummy-logout-pat".into(), origin: origin.clone() };
+        accounts::save_agent_pat(s.store.as_ref(), 3, &pat).unwrap();
+
+        assert_eq!(s.logout().await.unwrap(), None);
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+        let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&pending).unwrap(), json!([{"id": 7, "origin": origin}]));
+
+        let (other_origin, other_seen) = serve(vec![]).await;
+        let other = session(dir.path(), &other_origin);
+        sign_in(&other, 3).await;
+        assert_eq!(other.store.get("agent-pat-revokes-3").unwrap(), Some(pending));
+        assert!(other_seen.await.unwrap().is_empty());
+
+        let restarted = session(dir.path(), &origin);
+        sign_in(&restarted, 3).await;
+        assert!(accounts::load_pending_agent_revokes(restarted.store.as_ref(), 3).unwrap().is_empty());
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+        assert!(requests[1].starts_with("POST /api/v1/auth/logout "));
+        assert!(requests[2].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+    }
+
+    #[tokio::test]
     async fn removing_an_inactive_account_clears_its_pat_even_when_revoke_fails() {
         let (origin, seen) = serve(vec![
             ("503 Service Unavailable", r#"{"code":503,"message":"offline"}"#.into()), ok(Value::Null),
@@ -593,6 +709,9 @@ pub(crate) mod tests {
         assert_eq!(s.remove(3).await.unwrap(), Some(4));
         assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
         assert!(accounts::load_agent_pat(s.store.as_ref(), 4).unwrap().is_some());
+        let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&pending).unwrap(), json!([{"id": 13, "origin": origin}]));
+        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 4).unwrap().is_empty());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/13 "));
         assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-jwt-3")));

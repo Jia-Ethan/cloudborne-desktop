@@ -16,6 +16,8 @@ pub enum Error {
     Config(String),
     #[error("{0}")]
     Api(String),
+    #[error("{}", tr_fmt!("中转站请求失败（HTTP {}）", "Relay request failed (HTTP {})", .0))]
+    RelayUnavailable(u16),
     #[error("{}", crate::lang::tr("中转站暂不支持 Agent Tokens", "The relay does not support Agent Tokens"))]
     AgentTokensUnsupported,
     #[error("{}", crate::lang::tr("登录已失效，请重新登录", "Your session has expired. Please sign in again."))]
