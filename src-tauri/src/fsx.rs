@@ -16,7 +16,7 @@ pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
     if !path.exists() {
         return Ok(None);
     }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ");
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%9fZ");
     let name = path
         .file_name()
         .ok_or_else(|| Error::Config(format!("not a file: {}", path.display())))?
@@ -33,24 +33,29 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::Config(format!("no parent dir: {}", path.display())))?;
     fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    let tmp = dir.join(format!(
-        ".{}.cloudborne-tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        f.write_all(contents.as_bytes()).map_err(|e| Error::io(&tmp, e))?;
-        f.sync_all().map_err(|e| Error::io(&tmp, e))?;
-    }
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    } else {
-        restrict_new_file(&tmp);
-    }
-    fs::rename(&tmp, path).map_err(|e| {
+    let tmp = dir.join(format!(".cloudborne-{}.tmp", uuid::Uuid::new_v4()));
+    let permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|e| Error::io(&tmp, e))?;
+        file.write_all(contents.as_bytes()).map_err(|e| Error::io(&tmp, e))?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions).map_err(|e| Error::io(&tmp, e))?;
+        }
+        file.sync_all().map_err(|e| Error::io(&tmp, e))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        Error::io(path, e)
-    })
+    }
+    result
 }
 
 /// Writes a file only the current user can read, whatever it was before.
@@ -159,21 +164,22 @@ pub fn replace_verified(
     verify: impl Fn(&str) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     verify(new)?;
-    let existed = path.exists();
     let bak = backup(path)?;
     write_atomic(path, new)?;
-    let landed = read_or_empty(path)?;
-    if let Err(e) = verify(&landed) {
+    let verified = fs::read_to_string(path).map_err(|e| Error::io(path, e)).and_then(|landed| verify(&landed));
+    if let Err(error) = verified {
         match &bak {
             Some(b) => {
-                let _ = fs::copy(b, path);
+                let original = fs::read_to_string(b).map_err(|e| Error::io(b, e))?;
+                write_atomic(path, &original)?;
             }
-            None if !existed => {
-                let _ = fs::remove_file(path);
-            }
-            None => {}
+            None => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(path, e)),
+            },
         }
-        return Err(e);
+        return Err(error);
     }
     Ok(bak)
 }

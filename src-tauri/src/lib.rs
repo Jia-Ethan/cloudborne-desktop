@@ -7,6 +7,7 @@ mod error;
 mod fsx;
 mod install;
 mod lang;
+mod mcp;
 mod window;
 mod session;
 mod state;
@@ -42,6 +43,9 @@ pub fn run() {
             commands::agent_token_update,
             commands::agent_token_revoke,
             commands::agent_token_audit_logs,
+            commands::mcp_tools_status,
+            commands::mcp_connect_tool,
+            commands::mcp_disconnect_tool,
             commands::tools_status,
             commands::groups_for,
             commands::connect_tool,

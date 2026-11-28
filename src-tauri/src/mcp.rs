@@ -1,0 +1,789 @@
+//! Cloudborne MCP entries in the local Claude Code and Codex configs.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use toml_edit::DocumentMut;
+
+use crate::api::{AgentToken, CreatedAgentToken};
+use crate::error::{Error, Result};
+use crate::fsx;
+use crate::lang::tr;
+use crate::state::{self, McpChange, McpMetadata, McpRestore};
+use crate::tools::{self, detect, ToolId};
+
+const SERVER: &str = "cloudborne";
+const BEGIN: &str = "# >>> cloudborne-mcp";
+const END: &str = "# <<< cloudborne-mcp";
+pub const READONLY_SCOPES: [&str; 5] = [
+    "profile:read",
+    "pricing:read",
+    "usage:read",
+    "billing:read",
+    "keys:read",
+];
+
+pub fn url(origin: &str) -> String {
+    format!("{}/api/v1/mcp", origin.trim_end_matches('/'))
+}
+
+pub fn preset_scopes(preset: &str) -> Result<Vec<String>> {
+    let mut scopes = READONLY_SCOPES.map(String::from).to_vec();
+    match preset {
+        "readonly" => (),
+        "key_manager" => scopes.extend(["keys:write".into(), "settings:write".into()]),
+        _ => {
+            return Err(Error::Other(
+                tr("不支持的 MCP 权限预设", "Unknown MCP scope preset").into(),
+            ))
+        }
+    }
+    Ok(scopes)
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTool {
+    Claude,
+    Codex,
+}
+
+impl McpTool {
+    pub fn from_id(id: &str) -> Result<Self> {
+        match id {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            _ => Err(Error::Other(
+                tr("不支持的 MCP 工具", "Unknown MCP tool").into(),
+            )),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    fn tool_id(self) -> ToolId {
+        match self {
+            Self::Claude => ToolId::Claude,
+            Self::Codex => ToolId::Codex,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.tool_id().display_name()
+    }
+
+    fn path(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Claude => home.join(".claude.json"),
+            Self::Codex => tools::codex::config_path(home),
+        }
+    }
+
+    fn status(self, home: &Path, connected: bool, meta: Option<&McpMetadata>) -> McpToolStatus {
+        McpToolStatus {
+            id: self,
+            name: self.name(),
+            installed: detect::locate(self.tool_id(), home).is_some(),
+            connected,
+            config_path: self.path(home).display().to_string(),
+            token_id: meta.map(|m| m.token_id),
+            token_prefix: meta.map(|m| m.token_prefix.clone()),
+            scopes: meta.map(|m| m.scopes.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct McpToolStatus {
+    id: McpTool,
+    name: &'static str,
+    installed: bool,
+    connected: bool,
+    config_path: String,
+    token_id: Option<i64>,
+    token_prefix: Option<String>,
+    scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct McpConnectResult {
+    pub tool: McpToolStatus,
+    pub token: AgentToken,
+}
+
+fn hash(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn claude_json(text: &str) -> Result<Map<String, Value>> {
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let object: Map<String, Value> = serde_json::from_str(text)
+        .map_err(|_| Error::Config("~/.claude.json must be a JSON object".into()))?;
+    if object
+        .get("mcpServers")
+        .is_some_and(|servers| !servers.is_object())
+    {
+        return Err(Error::Config(
+            "mcpServers in ~/.claude.json must be an object".into(),
+        ));
+    }
+    Ok(object)
+}
+
+fn claude_entry(config: &Map<String, Value>) -> Option<&Value> {
+    config.get("mcpServers")?.get(SERVER)
+}
+
+fn is_claude_managed(entry: &Value, origin: &str, authorization_hash: &str) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("http")
+        && entry.get("url").and_then(Value::as_str) == Some(url(origin).as_str())
+        && entry
+            .pointer("/headers/Authorization")
+            .and_then(Value::as_str)
+            .is_some_and(|authorization| hash(authorization) == authorization_hash)
+}
+
+fn connect_claude(
+    raw: &str,
+    origin: &str,
+    token: &str,
+    metadata: Option<&McpMetadata>,
+) -> Result<(String, McpRestore)> {
+    let mut config = claude_json(raw)?;
+    let prior = claude_entry(&config);
+    let (previous, had_entry, had_servers) = match metadata {
+        Some(McpMetadata {
+            restore:
+                McpRestore::Claude {
+                    previous,
+                    had_entry,
+                    had_servers,
+                    authorization_hash,
+                },
+            origin,
+            ..
+        }) if prior.is_none()
+            || prior.is_some_and(|entry| is_claude_managed(entry, origin, authorization_hash)) =>
+        {
+            (previous.clone(), *had_entry, *had_servers)
+        }
+        _ => (
+            prior.cloned().unwrap_or(Value::Null),
+            prior.is_some(),
+            config.contains_key("mcpServers"),
+        ),
+    };
+    let auth = format!("Bearer {token}");
+    let entry = json!({"type": "http", "url": url(origin), "headers": {"Authorization": auth}});
+    config
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("mcpServers validated")
+        .insert(SERVER.into(), entry);
+    let restore = McpRestore::Claude {
+        previous,
+        had_entry,
+        had_servers,
+        authorization_hash: hash(&auth),
+    };
+    Ok((fsx::render_json_like(&Value::Object(config), raw), restore))
+}
+
+fn disconnect_claude(raw: &str, metadata: Option<&McpMetadata>) -> Result<String> {
+    let Some(McpMetadata {
+        restore:
+            McpRestore::Claude {
+                previous,
+                had_entry,
+                had_servers,
+                authorization_hash,
+            },
+        origin,
+        ..
+    }) = metadata
+    else {
+        return Ok(raw.into());
+    };
+    let mut config = claude_json(raw)?;
+    // A replacement written by Claude Code or the user belongs to them.
+    if claude_entry(&config)
+        .is_some_and(|entry| !is_claude_managed(entry, origin, authorization_hash))
+    {
+        return Ok(raw.into());
+    }
+    if *had_entry {
+        config
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("mcpServers validated")
+            .insert(SERVER.into(), previous.clone());
+    } else if let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        servers.shift_remove(SERVER);
+        if servers.is_empty() && !had_servers {
+            config.shift_remove("mcpServers");
+        }
+    } else {
+        return Ok(raw.into());
+    }
+    Ok(fsx::render_json_like(&Value::Object(config), raw))
+}
+
+fn codex_toml(text: &str) -> Result<DocumentMut> {
+    text.parse()
+        .map_err(|_| Error::Config("~/.codex/config.toml must be valid TOML".into()))
+}
+
+fn codex_block(text: &str) -> Result<Option<Range<usize>>> {
+    let mut start = None;
+    let mut block = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        match line.trim_end_matches(['\r', '\n']) {
+            BEGIN if start.is_none() && block.is_none() => start = Some(offset),
+            END if start.is_some() && block.is_none() => {
+                block = start.take().map(|s| s..offset + line.len())
+            }
+            BEGIN | END => {
+                return Err(Error::Config(
+                    "unexpected Cloudborne MCP marker in ~/.codex/config.toml".into(),
+                ))
+            }
+            _ => (),
+        }
+        offset += line.len();
+    }
+    if start.is_some() {
+        return Err(Error::Config(
+            "missing Cloudborne MCP end marker in ~/.codex/config.toml".into(),
+        ));
+    }
+    Ok(block)
+}
+
+fn codex_has_server(doc: &DocumentMut) -> bool {
+    doc.get("mcp_servers")
+        .and_then(|servers| servers.get(SERVER))
+        .is_some()
+}
+
+fn is_codex_managed(doc: &DocumentMut, origin: &str, authorization_hash: &str) -> bool {
+    let Some(server) = doc
+        .get("mcp_servers")
+        .and_then(|servers| servers.get(SERVER))
+    else {
+        return false;
+    };
+    server.get("url").and_then(toml_edit::Item::as_str) == Some(url(origin).as_str())
+        && server
+            .get("http_headers")
+            .and_then(toml_edit::Item::as_inline_table)
+            .and_then(|headers| headers.get("Authorization"))
+            .and_then(toml_edit::Value::as_str)
+            .is_some_and(|authorization| hash(authorization) == authorization_hash)
+}
+
+fn strip_codex(text: &str, mut block: Range<usize>, added_newline: bool) -> Result<String> {
+    let complete = codex_toml(text)?;
+    let marked = codex_toml(&text[block.clone()])?;
+    if !codex_has_server(&complete) || !codex_has_server(&marked) {
+        return Err(Error::Config(
+            "Cloudborne MCP markers do not enclose the Codex server".into(),
+        ));
+    }
+    if added_newline && block.end == text.len() && text[..block.start].ends_with('\n') {
+        block.start -= 1;
+    }
+    let mut outside = text.to_owned();
+    outside.replace_range(block, "");
+    if codex_has_server(&codex_toml(&outside)?) {
+        return Err(Error::Config(
+            "Codex Cloudborne MCP server is outside the marked block".into(),
+        ));
+    }
+    Ok(outside)
+}
+
+fn connect_codex(
+    raw: &str,
+    origin: &str,
+    token: &str,
+    metadata: Option<&McpMetadata>,
+) -> Result<(String, McpRestore)> {
+    let block = codex_block(raw)?;
+    let endpoint = toml_edit::Value::from(url(origin));
+    let auth = format!("Bearer {token}");
+    let authorization = toml_edit::Value::from(auth.as_str());
+    let body = format!("{BEGIN}\n[mcp_servers.{SERVER}]\nurl = {endpoint}\nhttp_headers = {{ Authorization = {authorization} }}\n{END}\n");
+    let (new, added_newline) = if let Some(block) = block {
+        let outside = strip_codex(raw, block.clone(), false)?;
+        refuse_codex_conflict(&outside)?;
+        let mut new = raw.to_owned();
+        new.replace_range(block, &body);
+        let added_newline = matches!(
+            metadata,
+            Some(McpMetadata {
+                restore: McpRestore::Codex {
+                    added_newline: true,
+                    ..
+                },
+                ..
+            })
+        );
+        (new, added_newline)
+    } else {
+        refuse_codex_conflict(raw)?;
+        let added_newline = !raw.is_empty() && !raw.ends_with('\n');
+        let separator = if added_newline { "\n" } else { "" };
+        (format!("{raw}{separator}{body}"), added_newline)
+    };
+    codex_toml(&new)?;
+    Ok((
+        new,
+        McpRestore::Codex {
+            added_newline,
+            authorization_hash: hash(&auth),
+        },
+    ))
+}
+
+fn refuse_codex_conflict(raw: &str) -> Result<()> {
+    if codex_has_server(&codex_toml(raw)?) {
+        return Err(Error::Config(
+            tr(
+                "Codex 已有手动配置的 cloudborne MCP，请先调整该条目",
+                "Codex already has a manually configured cloudborne MCP entry",
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn disconnect_codex(raw: &str, metadata: Option<&McpMetadata>) -> Result<String> {
+    let Some(block) = codex_block(raw)? else {
+        return Ok(raw.into());
+    };
+    let added_newline = matches!(
+        metadata,
+        Some(McpMetadata {
+            restore: McpRestore::Codex {
+                added_newline: true,
+                ..
+            },
+            ..
+        })
+    );
+    strip_codex(raw, block, added_newline)
+}
+
+fn load(home: &Path) -> Result<state::State> {
+    let mut state = state::load(home)?;
+    if let Some(change) = state.pending_mcp.take() {
+        let tool = McpTool::from_id(&change.tool)?;
+        let raw = fsx::read_or_empty(&tool.path(home))?;
+        let landed = change
+            .next
+            .as_ref()
+            .is_some_and(|meta| is_connected(tool, &raw, Some(meta)).unwrap_or(false));
+        if hash(&raw) == change.after || landed {
+            set_metadata(&mut state, change.tool, change.next);
+        }
+    }
+    Ok(state)
+}
+
+fn set_metadata(state: &mut state::State, tool: String, metadata: Option<McpMetadata>) {
+    match metadata {
+        Some(metadata) => {
+            state.mcp.insert(tool, metadata);
+        }
+        None => {
+            state.mcp.remove(&tool);
+        }
+    }
+}
+
+fn apply(
+    home: &Path,
+    tool: McpTool,
+    mut state: state::State,
+    raw: &str,
+    new: &str,
+    metadata: Option<McpMetadata>,
+) -> Result<()> {
+    let id = tool.id().to_owned();
+    if raw == new {
+        set_metadata(&mut state, id, metadata);
+        return state::save(home, &state);
+    }
+    // Commit the recovery record first, so interruption between the config
+    // rename and the next state save can be resolved from the on-disk config.
+    state.pending_mcp = Some(McpChange {
+        tool: id,
+        after: hash(new),
+        next: metadata,
+    });
+    state::save(home, &state)?;
+    let changed = fsx::replace_verified(&tool.path(home), new, |landed| {
+        if landed != new {
+            return Err(Error::Config(
+                "MCP config changed during verification".into(),
+            ));
+        }
+        Ok(())
+    });
+    // If this bookkeeping write fails, the recovery record is still enough.
+    if let Ok(recovered) = load(home) {
+        let _ = state::save(home, &recovered);
+    }
+    changed.map(|_| ())
+}
+
+fn is_connected(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Result<bool> {
+    let Some(meta) = metadata else {
+        return Ok(false);
+    };
+    match (tool, &meta.restore) {
+        (
+            McpTool::Claude,
+            McpRestore::Claude {
+                authorization_hash, ..
+            },
+        ) => Ok(claude_entry(&claude_json(raw)?)
+            .is_some_and(|entry| is_claude_managed(entry, &meta.origin, authorization_hash))),
+        (
+            McpTool::Codex,
+            McpRestore::Codex {
+                authorization_hash, ..
+            },
+        ) => {
+            let Some(block) = codex_block(raw)? else {
+                return Ok(false);
+            };
+            Ok(
+                is_codex_managed(&codex_toml(raw)?, &meta.origin, authorization_hash)
+                    && is_codex_managed(
+                        &codex_toml(&raw[block])?,
+                        &meta.origin,
+                        authorization_hash,
+                    ),
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+pub fn statuses(home: &Path) -> Result<Vec<McpToolStatus>> {
+    let _guard = state::lock_config()?;
+    let state = load(home)?;
+    [McpTool::Claude, McpTool::Codex]
+        .into_iter()
+        .map(|tool| {
+            let metadata = state.mcp.get(tool.id());
+            let raw = fsx::read_or_empty(&tool.path(home))?;
+            Ok(tool.status(home, is_connected(tool, &raw, metadata)?, metadata))
+        })
+        .collect()
+}
+
+pub fn connect(
+    home: &Path,
+    tool: McpTool,
+    user_id: i64,
+    origin: &str,
+    created: &CreatedAgentToken,
+) -> Result<McpToolStatus> {
+    let _guard = state::lock_config()?;
+    let state = load(home)?;
+    let raw = fsx::read_or_empty(&tool.path(home))?;
+    let previous = state.mcp.get(tool.id());
+    let (new, restore) = match tool {
+        McpTool::Claude => connect_claude(&raw, origin, &created.token, previous)?,
+        McpTool::Codex => connect_codex(&raw, origin, &created.token, previous)?,
+    };
+    let token = &created.agent_token;
+    let metadata = McpMetadata {
+        token_id: token.id,
+        token_prefix: token.token_prefix.clone(),
+        scopes: token.scopes.clone(),
+        user_id,
+        origin: origin.trim_end_matches('/').into(),
+        restore,
+    };
+    let status = tool.status(home, true, Some(&metadata));
+    apply(home, tool, state, &raw, &new, Some(metadata))?;
+    Ok(status)
+}
+
+pub fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMetadata>)> {
+    let _guard = state::lock_config()?;
+    let state = load(home)?;
+    let raw = fsx::read_or_empty(&tool.path(home))?;
+    let metadata = state.mcp.get(tool.id());
+    let new = match tool {
+        McpTool::Claude => disconnect_claude(&raw, metadata)?,
+        McpTool::Codex => disconnect_codex(&raw, metadata)?,
+    };
+    let removed = metadata.cloned();
+    if removed.is_some() || new != raw {
+        apply(home, tool, state, &raw, &new, None)?;
+    }
+    Ok((tool.status(home, false, None), removed))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::api::test_relay;
+
+    const ORIGIN: &str = "https://relay.example";
+
+    fn created(id: i64, token: &str) -> CreatedAgentToken {
+        let mut meta = test_relay::token();
+        meta["id"] = json!(id);
+        serde_json::from_value(json!({"token": token, "agent_token": meta})).unwrap()
+    }
+
+    #[test]
+    fn claude_merges_and_restores_prior_entry_after_reconnect() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let path = tool.path(home);
+        let previous = json!({"type": "stdio", "command": "example"});
+        let original = json!({"theme": "dark", "projects": {"demo": {}}, "mcpServers": {
+            "cloudborne": previous, "another": {"type": "stdio", "command": "example2"}
+        }});
+        fs::write(&path, original.to_string()).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-first")).unwrap();
+        let status = connect(home, tool, 3, ORIGIN, &created(8, "dummy-second")).unwrap();
+        let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["cloudborne"],
+            json!({
+                "type": "http", "url": "https://relay.example/api/v1/mcp", "headers": {"Authorization": "Bearer dummy-second"}
+            })
+        );
+        assert_eq!(
+            config["mcpServers"]["another"],
+            original["mcpServers"]["another"]
+        );
+        assert_eq!(config["projects"], original["projects"]);
+        assert_eq!(serde_json::to_value(status).unwrap()["token_id"], 8);
+        let persisted = fs::read_to_string(state::path(home)).unwrap();
+        assert!(!persisted.contains("dummy-first") && !persisted.contains("dummy-second"));
+        assert_eq!(state::load(home).unwrap().mcp["claude"].token_id, 8);
+        config["mcpServers"]["added"] = json!({"command": "added-during-install"});
+        fs::write(&path, config.to_string()).unwrap();
+
+        let (status, removed) = disconnect(home, tool).unwrap();
+        assert!(!status.connected);
+        assert_eq!(removed.unwrap().token_id, 8);
+        let restored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut expected = original;
+        expected["mcpServers"]["added"] = config["mcpServers"]["added"].clone();
+        assert_eq!(restored, expected);
+        assert!(state::load(home).unwrap().mcp.is_empty());
+        assert_eq!(
+            fs::read_dir(home)
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".claude.json.cloudborne-backup-"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn claude_distinguishes_an_absent_entry_from_explicit_null() {
+        for original in [
+            json!({"theme": "light"}),
+            json!({"mcpServers": {}}),
+            json!({"mcpServers": {"cloudborne": null}}),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let tool = McpTool::Claude;
+            let path = tool.path(home);
+            fs::write(&path, original.to_string()).unwrap();
+            connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+            disconnect(home, tool).unwrap();
+            let restored: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(restored, original);
+        }
+    }
+
+    #[test]
+    fn claude_disconnect_keeps_a_user_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let path = tool.path(home);
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+        assert!(statuses(home).unwrap()[0].connected);
+        let user = r#"{"mcpServers":{"cloudborne":{"command":"manual"}}}"#;
+        fs::write(&path, user).unwrap();
+        assert!(!statuses(home).unwrap()[0].connected);
+        disconnect(home, tool).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), user);
+    }
+
+    #[test]
+    fn codex_inference_and_mcp_can_install_and_remove_in_either_order() {
+        for mcp_first in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let tool = McpTool::Codex;
+            let path = tool.path(home);
+            let original = "# keep this comment\nmodel_provider = \"personal\"\n\n[mcp_servers.other]\ncommand = \"example\"\n";
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, original).unwrap();
+            let inference = || tools::connect(ToolId::Codex, home, &tools::test_conn()).unwrap();
+            let mcp = || connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+            if mcp_first {
+                mcp();
+                inference();
+            } else {
+                inference();
+                mcp();
+            }
+            let connected = fs::read_to_string(&path).unwrap();
+            let doc = codex_toml(&connected).unwrap();
+            assert!(fsx::has_block(&connected).unwrap());
+            assert_eq!(
+                doc["mcp_servers"]["other"]["command"].as_str(),
+                Some("example")
+            );
+            let entry = &doc["mcp_servers"]["cloudborne"];
+            assert_eq!(
+                entry["url"].as_str(),
+                Some("https://relay.example/api/v1/mcp")
+            );
+            let headers = entry["http_headers"].as_inline_table().unwrap();
+            assert_eq!(headers["Authorization"].as_str(), Some("Bearer dummy-pat"));
+
+            if mcp_first {
+                tools::disconnect(ToolId::Codex, home).unwrap();
+                assert!(statuses(home).unwrap()[1].connected);
+                disconnect(home, tool).unwrap();
+            } else {
+                disconnect(home, tool).unwrap();
+                assert!(tools::is_connected(ToolId::Codex, home).unwrap());
+                assert!(fsx::has_block(&fs::read_to_string(&path).unwrap()).unwrap());
+                tools::disconnect(ToolId::Codex, home).unwrap();
+            }
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn codex_reconnect_keeps_editable_content_outside_the_managed_block() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Codex;
+        let path = tool.path(home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "model = \"example\"";
+        fs::write(&path, original).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-first")).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(8, "dummy-second")).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.matches(BEGIN).count(), 1);
+        assert!(!raw.contains("dummy-first"));
+        disconnect(home, tool).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn invalid_or_conflicting_configs_are_left_untouched() {
+        for (tool, original) in [
+            (McpTool::Claude, r#"{"mcpServers":[]}"#),
+            (
+                McpTool::Codex,
+                "[mcp_servers.cloudborne]\nurl = \"https://personal.example\"\n",
+            ),
+            (McpTool::Codex, "# >>> cloudborne-mcp\n"),
+            (McpTool::Codex, "model = [\n"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let path = tool.path(home.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, original).unwrap();
+            assert!(connect(home.path(), tool, 3, ORIGIN, &created(7, "dummy-pat")).is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+            assert!(!state::path(home.path()).exists());
+        }
+    }
+
+    #[test]
+    fn inference_state_round_trips_with_mcp_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let original = json!({"previous": {"pi": {"defaultModel": "example"}}});
+        fsx::write_atomic(&state::path(home), &original.to_string()).unwrap();
+        assert!(state::load(home).unwrap().mcp.is_empty());
+        connect(home, McpTool::Claude, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+        tools::connect(ToolId::Claude, home, &tools::test_conn()).unwrap();
+        assert_eq!(state::load(home).unwrap().mcp["claude"].token_id, 7);
+        assert!(statuses(home).unwrap()[0].connected);
+        tools::disconnect(ToolId::Claude, home).unwrap();
+        assert!(statuses(home).unwrap()[0].connected);
+        disconnect(home, McpTool::Claude).unwrap();
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(state::path(home)).unwrap()).unwrap();
+        assert_eq!(saved, original);
+    }
+
+    #[test]
+    fn interrupted_state_write_recovers_on_either_side_of_the_config_rename() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let tool = McpTool::Claude;
+        let (new, restore) = connect_claude("", ORIGIN, "dummy-pat", None).unwrap();
+        let state = state::State {
+            pending_mcp: Some(McpChange {
+                tool: tool.id().into(),
+                after: hash(&new),
+                next: Some(McpMetadata {
+                    token_id: 7,
+                    token_prefix: "dummy".into(),
+                    scopes: vec!["profile:read".into()],
+                    user_id: 3,
+                    origin: ORIGIN.into(),
+                    restore,
+                }),
+            }),
+            ..Default::default()
+        };
+        state::save(home, &state).unwrap();
+        assert!(!statuses(home).unwrap()[0].connected);
+        fs::write(tool.path(home), new).unwrap();
+        let status = &statuses(home).unwrap()[0];
+        assert!(status.connected);
+        assert_eq!(status.token_id, Some(7));
+        disconnect(home, tool).unwrap();
+        assert!(state::load(home).unwrap().pending_mcp.is_none());
+        assert_eq!(
+            claude_json(&fs::read_to_string(tool.path(home)).unwrap()).unwrap(),
+            Map::new()
+        );
+    }
+}

@@ -363,7 +363,7 @@ impl Session {
     }
 
     /// Runs `f` with account `id`'s access token, refreshing once on 401.
-    async fn authed_as<T, F, Fut>(&self, id: i64, f: F) -> Result<T>
+    pub(crate) async fn authed_as<T, F, Fut>(&self, id: i64, f: F) -> Result<T>
     where
         F: Fn(String) -> Fut,
         Fut: Future<Output = Result<T>>,

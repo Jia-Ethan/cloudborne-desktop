@@ -47,6 +47,16 @@ fn toml_str(s: &str) -> String {
     toml_edit::Value::from(s).to_string().trim().to_string()
 }
 
+fn set_provider(doc: &mut DocumentMut, provider: &str) {
+    if let Some(current) = doc.get_mut("model_provider").and_then(Item::as_value_mut) {
+        let decor = current.decor().clone();
+        *current = toml_edit::Value::from(provider);
+        *current.decor_mut() = decor;
+    } else {
+        doc["model_provider"] = toml_edit::value(provider);
+    }
+}
+
 /// Sets the top-level `model_provider` to ours, returning the previous value.
 fn set_top_level_provider(text: &str) -> Result<(String, Option<String>)> {
     let mut doc = parse(text)?;
@@ -54,11 +64,7 @@ fn set_top_level_provider(text: &str) -> Result<(String, Option<String>)> {
     if prev.as_deref() == Some(PROVIDER_ID) {
         return Ok((text.to_string(), None));
     }
-    doc["model_provider"] = toml_edit::value(PROVIDER_ID);
-    // Make sure the key lands among the root keys, before any table header.
-    if let Some((mut key, _)) = doc.as_table_mut().get_key_value_mut("model_provider") {
-        key.leaf_decor_mut().clear();
-    }
+    set_provider(&mut doc, PROVIDER_ID);
     Ok((doc.to_string(), prev))
 }
 
@@ -117,7 +123,7 @@ pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
     let mut doc = parse(&without)?;
     if doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID) {
         match prev {
-            Some(p) => doc["model_provider"] = toml_edit::value(p),
+            Some(p) => set_provider(&mut doc, &p),
             None => {
                 doc.remove("model_provider");
             }

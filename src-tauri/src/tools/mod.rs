@@ -107,6 +107,7 @@ pub fn is_connected(tool: ToolId, home: &Path) -> Result<bool> {
 }
 
 pub fn connect(tool: ToolId, home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
+    let _guard = crate::state::lock_config()?;
     match tool {
         ToolId::Codex => codex::connect(home, conn),
         ToolId::Claude => claude::connect(home, conn),
@@ -118,6 +119,7 @@ pub fn connect(tool: ToolId, home: &Path, conn: &Connection) -> Result<Vec<PathB
 }
 
 pub fn disconnect(tool: ToolId, home: &Path) -> Result<Vec<PathBuf>> {
+    let _guard = crate::state::lock_config()?;
     match tool {
         ToolId::Codex => codex::disconnect(home),
         ToolId::Claude => claude::disconnect(home),
