@@ -12,15 +12,80 @@ use crate::lang::tr;
 use crate::tr_fmt;
 
 pub const DEFAULT_ORIGIN: &str = "https://api.cloudborne.cn";
-/// The public origin answers 404 for `/api/v1/admin/...`; admin calls go here.
-pub const ADMIN_ORIGIN: &str = "https://ops.cloudborne.cn";
 
-/// Where admin calls go: the override origin when one is set (a test relay
-/// serves both), otherwise the ops origin.
-pub fn admin_origin(override_origin: Option<&str>) -> String {
-    match override_origin.map(str::trim).filter(|o| !o.is_empty()) {
-        Some(o) => o.trim_end_matches('/').to_string(),
-        None => ADMIN_ORIGIN.to_string(),
+/// Local-only admin surface settings. Never hardcoded in public builds so the
+/// operator origin and access credentials stay out of distributed binaries.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminConfig {
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub cf_access_client_id: Option<String>,
+    #[serde(default)]
+    pub cf_access_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("origin", &self.origin)
+            .field("cf_access_client_id", &self.cf_access_client_id)
+            .field(
+                "cf_access_client_secret",
+                &self.cf_access_client_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+impl AdminConfig {
+    #[cfg(test)]
+    pub fn from_origin(origin: &str) -> Self {
+        Self {
+            origin: origin.trim().trim_end_matches('/').to_string(),
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            origin: self.origin.trim().trim_end_matches('/').to_string(),
+            cf_access_client_id: non_empty_trimmed(self.cf_access_client_id.as_deref()),
+            cf_access_client_secret: non_empty_trimmed(self.cf_access_client_secret.as_deref()),
+        }
+    }
+
+    /// Resolves local admin settings: env overrides > local credential store >
+    /// `CLOUDBORNE_ORIGIN` override (a test relay serves both). Returns an
+    /// empty origin when unconfigured.
+    pub fn resolve(
+        stored: Option<AdminConfig>,
+        env_origin: Option<&str>,
+        env_cf_id: Option<&str>,
+        env_cf_secret: Option<&str>,
+        relay_override: Option<&str>,
+    ) -> Self {
+        let mut cfg = stored.unwrap_or_default().normalized();
+        if let Some(o) = non_empty_trimmed(env_origin) {
+            cfg.origin = o.trim_end_matches('/').to_string();
+        }
+        if let Some(id) = non_empty_trimmed(env_cf_id) {
+            cfg.cf_access_client_id = Some(id);
+        }
+        if let Some(secret) = non_empty_trimmed(env_cf_secret) {
+            cfg.cf_access_client_secret = Some(secret);
+        }
+        if cfg.origin.is_empty() {
+            if let Some(o) = non_empty_trimmed(relay_override) {
+                cfg.origin = o.trim_end_matches('/').to_string();
+            }
+        }
+        cfg
     }
 }
 
@@ -254,8 +319,9 @@ fn code_any<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i64, 
 
 pub struct Client {
     http: reqwest::Client,
+    admin_http: reqwest::Client,
     origin: String,
-    admin_origin: String,
+    admin_config: AdminConfig,
     user_agent: String,
 }
 
@@ -268,7 +334,12 @@ pub enum Method {
 }
 
 impl Client {
+    #[cfg(test)]
     pub fn new(origin: &str, admin_origin: &str, device_id: &str) -> Result<Self> {
+        Self::with_admin(origin, AdminConfig::from_origin(admin_origin), device_id)
+    }
+
+    pub fn with_admin(origin: &str, admin_config: AdminConfig, device_id: &str) -> Result<Self> {
         let ua = user_agent(device_id);
         let http = reqwest::Client::builder()
             .user_agent(ua.clone())
@@ -276,10 +347,20 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
+        // Never follow redirects on admin calls so access-gate credentials and
+        // bearer tokens cannot be forwarded to an external login redirect.
+        let admin_http = reqwest::Client::builder()
+            .user_agent(ua.clone())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self {
             http,
+            admin_http,
             origin: origin.trim_end_matches('/').to_string(),
-            admin_origin: admin_origin.trim_end_matches('/').to_string(),
+            admin_config: admin_config.normalized(),
             user_agent: ua,
         })
     }
@@ -333,6 +414,15 @@ impl Client {
         if agent_tokens_collection && matches!(status.as_u16(), 404 | 405 | 501) {
             return Err(Other(Error::AgentTokensUnsupported));
         }
+        if status.is_redirection() {
+            return Err(Other(Error::Api(
+                tr(
+                    "管理端接入鉴权未通过，请检查本机管理端访问凭据",
+                    "Admin access gate rejected this request; check local access credentials",
+                )
+                .into(),
+            )));
+        }
         if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             return Err(Other(Error::RelayUnavailable(status.as_u16())));
         }
@@ -377,11 +467,12 @@ impl Client {
     }
 
     fn admin_url(&self, path: &str) -> String {
-        format!("{}/api/v1/admin{}", self.admin_origin, path)
+        format!("{}/api/v1/admin{}", self.admin_config.origin, path)
     }
 
-    /// An admin API call on the ops origin with the same bearer token and
-    /// device-bound User-Agent. `path` is relative to `/api/v1/admin`.
+    /// An admin API call on the local-configured ops origin with the same
+    /// bearer token, device-bound User-Agent, and optional Cloudflare Access
+    /// service-token headers. `path` is relative to `/api/v1/admin`.
     /// Writes carry an `Idempotency-Key`, which some admin routes require.
     pub async fn admin(
         &self,
@@ -391,13 +482,43 @@ impl Client {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<Value> {
+        if self.admin_config.origin.is_empty() {
+            return Err(Error::Api(
+                tr(
+                    "管理端尚未配置：请在本机凭据目录写入 admin 配置后重试",
+                    "Admin surface is not configured on this machine; add local admin settings first",
+                )
+                .into(),
+            ));
+        }
+        let cf_headers = match (
+            self.admin_config.cf_access_client_id.as_deref(),
+            self.admin_config.cf_access_client_secret.as_deref(),
+        ) {
+            (Some(id), Some(secret)) => Some((id, secret)),
+            (None, None) => None,
+            _ => {
+                return Err(Error::Api(
+                    tr(
+                        "管理端访问凭据不完整：需要同时配置 Client ID 和 Client Secret",
+                        "Incomplete admin access credentials: both client ID and client secret are required",
+                    )
+                    .into(),
+                ));
+            }
+        };
         let url = self.admin_url(path);
         let req = match method {
-            Method::Get => self.http.get(url),
-            Method::Post => self.http.post(url),
-            Method::Put => self.http.put(url),
+            Method::Get => self.admin_http.get(url),
+            Method::Post => self.admin_http.post(url),
+            Method::Put => self.admin_http.put(url),
         };
         let mut req = req.query(query).bearer_auth(access);
+        if let Some((id, secret)) = cf_headers {
+            req = req
+                .header("CF-Access-Client-Id", id)
+                .header("CF-Access-Client-Secret", secret);
+        }
         if !matches!(method, Method::Get) {
             req = req.header("Idempotency-Key", uuid::Uuid::new_v4().to_string());
         }
@@ -855,12 +976,97 @@ mod tests {
     }
 
     #[test]
-    fn admin_calls_go_to_ops_unless_overridden() {
-        assert_eq!(admin_origin(None), "https://ops.cloudborne.cn");
-        assert_eq!(admin_origin(Some("  ")), "https://ops.cloudborne.cn");
-        assert_eq!(admin_origin(Some("http://127.0.0.1:8080/")), "http://127.0.0.1:8080");
-        let c = Client::new("https://api.cloudborne.cn", "https://ops.cloudborne.cn", "d").unwrap();
-        assert_eq!(c.admin_url("/users/3/balance"), "https://ops.cloudborne.cn/api/v1/admin/users/3/balance");
+    fn admin_config_resolves_without_hardcoded_ops_origin() {
+        let empty = AdminConfig::resolve(None, None, None, None, None);
+        assert_eq!(empty.origin, "");
+        assert_eq!(empty.cf_access_client_id, None);
+        assert_eq!(empty.cf_access_client_secret, None);
+
+        let fallback = AdminConfig::resolve(None, Some("  "), None, None, Some("http://127.0.0.1:8080/"));
+        assert_eq!(fallback.origin, "http://127.0.0.1:8080");
+
+        let stored = AdminConfig {
+            origin: "https://ops.example/".into(),
+            cf_access_client_id: Some("stored-id.access".into()),
+            cf_access_client_secret: Some("stored-secret".into()),
+        };
+        let resolved = AdminConfig::resolve(
+            Some(stored),
+            Some("https://override.example///"),
+            None,
+            Some("env-secret"),
+            Some("http://127.0.0.1:8080"),
+        );
+        assert_eq!(resolved.origin, "https://override.example");
+        assert_eq!(resolved.cf_access_client_id.as_deref(), Some("stored-id.access"));
+        assert_eq!(resolved.cf_access_client_secret.as_deref(), Some("env-secret"));
+
+        let dbg = format!("{resolved:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(!dbg.contains("env-secret"));
+
+        let c = Client::new("https://api.cloudborne.cn", "https://ops.example/", "d").unwrap();
+        assert_eq!(c.admin_url("/users/3/balance"), "https://ops.example/api/v1/admin/users/3/balance");
+    }
+
+    #[tokio::test]
+    async fn admin_calls_require_config_and_complete_access_headers() {
+        let unconfigured = Client::with_admin("https://api.cloudborne.cn", AdminConfig::default(), "d").unwrap();
+        assert!(matches!(
+            unconfigured.admin("jwt", Method::Get, "/users", &[], None).await,
+            Err(Error::Api(_))
+        ));
+
+        let partial = Client::with_admin(
+            "https://api.cloudborne.cn",
+            AdminConfig {
+                origin: "http://127.0.0.1:1".into(),
+                cf_access_client_id: Some("id-only.access".into()),
+                cf_access_client_secret: None,
+            },
+            "d",
+        )
+        .unwrap();
+        assert!(matches!(
+            partial.admin("jwt", Method::Get, "/users", &[], None).await,
+            Err(Error::Api(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn admin_calls_send_cf_access_headers_and_do_not_follow_redirects() {
+        let (origin, seen) = test_relay::serve(vec![
+            test_relay::ok(json!({"items": []})),
+            ("302 Found", "<html>redirect</html>".into()),
+        ])
+        .await;
+        let c = Client::with_admin(
+            &origin,
+            AdminConfig {
+                origin: origin.clone(),
+                cf_access_client_id: Some("client-123.access".into()),
+                cf_access_client_secret: Some("secret-xyz".into()),
+            },
+            "d",
+        )
+        .unwrap();
+
+        let ok_res = c
+            .admin("admin-jwt", Method::Post, "/users/3/balance", &[], Some(&json!({"amount": 1})))
+            .await
+            .unwrap();
+        assert_eq!(ok_res, json!({"items": []}));
+
+        let redirect_res = c.admin("admin-jwt", Method::Get, "/users", &[], None).await;
+        assert!(matches!(redirect_res, Err(Error::Api(_))));
+
+        let requests = seen.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /api/v1/admin/users/3/balance HTTP/1.1"));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer admin-jwt")));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("cf-access-client-id: client-123.access")));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("cf-access-client-secret: secret-xyz")));
+        assert!(requests[0].lines().any(|l| l.to_ascii_lowercase().starts_with("idempotency-key: ")));
     }
 
     #[test]

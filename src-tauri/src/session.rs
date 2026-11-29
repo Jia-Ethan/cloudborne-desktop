@@ -17,13 +17,19 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
-use crate::api::{admin_origin, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
+use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
 
 const DEVICE: &str = "device";
+const ADMIN_CONFIG: &str = "admin";
 const ASSISTANT_SOURCE: &str = "desktop_assistant";
 const ASSISTANT_NAME: &str = "Cloudborne Desktop · Built-in Assistant";
+
+fn load_admin_config(store: &dyn Store) -> Option<AdminConfig> {
+    let raw = store.get(ADMIN_CONFIG).ok()??;
+    serde_json::from_str::<AdminConfig>(&raw).ok().map(AdminConfig::normalized)
+}
 
 fn is_readonly_assistant(token: &AgentToken) -> bool {
     token.status == "active" && token.revoked_at.is_none() && token.source == ASSISTANT_SOURCE
@@ -172,10 +178,16 @@ impl Session {
     pub fn new() -> Result<Self> {
         let custom = std::env::var("CLOUDBORNE_ORIGIN").ok();
         let origin = custom.clone().unwrap_or_else(|| DEFAULT_ORIGIN.to_string());
-        let admin = admin_origin(custom.as_deref());
         let store = os_store();
+        let admin = AdminConfig::resolve(
+            load_admin_config(store.as_ref()),
+            std::env::var("CLOUDBORNE_ADMIN_ORIGIN").ok().as_deref(),
+            std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_ID").ok().as_deref(),
+            std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_SECRET").ok().as_deref(),
+            custom.as_deref(),
+        );
         Ok(Self {
-            client: Client::new(&origin, &admin, &device_id(store.as_ref()))?,
+            client: Client::with_admin(&origin, admin, &device_id(store.as_ref()))?,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
             assistant_pat: Mutex::new(()),
             store,
@@ -715,5 +727,30 @@ pub(crate) mod tests {
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/13 "));
         assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-jwt-3")));
+    }
+
+    #[test]
+    fn load_admin_config_reads_store_and_ignores_missing_or_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path().into());
+        assert_eq!(load_admin_config(&store), None);
+
+        store.set(ADMIN_CONFIG, "not-json").unwrap();
+        assert_eq!(load_admin_config(&store), None);
+
+        store
+            .set(
+                ADMIN_CONFIG,
+                r#"{"origin":" https://ops.example/ ","cf_access_client_id":" id.access ","cf_access_client_secret":" sec "}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            load_admin_config(&store),
+            Some(AdminConfig {
+                origin: "https://ops.example".into(),
+                cf_access_client_id: Some("id.access".into()),
+                cf_access_client_secret: Some("sec".into()),
+            })
+        );
     }
 }
