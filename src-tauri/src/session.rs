@@ -164,6 +164,12 @@ pub struct Pending2fa {
     pub remember: Option<String>,
 }
 
+enum PasswordUpdate<'a> {
+    Remember(&'a str),
+    Forget,
+    Keep,
+}
+
 pub struct Session {
     pub client: Client,
     store: Box<dyn Store>,
@@ -230,17 +236,30 @@ impl Session {
     /// `remember` the password is kept for one-click sign-in later; without it
     /// any remembered one is forgotten.
     pub async fn add(&self, user: &User, t: Tokens, remember: Option<&str>) -> Result<()> {
+        self.add_account(user, t, remember.map_or(PasswordUpdate::Forget, PasswordUpdate::Remember)).await
+    }
+
+    /// A finished Passkey login leaves the account's saved password intact.
+    pub async fn add_keeping_password(&self, user: &User, t: Tokens) -> Result<()> {
+        self.add_account(user, t, PasswordUpdate::Keep).await
+    }
+
+    async fn add_account(&self, user: &User, t: Tokens, password: PasswordUpdate<'_>) -> Result<()> {
         let _guard = self.assistant_pat.lock().await;
+        let mut a = self.accounts.lock().await;
         accounts::save_tokens(self.store.as_ref(), user.id, &t)?;
-        let has = match remember {
+        let has = match password {
             // Signing in worked either way; a password that failed to save is just not offered later.
-            Some(pw) => accounts::save_password(self.store.as_ref(), user.id, pw).is_ok(),
-            None => {
+            PasswordUpdate::Remember(pw) => accounts::save_password(self.store.as_ref(), user.id, pw).is_ok(),
+            PasswordUpdate::Forget => {
                 let _ = accounts::delete_password(self.store.as_ref(), user.id);
                 false
             }
+            PasswordUpdate::Keep => match accounts::load_password(self.store.as_ref(), user.id) {
+                Ok(password) => password.is_some(),
+                Err(_) => a.get(user.id).is_some_and(|account| account.has_password),
+            },
         };
-        let mut a = self.accounts.lock().await;
         a.upsert(user.id, &user.email, &user.username, t);
         a.set_has_password(user.id, has);
         self.save_index(&a);
@@ -562,6 +581,36 @@ pub(crate) mod tests {
         meta["source"] = json!(ASSISTANT_SOURCE);
         meta["scopes"] = json!(READONLY_SCOPES);
         meta
+    }
+
+    #[tokio::test]
+    async fn passkey_login_keeps_the_password_and_retries_pending_pat_revocations() {
+        let (origin, seen) = serve(vec![ok(json!({"id": 7, "revoked": true}))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        let user: User = serde_json::from_value(json!({"id": 3, "email": "user@example.com"})).unwrap();
+        let old = Tokens { access_token: "dummy-old".into(), refresh_token: None };
+        s.add(&user, old, Some("dummy-password")).await.unwrap();
+        sign_in(&s, 4).await;
+        assert_eq!(s.active().await, Some(4));
+        s.record_pending_agent_revoke(3, 7, &origin).unwrap();
+
+        let new = Tokens { access_token: "dummy-new".into(), refresh_token: Some("dummy-refresh".into()) };
+        s.add_keeping_password(&user, new).await.unwrap();
+
+        assert_eq!(s.active().await, Some(3));
+        assert!(s.list().await.iter().any(|a| a.user_id == 3 && a.active && a.signed_in && a.has_password));
+        assert_eq!(s.saved_login(3).await, Some((user.email, "dummy-password".into())));
+        let reloaded = Accounts::load(s.store.as_ref());
+        assert_eq!(reloaded.active_signed_in(), Some(3));
+        assert!(reloaded.get(3).unwrap().has_password);
+        let saved = reloaded.tokens(3).unwrap();
+        assert_eq!(saved.access_token, "dummy-new");
+        assert_eq!(saved.refresh_token.as_deref(), Some("dummy-refresh"));
+        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 3).unwrap().is_empty());
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+        assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
     }
 
     #[tokio::test]
