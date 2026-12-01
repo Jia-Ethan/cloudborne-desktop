@@ -24,6 +24,7 @@ pub fn run() {
         .manage(session)
         .manage(agent::SharedRuns::default())
         .manage(ddz::SharedLine::default())
+        .manage(desktop_auth::SharedDesktopAuth::default())
         .setup(|app| {
             let config = app.config().app.windows.first().cloned().expect("main window config");
             window::style(tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?).build()?;
@@ -33,6 +34,9 @@ pub fn run() {
             update::update_install,
             commands::login,
             commands::login_2fa,
+            commands::auth_capabilities,
+            commands::passkey_login_start,
+            commands::passkey_login_cancel,
             commands::logout,
             commands::me,
             commands::accounts_list,

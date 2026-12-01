@@ -3,13 +3,15 @@
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::agent;
 use crate::ddz;
 
 use crate::api::{ApiKey, Group, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
+use crate::desktop_auth::SharedDesktopAuth;
 use crate::error::{Error, Result};
 use crate::install::{self, InstallStarted};
 use crate::lang::tr;
@@ -57,6 +59,55 @@ pub async fn login_2fa(s: State<'_, Session>, code: String) -> Result<LoginOutco
         *s.pending_2fa.lock().await = None;
     }
     Ok(outcome)
+}
+
+#[derive(Serialize)]
+pub struct AuthCapabilities {
+    pub passkey_enabled: bool,
+    pub origin: String,
+}
+
+#[tauri::command]
+pub async fn auth_capabilities(s: State<'_, Session>) -> Result<AuthCapabilities> {
+    let settings = s.client.public_settings().await.unwrap_or_default();
+    Ok(AuthCapabilities {
+        passkey_enabled: settings.passkey_enabled,
+        origin: s.client.origin().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn passkey_login_start(
+    app: AppHandle,
+    s: State<'_, Session>,
+    auth: State<'_, SharedDesktopAuth>,
+    lang: Option<String>,
+) -> Result<User> {
+    let (user, tokens) = auth
+        .sign_in(&s.client, lang.as_deref(), |url| {
+            app.opener()
+                .open_url(String::from(url), None::<&str>)
+                .map_err(|_| {
+                    Error::Other(tr(
+                        "无法打开系统浏览器，请重试",
+                        "Could not open the system browser. Please try again.",
+                    ).into())
+                })
+        })
+        .await?;
+    s.add_keeping_password(&user, tokens).await?;
+    *s.pending_2fa.lock().await = None;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    Ok(user)
+}
+
+#[tauri::command]
+pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
+    auth.cancel();
+    Ok(())
 }
 
 /// Signs the current account out; it stays in the saved list. Returns the
