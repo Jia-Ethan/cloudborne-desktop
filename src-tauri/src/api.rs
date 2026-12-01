@@ -107,6 +107,11 @@ pub struct Tokens {
     pub refresh_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PublicAuthSettings {
+    pub passkey_enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: i64,
@@ -256,8 +261,24 @@ pub fn bad_credentials() -> &'static str {
     tr("邮箱或密码不正确", "Wrong email or password")
 }
 
+pub(crate) fn desktop_auth_error(reason: &str) -> Option<(&'static str, &'static str)> {
+    Some(match reason {
+        "PASSKEY_DISABLED" => ("当前中转站未开启 Passkey 登录", "Passkey sign-in is not enabled on this relay"),
+        "DESKTOP_AUTH_CODE_INVALID" => (
+            "授权已失效或已过期，请重新使用 Passkey 登录",
+            "Authorization expired or invalid. Please sign in with Passkey again.",
+        ),
+        "DESKTOP_AUTH_INVALID_REQUEST" => ("桌面端授权参数无效，请重试", "Invalid desktop authorization request. Please try again."),
+        "BACKEND_MODE_ADMIN_ONLY" => ("当前站点仅允许管理员登录", "Only administrators can sign in right now"),
+        _ => return None,
+    })
+}
+
 /// Localized wording for the relay's common auth errors; anything else is shown as sent.
 fn friendly(env: &Envelope) -> String {
+    if let Some((zh, en)) = env.reason.as_deref().and_then(desktop_auth_error) {
+        return tr(zh, en).into();
+    }
     match env.reason.as_deref() {
         Some("INVALID_CREDENTIALS") => bad_credentials().into(),
         Some("USER_NOT_ACTIVE") | Some("USER_DISABLED") => tr("这个账号已被停用", "This account has been disabled").into(),
@@ -397,8 +418,10 @@ impl Client {
     /// (wrong password, bad 2FA code) rather than meaning "session expired".
     async fn send_public<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
         match self.send_raw(req, false).await {
-            Err(Unauth401(Some(env))) => Err(Error::Api(friendly(&env))),
-            Err(Unauth401(None)) => Err(Error::Api(bad_credentials().into())),
+            Err(Unauth401(env)) => {
+                let message = env.as_ref().map(friendly).filter(|message| !message.is_empty());
+                Err(Error::Api(message.unwrap_or_else(|| bad_credentials().into())))
+            }
             Err(Other(e)) => Err(e),
             Ok(v) => Ok(v),
         }
@@ -429,7 +452,7 @@ impl Client {
         let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let parsed = serde_json::from_str::<Envelope>(&body);
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(Unauth401(parsed.ok().filter(|e| !e.message.is_empty())));
+            return Err(Unauth401(parsed.ok()));
         }
         let env: Envelope = parsed.map_err(|_| {
             Other(if status == reqwest::StatusCode::FORBIDDEN {
@@ -449,10 +472,11 @@ impl Client {
             })
         })?;
         if env.code != 0 {
-            return Err(Other(Error::Api(if env.message.is_empty() {
+            let message = friendly(&env);
+            return Err(Other(Error::Api(if message.is_empty() {
                 format!("HTTP {status}")
             } else {
-                friendly(&env)
+                message
             })));
         }
         if !status.is_success() {
@@ -596,6 +620,24 @@ impl Client {
         self.send(self.http.post(self.url(&format!("/api/v1/announcements/{id}/read"))).bearer_auth(access)).await
     }
 
+    pub async fn public_settings(&self) -> Result<PublicAuthSettings> {
+        let data: Value = self.send_public(self.http.get(self.url("/api/v1/settings/public"))).await?;
+        Ok(PublicAuthSettings {
+            passkey_enabled: data["passkey_enabled"].as_bool().unwrap_or_default(),
+        })
+    }
+
+    pub async fn desktop_exchange(&self, code: &str, code_verifier: &str, redirect_uri: &str) -> Result<(User, Tokens)> {
+        let data = self
+            .send_public(self.http.post(self.url("/api/v1/auth/desktop/exchange")).json(&json!({
+                "code": code,
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_uri,
+            })))
+            .await?;
+        Self::login_details(data)
+    }
+
     pub async fn login(&self, email: &str, password: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
         let v: Value = self
             .send_public(self.http.post(self.url("/api/v1/auth/login")).json(&json!({
@@ -622,11 +664,16 @@ impl Client {
             let email_masked = v["user_email_masked"].as_str().unwrap_or_default().to_string();
             return Ok((LoginOutcome::TwoFactor { temp_token, email_masked }, None));
         }
+        let (user, tokens) = Self::login_details(v)?;
+        Ok((LoginOutcome::Done { user }, Some(tokens)))
+    }
+
+    fn login_details(v: Value) -> Result<(User, Tokens)> {
         let tokens: Tokens =
             serde_json::from_value(v.clone()).map_err(|e| Error::Api(tr_fmt!("登录响应缺少令牌：{e}", "The sign-in response had no token: {e}")))?;
         let user: User = serde_json::from_value(v["user"].clone())
             .map_err(|e| Error::Api(tr_fmt!("登录响应缺少用户信息：{e}", "The sign-in response had no user: {e}")))?;
-        Ok((LoginOutcome::Done { user }, Some(tokens)))
+        Ok((user, tokens))
     }
 
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
@@ -889,6 +936,73 @@ pub(crate) mod test_relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_settings_accepts_only_a_boolean_passkey_flag() {
+        let (origin, seen) = test_relay::serve(vec![
+            test_relay::ok(json!({"passkey_enabled": true})),
+            test_relay::ok(json!({"passkey_enabled": false})),
+            test_relay::ok(json!({})),
+            test_relay::ok(json!({"passkey_enabled": "true"})),
+            test_relay::ok(json!({"passkey_enabled": null})),
+            ("404 Not Found", "404 page not found".into()),
+        ]).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        for expected in [true, false, false, false, false] {
+            assert_eq!(client.public_settings().await.unwrap().passkey_enabled, expected);
+        }
+        assert!(client.public_settings().await.is_err());
+        for request in seen.await.unwrap() {
+            assert!(request.starts_with("GET /api/v1/settings/public HTTP/1.1\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_exchange_uses_the_device_user_agent_and_parses_auth_response() {
+        let (origin, seen) = test_relay::serve(vec![
+            test_relay::ok(json!({
+                "user": {"id": 3, "email": "user@example.com"},
+                "access_token": "dummy-access", "refresh_token": "dummy-refresh",
+            })),
+            test_relay::ok(json!({"user": {"id": 3, "email": "user@example.com"}, "access_token": "dummy-access"})),
+        ]).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        let redirect_uri = "http://127.0.0.1:12345/callback";
+        for refresh in [Some("dummy-refresh"), None] {
+            let (user, tokens) = client.desktop_exchange("test-code", "test-verifier", redirect_uri).await.unwrap();
+            assert_eq!(user.id, 3);
+            assert_eq!(tokens.access_token, "dummy-access");
+            assert_eq!(tokens.refresh_token.as_deref(), refresh);
+        }
+        for request in seen.await.unwrap() {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("POST /api/v1/auth/desktop/exchange HTTP/1.1\r\n"));
+            assert!(headers.lines().any(|line| line == format!("user-agent: {}", user_agent("test-device"))));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+                "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_exchange_localizes_relay_reasons_without_requiring_a_message() {
+        let cases = [
+            ("403 Forbidden", "PASSKEY_DISABLED", "当前中转站未开启 Passkey 登录", "Passkey sign-in is not enabled on this relay"),
+            ("401 Unauthorized", "DESKTOP_AUTH_CODE_INVALID", "授权已失效或已过期，请重新使用 Passkey 登录", "Authorization expired or invalid. Please sign in with Passkey again."),
+            ("400 Bad Request", "DESKTOP_AUTH_INVALID_REQUEST", "桌面端授权参数无效，请重试", "Invalid desktop authorization request. Please try again."),
+            ("403 Forbidden", "BACKEND_MODE_ADMIN_ONLY", "当前站点仅允许管理员登录", "Only administrators can sign in right now"),
+        ];
+        let (origin, seen) = test_relay::serve(cases.iter().map(|(status, reason, _, _)| {
+            (*status, json!({"code": 400, "reason": reason}).to_string())
+        }).collect()).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        for (_, reason, zh, en) in cases {
+            let err = client.desktop_exchange("test-code", "test-verifier", "test-uri").await.unwrap_err();
+            assert_eq!(err.to_string(), tr(zh, en));
+            assert_eq!(desktop_auth_error(reason), Some((zh, en)));
+        }
+        seen.await.unwrap();
+    }
 
     #[tokio::test]
     async fn agent_token_requests_and_responses_match_the_relay_contract() {
