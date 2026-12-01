@@ -6,7 +6,11 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v0.9.38 已发布（未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+v0.9.39 已发布（未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+
+- Passkey（通行密钥）登录与管理入口（v0.9.39）：
+  - 登录表单与多账号切换器新增「使用 Passkey 登录」按钮（仅在目标中转站启用 `passkey_enabled=true` 时显示，网络探测失败自动退避重试），点击后通过系统浏览器打开中转站 `/desktop-auth` 完成原生生物识别（Touch ID / Windows Hello / 硬件安全密钥）验证，并经本机临时 `127.0.0.1` 环回回调 + PKCE S256 一次性授权码完成会话换取（自动携带桌面设备 UA 绑定刷新令牌，不覆盖已有已保存密码，取消/重入并发安全）。
+  - 账号菜单新增「通行密钥 / Passkeys」入口，一键跳转对应中转站的 `/profile` 管理与绑定 Passkey；需配合 relay `0.2.8-cloudborne.157-passkey-web-desktop`。
 
 - Agent 接入、本机 CLI 一键挂载 Remote MCP 与内置助手自动接入（v0.9.38）：
   - 侧边栏新增「Agent 接入」页面：可创建、收窄权限、吊销并审计分级个人访问令牌（PAT，支持「只读分析」「Key 管家」「自定义」预设及默认关闭的高危 `keys:secret_read` 开关），并提供双模式（Remote MCP / 纯 REST OpenAPI）中英文提示词一键复制（默认占位符、显式勾选才填入一次性明文）。
@@ -193,6 +197,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v0.9.38`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v0.9.38)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/download/v0.9.38/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v0.9.39`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v0.9.39)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/download/v0.9.39/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
