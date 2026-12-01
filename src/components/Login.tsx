@@ -68,16 +68,30 @@ export function Login({
   useEffect(() => {
     if (passkeyEnabledProp !== undefined) return;
     let cancelled = false;
-    api
-      .authCapabilities()
-      .then((cap) => {
-        if (!cancelled) setFetchedPasskeyEnabled(cap.passkey_enabled === true);
-      })
-      .catch(() => {
-        if (!cancelled) setFetchedPasskeyEnabled(false);
-      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 3000;
+    const probe = () => {
+      api
+        .authCapabilities()
+        .then((cap) => {
+          if (cancelled) return;
+          if (cap.reachable) {
+            setFetchedPasskeyEnabled(cap.passkey_enabled === true);
+          } else {
+            timer = setTimeout(probe, delay);
+            delay = Math.min(delay * 2, 15000);
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          timer = setTimeout(probe, delay);
+          delay = Math.min(delay * 2, 15000);
+        });
+    };
+    probe();
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
     };
   }, [passkeyEnabledProp]);
 
@@ -104,11 +118,13 @@ export function Login({
     if (busy || passkeyBusy || switching !== null) return;
     const run = ++passkeyRunRef.current;
     passkeyActiveRef.current = true;
+    setSuggesting(false);
     setPasskeyBusy(true);
     setError('');
     try {
       const user = await api.passkeyLogin(lang);
-      if (passkeyRunRef.current !== run) return;
+      // Rust commits the session atomically before returning Ok(user); always
+      // sync UI with the committed account even if a late cancel clicked after commit.
       passkeyActiveRef.current = false;
       setPasskeyBusy(false);
       onDone(user);
@@ -126,10 +142,11 @@ export function Login({
       .filter((a) => a.email.toLowerCase() !== q && (!q || a.email.toLowerCase().includes(q) || a.username.toLowerCase().includes(q)))
       .slice(0, 5);
   }, [accounts, email]);
-  const showSuggest = suggesting && suggestions.length > 0;
+  const showSuggest = suggesting && !passkeyBusy && !busy && suggestions.length > 0;
 
   async function submit(e: FormEvent) {
     e.preventDefault();
+    if (busy || passkeyBusy || switching !== null) return;
     setBusy(true);
     setError('');
     try {
@@ -145,6 +162,7 @@ export function Login({
 
   /** One click for a signed-in account or one with a password; otherwise fill its email in. */
   async function choose(a: SavedAccount) {
+    if (busy || passkeyBusy || switching !== null) return;
     setError('');
     setSuggesting(false);
     if (oneClick(a) && onSwitch) {
@@ -165,7 +183,7 @@ export function Login({
   }
 
   function onEmailKey(e: KeyboardEvent<HTMLInputElement>) {
-    if (!showSuggest) return;
+    if (!showSuggest || passkeyBusy || busy) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const n = suggestions.length;
@@ -336,6 +354,7 @@ export function Login({
                       role="combobox"
                       aria-expanded={showSuggest}
                       aria-autocomplete="list"
+                      disabled={busy || passkeyBusy}
                       required
                       autoFocus={!prefill}
                     />
@@ -378,6 +397,7 @@ export function Login({
                       placeholder={t('login.password')}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
+                      disabled={busy || passkeyBusy}
                       required
                       autoFocus={!!prefill}
                     />

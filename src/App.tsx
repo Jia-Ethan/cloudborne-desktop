@@ -106,6 +106,7 @@ export function App() {
   const [userFocus, setUserFocus] = useState<{ id: number; email: string } | null>(null);
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
+  const [authCapsReachable, setAuthCapsReachable] = useState(true);
   // The login page over a signed-in account (adding one, or one that needs its password again).
   const [adding, setAdding] = useState(false);
   const [prefill, setPrefill] = useState('');
@@ -164,8 +165,15 @@ export function App() {
   const loadAuthCapabilities = useCallback(() => {
     api
       .authCapabilities()
-      .then((cap) => setPasskeyEnabled(cap.passkey_enabled === true))
-      .catch(() => setPasskeyEnabled(false));
+      .then((cap) => {
+        setAuthCapsReachable(cap.reachable === true);
+        if (cap.reachable) {
+          setPasskeyEnabled(cap.passkey_enabled === true);
+        }
+      })
+      .catch(() => {
+        setAuthCapsReachable(false);
+      });
   }, []);
 
   const lotteryStatus = useCallback((s: LotteryStatus) => {
@@ -364,6 +372,40 @@ export function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
+  // Retry auth capability discovery with backoff while on the login screen if
+  // an initial probe failed due to transient network/startup conditions.
+  useEffect(() => {
+    const onLoginScreen = user === null || adding;
+    if (!onLoginScreen || authCapsReachable) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 3000;
+    const retry = () => {
+      api
+        .authCapabilities()
+        .then((cap) => {
+          if (cancelled) return;
+          if (cap.reachable) {
+            setAuthCapsReachable(true);
+            setPasskeyEnabled(cap.passkey_enabled === true);
+          } else {
+            timer = setTimeout(retry, delay);
+            delay = Math.min(delay * 2, 15000);
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          timer = setTimeout(retry, delay);
+          delay = Math.min(delay * 2, 15000);
+        });
+    };
+    timer = setTimeout(retry, delay);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [user, adding, authCapsReachable]);
+
   if (user === undefined) return <div className="h-full" data-tauri-drag-region />;
   if (user === null || adding)
     return (
@@ -500,6 +542,7 @@ export function App() {
             accounts={accounts}
             updater={updater}
             passkeyEnabled={passkeyEnabled}
+            onToast={setToast}
             onAbout={() => setAbout(true)}
             onSwitch={(a) => switchTo(a).catch((e) => setToast(errorText(e, t('common.genericError'))))}
             onRemove={removeAccount}

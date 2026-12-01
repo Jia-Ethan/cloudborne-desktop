@@ -362,6 +362,7 @@ export type LoginOutcome =
 export interface AuthCapabilities {
   passkey_enabled: boolean;
   origin: string;
+  reachable: boolean;
 }
 
 export interface SavedAccount {

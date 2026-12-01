@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, displayName, type SavedAccount, type User } from '../api';
+import { api, displayName, errorText, type SavedAccount, type User } from '../api';
 import { LANGS, useI18n } from '../i18n';
 import type { Updater } from '../update';
 import { Icon } from './Icon';
@@ -42,6 +42,7 @@ export function AccountMenu({
   accounts,
   updater,
   passkeyEnabled = false,
+  onToast,
   onAbout,
   onSwitch,
   onRemove,
@@ -52,6 +53,7 @@ export function AccountMenu({
   accounts: SavedAccount[];
   updater: Updater;
   passkeyEnabled?: boolean;
+  onToast?: (message: string) => void;
   onAbout: () => void;
   onSwitch: (a: SavedAccount) => void;
   onRemove: (a: SavedAccount) => void;
@@ -165,7 +167,11 @@ export function AccountMenu({
             role="menuitem"
             onClick={async () => {
               setOpen(false);
-              await openUrl((await api.relayOrigin()) + CONSOLE_PATH);
+              try {
+                await openUrl((await api.relayOrigin()) + CONSOLE_PATH);
+              } catch (err) {
+                onToast?.(errorText(err, t('common.genericError')));
+              }
             }}
           >
             <Icon name="console" />
@@ -178,7 +184,11 @@ export function AccountMenu({
               role="menuitem"
               onClick={async () => {
                 setOpen(false);
-                await openUrl((await api.relayOrigin()) + PROFILE_PATH);
+                try {
+                  await openUrl((await api.relayOrigin()) + PROFILE_PATH);
+                } catch (err) {
+                  onToast?.(errorText(err, t('common.genericError')));
+                }
               }}
             >
               <Icon name="key" />

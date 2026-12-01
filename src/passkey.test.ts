@@ -17,6 +17,7 @@ describe('desktop passkey IPC contract', () => {
     invokeMock.mockResolvedValueOnce({
       passkey_enabled: true,
       origin: 'https://api.cloudborne.cn',
+      reachable: true,
     });
 
     const caps = await api.authCapabilities();
@@ -24,6 +25,7 @@ describe('desktop passkey IPC contract', () => {
     expect(caps).toEqual({
       passkey_enabled: true,
       origin: 'https://api.cloudborne.cn',
+      reachable: true,
     });
   });
 
