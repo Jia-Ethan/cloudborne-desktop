@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { api, displayName, errorText, type SavedAccount, type User } from '../api';
 import { useI18n } from '../i18n';
 import { Avatar } from './AccountMenu';
@@ -24,6 +24,7 @@ export function Login({
   form = false,
   twoFactorFor = null,
   notice = '',
+  passkeyEnabled: passkeyEnabledProp,
   onSwitch,
   onRemove,
   onBack,
@@ -37,11 +38,13 @@ export function Login({
   /** Masked email when a remembered password just needed a 2FA code. */
   twoFactorFor?: string | null;
   notice?: string;
+  /** Optional pre-fetched relay Passkey flag; queried automatically if omitted. */
+  passkeyEnabled?: boolean;
   onSwitch?: (a: SavedAccount) => Promise<void>;
   onRemove?: (a: SavedAccount) => void;
   onBack?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [picking, setPicking] = useState(accounts.length > 0 && !prefill && !form && twoFactorFor === null);
   const [email, setEmail] = useState(prefill);
   const [password, setPassword] = useState('');
@@ -54,7 +57,68 @@ export function Login({
   const [code, setCode] = useState('');
   const [twoFactor, setTwoFactor] = useState<string | null>(twoFactorFor);
   const [busy, setBusy] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [fetchedPasskeyEnabled, setFetchedPasskeyEnabled] = useState(false);
   const [error, setError] = useState(notice);
+  const passkeyRunRef = useRef(0);
+  const passkeyActiveRef = useRef(false);
+
+  const passkeyEnabled = passkeyEnabledProp ?? fetchedPasskeyEnabled;
+
+  useEffect(() => {
+    if (passkeyEnabledProp !== undefined) return;
+    let cancelled = false;
+    api
+      .authCapabilities()
+      .then((cap) => {
+        if (!cancelled) setFetchedPasskeyEnabled(cap.passkey_enabled === true);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedPasskeyEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [passkeyEnabledProp]);
+
+  useEffect(() => {
+    return () => {
+      if (passkeyActiveRef.current) {
+        passkeyActiveRef.current = false;
+        passkeyRunRef.current += 1;
+        api.passkeyLoginCancel().catch(() => {});
+      }
+    };
+  }, []);
+
+  function cancelPasskey() {
+    if (!passkeyActiveRef.current) return;
+    passkeyActiveRef.current = false;
+    passkeyRunRef.current += 1;
+    setPasskeyBusy(false);
+    setError('');
+    api.passkeyLoginCancel().catch(() => {});
+  }
+
+  async function startPasskey() {
+    if (busy || passkeyBusy || switching !== null) return;
+    const run = ++passkeyRunRef.current;
+    passkeyActiveRef.current = true;
+    setPasskeyBusy(true);
+    setError('');
+    try {
+      const user = await api.passkeyLogin(lang);
+      if (passkeyRunRef.current !== run) return;
+      passkeyActiveRef.current = false;
+      setPasskeyBusy(false);
+      onDone(user);
+    } catch (err) {
+      if (passkeyRunRef.current !== run) return;
+      passkeyActiveRef.current = false;
+      setPasskeyBusy(false);
+      setError(errorText(err, t('common.genericError')));
+    }
+  }
 
   const suggestions = useMemo(() => {
     const q = email.trim().toLowerCase();
@@ -164,7 +228,7 @@ export function Login({
             <div className="acct-cards">
               {accounts.map((a) => (
                 <div key={a.user_id} className="acct-card">
-                  <button type="button" className="acct-card-open" disabled={switching !== null} onClick={() => choose(a)}>
+                  <button type="button" className="acct-card-open" disabled={switching !== null || passkeyBusy} onClick={() => choose(a)}>
                     <Avatar name={displayName(a)} seed={a.user_id} size="lg" />
                     <span className="acct-card-text">
                       <b className="truncate">{displayName(a)}</b>
@@ -177,6 +241,7 @@ export function Login({
                     <button
                       type="button"
                       className="acct-card-remove"
+                      disabled={passkeyBusy}
                       aria-label={t('menu.removeAccount', { email: a.email })}
                       title={t('menu.removeAccount', { email: a.email })}
                       onClick={() => onRemove(a)}
@@ -189,7 +254,7 @@ export function Login({
               <button
                 type="button"
                 className="acct-card-other"
-                disabled={switching !== null}
+                disabled={switching !== null || passkeyBusy}
                 onClick={() => {
                   setError('');
                   setEmail('');
@@ -202,9 +267,42 @@ export function Login({
                 {t('login.otherAccount')}
               </button>
             </div>
+            {passkeyEnabled && (
+              passkeyBusy ? (
+                <div className="passkey-wait" role="status">
+                  <div className="passkey-wait-copy">
+                    <Icon name="refresh" className="mt-0.5 size-4 animate-spin text-ink-2" />
+                    <div>
+                      <b>{t('login.passkeyWaiting')}</b>
+                      <span>{t('login.passkeyWaitingHint')}</span>
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-quiet h-8 shrink-0 px-3 text-xs" onClick={cancelPasskey}>
+                    {t('login.passkeyCancel')}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-quiet h-11 w-full"
+                  disabled={switching !== null}
+                  onClick={startPasskey}
+                >
+                  <Icon name="key" className="size-4" />
+                  {t('login.passkey')}
+                </button>
+              )
+            )}
             {error && <p className="text-sm text-[#c2410c]">{error}</p>}
             {onBack && (
-              <button type="button" className="self-start text-[13px] text-ink-3 hover:text-ink" onClick={onBack}>
+              <button
+                type="button"
+                className="self-start text-[13px] text-ink-3 hover:text-ink"
+                onClick={() => {
+                  cancelPasskey();
+                  onBack();
+                }}
+              >
                 {t('login.back')}
               </button>
             )}
@@ -319,9 +417,39 @@ export function Login({
 
             {error && <p className="text-sm text-[#c2410c]">{error}</p>}
 
-            <button className="btn btn-primary mt-3 h-11 w-full" disabled={busy}>
+            <button className="btn btn-primary mt-3 h-11 w-full" disabled={busy || passkeyBusy}>
               {busy ? t('common.wait') : twoFactor === null ? t('login.submit') : t('login.verify')}
             </button>
+
+            {twoFactor === null && passkeyEnabled && (
+              <>
+                <div className="login-or">{t('login.passkeyOr')}</div>
+                {passkeyBusy ? (
+                  <div className="passkey-wait" role="status">
+                    <div className="passkey-wait-copy">
+                      <Icon name="refresh" className="mt-0.5 size-4 animate-spin text-ink-2" />
+                      <div>
+                        <b>{t('login.passkeyWaiting')}</b>
+                        <span>{t('login.passkeyWaitingHint')}</span>
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-quiet h-8 shrink-0 px-3 text-xs" onClick={cancelPasskey}>
+                      {t('login.passkeyCancel')}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-quiet h-11 w-full"
+                    disabled={busy}
+                    onClick={startPasskey}
+                  >
+                    <Icon name="key" className="size-4" />
+                    {t('login.passkey')}
+                  </button>
+                )}
+              </>
+            )}
 
             <div className="flex items-center justify-between">
               {twoFactor !== null ? (
@@ -341,6 +469,7 @@ export function Login({
                   type="button"
                   className="inline-flex items-center gap-1 text-[13px] text-ink-3 hover:text-ink"
                   onClick={() => {
+                    cancelPasskey();
                     setError('');
                     setPicking(true);
                   }}
@@ -352,7 +481,14 @@ export function Login({
                 <span />
               )}
               {twoFactor === null && onBack && (
-                <button type="button" className="text-[13px] text-ink-3 hover:text-ink" onClick={onBack}>
+                <button
+                  type="button"
+                  className="text-[13px] text-ink-3 hover:text-ink"
+                  onClick={() => {
+                    cancelPasskey();
+                    onBack();
+                  }}
+                >
                   {t('common.cancel')}
                 </button>
               )}

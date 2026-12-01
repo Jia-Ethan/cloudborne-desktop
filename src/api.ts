@@ -359,6 +359,11 @@ export type LoginOutcome =
   | { kind: 'done'; user: User }
   | { kind: 'two_factor'; temp_token: string; email_masked: string };
 
+export interface AuthCapabilities {
+  passkey_enabled: boolean;
+  origin: string;
+}
+
 export interface SavedAccount {
   user_id: number;
   email: string;
@@ -739,6 +744,9 @@ export interface McpDisconnectResult {
 export const api = {
   login: (email: string, password: string, remember: boolean) => invoke<LoginOutcome>('login', { email, password, remember }),
   login2fa: (code: string) => invoke<LoginOutcome>('login_2fa', { code }),
+  authCapabilities: () => invoke<AuthCapabilities>('auth_capabilities'),
+  passkeyLogin: (lang?: string) => invoke<User>('passkey_login_start', { lang: lang ?? null }),
+  passkeyLoginCancel: () => invoke<void>('passkey_login_cancel'),
   /** Signs the current account out (it stays saved); resolves to the account that took over, if any. */
   logout: () => invoke<User | null>('logout'),
   me: () => invoke<User | null>('me'),

@@ -8,6 +8,7 @@ import { updateLabel } from './UpdateButton';
 
 // The relay's own home is a landing page; the account pages start at /keys.
 const CONSOLE_PATH = '/keys';
+const PROFILE_PATH = '/profile';
 
 // Each account keeps its own wash, so the avatars tell accounts apart at a glance.
 const WASHES = [
@@ -40,6 +41,7 @@ export function AccountMenu({
   user,
   accounts,
   updater,
+  passkeyEnabled = false,
   onAbout,
   onSwitch,
   onRemove,
@@ -49,6 +51,7 @@ export function AccountMenu({
   user: User;
   accounts: SavedAccount[];
   updater: Updater;
+  passkeyEnabled?: boolean;
   onAbout: () => void;
   onSwitch: (a: SavedAccount) => void;
   onRemove: (a: SavedAccount) => void;
@@ -168,6 +171,20 @@ export function AccountMenu({
             <Icon name="console" />
             <span className="flex-1">{t('menu.console')}</span>
           </button>
+
+          {passkeyEnabled && (
+            <button
+              className="menu-item"
+              role="menuitem"
+              onClick={async () => {
+                setOpen(false);
+                await openUrl((await api.relayOrigin()) + PROFILE_PATH);
+              }}
+            >
+              <Icon name="key" />
+              <span className="flex-1">{t('menu.passkeys')}</span>
+            </button>
+          )}
 
           <div className="submenu-wrap">
             <button className="menu-item" role="menuitem" aria-haspopup="menu">

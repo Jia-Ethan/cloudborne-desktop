@@ -105,6 +105,7 @@ export function App() {
   const [ddzStatus, setDdzStatus] = useState<DdzStatus | null>(null);
   const [userFocus, setUserFocus] = useState<{ id: number; email: string } | null>(null);
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
+  const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   // The login page over a signed-in account (adding one, or one that needs its password again).
   const [adding, setAdding] = useState(false);
   const [prefill, setPrefill] = useState('');
@@ -160,6 +161,13 @@ export function App() {
     api.accounts().then(setAccounts, () => {});
   }, []);
 
+  const loadAuthCapabilities = useCallback(() => {
+    api
+      .authCapabilities()
+      .then((cap) => setPasskeyEnabled(cap.passkey_enabled === true))
+      .catch(() => setPasskeyEnabled(false));
+  }, []);
+
   const lotteryStatus = useCallback((s: LotteryStatus) => {
     setLotteryOn(s.enabled);
     setChests(s.enabled ? s.chests : 0);
@@ -210,10 +218,12 @@ export function App() {
         loadRates();
         checkLottery();
         checkDdz();
+      } else {
+        loadAuthCapabilities();
       }
       loadAccounts();
     },
-    [loadTools, loadRates, loadAccounts, checkLottery, checkDdz],
+    [loadTools, loadRates, loadAccounts, loadAuthCapabilities, checkLottery, checkDdz],
   );
 
   /** Rejects on network and relay errors; the caller shows them where the user is looking. */
@@ -259,10 +269,11 @@ export function App() {
 
   const addAccount = useCallback(() => {
     api.addAccountBegin().then(setAccounts, () => {});
+    loadAuthCapabilities();
     setPrefill('');
     setLoginOpts({ form: true });
     setAdding(true);
-  }, []);
+  }, [loadAuthCapabilities]);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -316,6 +327,7 @@ export function App() {
       }
     })();
     loadTools().catch(() => {});
+    loadAuthCapabilities();
     return () => {
       stop = true;
     };
@@ -364,6 +376,7 @@ export function App() {
         form={loginOpts.form}
         twoFactorFor={loginOpts.twoFactor ?? null}
         notice={loginOpts.notice}
+        passkeyEnabled={passkeyEnabled}
         onSwitch={switchTo}
         onRemove={removeAccount}
         onBack={
@@ -486,6 +499,7 @@ export function App() {
             user={user}
             accounts={accounts}
             updater={updater}
+            passkeyEnabled={passkeyEnabled}
             onAbout={() => setAbout(true)}
             onSwitch={(a) => switchTo(a).catch((e) => setToast(errorText(e, t('common.genericError'))))}
             onRemove={removeAccount}
