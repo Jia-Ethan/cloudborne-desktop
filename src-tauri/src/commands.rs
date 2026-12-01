@@ -9,7 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::agent;
 use crate::ddz;
 
-use crate::api::{ApiKey, Group, LoginOutcome, Method, UsageKind, User};
+use crate::api::{ApiKey, Client, Group, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::desktop_auth::SharedDesktopAuth;
 use crate::error::{Error, Result};
@@ -67,15 +67,23 @@ pub async fn login_2fa(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>
 pub struct AuthCapabilities {
     pub passkey_enabled: bool,
     pub origin: String,
+    pub reachable: bool,
+}
+
+impl AuthCapabilities {
+    async fn probe(client: &Client) -> Self {
+        let settings = client.public_settings().await;
+        Self {
+            reachable: settings.is_ok(),
+            passkey_enabled: settings.unwrap_or_default().passkey_enabled,
+            origin: client.origin().to_string(),
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn auth_capabilities(s: State<'_, Session>) -> Result<AuthCapabilities> {
-    let settings = s.client.public_settings().await.unwrap_or_default();
-    Ok(AuthCapabilities {
-        passkey_enabled: settings.passkey_enabled,
-        origin: s.client.origin().to_string(),
-    })
+    Ok(AuthCapabilities::probe(&s.client).await)
 }
 
 #[tauri::command]
@@ -1081,6 +1089,35 @@ pub async fn agent_answer(
     answers: std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<()> {
     agent::answer(&runs, agent_owner(&s).await?, session, request, answers).await
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use crate::api::test_relay::{ok, serve};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn auth_capabilities_distinguish_disabled_passkeys_from_probe_failure() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"passkey_enabled": true})),
+            ok(json!({"passkey_enabled": false})),
+            ("503 Service Unavailable", String::new()),
+        ]).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        for (reachable, passkey_enabled) in [(true, true), (true, false), (false, false)] {
+            let capabilities = AuthCapabilities::probe(&client).await;
+            assert_eq!(serde_json::to_value(capabilities).unwrap(), json!({
+                "origin": origin,
+                "reachable": reachable,
+                "passkey_enabled": passkey_enabled,
+            }));
+        }
+        assert_eq!(seen.await.unwrap().len(), 3);
+        let capabilities = AuthCapabilities::probe(&client).await;
+        assert!(!capabilities.reachable);
+        assert!(!capabilities.passkey_enabled);
+    }
 }
 
 #[cfg(test)]
