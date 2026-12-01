@@ -10,7 +10,7 @@ v0.9.39 已发布（未做 Apple 公证和 Windows 代码签名；应用内更�
 
 - Passkey（通行密钥）登录与管理入口（v0.9.39）：
   - 登录表单与多账号切换器新增「使用 Passkey 登录」按钮（仅在目标中转站启用 `passkey_enabled=true` 时显示，网络探测失败自动退避重试），点击后通过系统浏览器打开中转站 `/desktop-auth` 完成原生生物识别（Touch ID / Windows Hello / 硬件安全密钥）验证，并经本机临时 `127.0.0.1` 环回回调 + PKCE S256 一次性授权码完成会话换取（自动携带桌面设备 UA 绑定刷新令牌，不覆盖已有已保存密码，取消/重入并发安全）。
-  - 账号菜单新增「通行密钥 / Passkeys」入口，一键跳转对应中转站的 `/profile` 管理与绑定 Passkey；需配合 relay `0.2.8-cloudborne.157-passkey-web-desktop`。
+  - 账号菜单新增「通行密钥 / Passkeys」入口，一键跳转对应中转站的 `/profile` 管理与绑定 Passkey；需配合 relay `0.2.8-cloudborne.157-passkey-web-desktop` 及以上（网页 `/profile` 绑定入口修复见 `.159`）。
 
 - Agent 接入、本机 CLI 一键挂载 Remote MCP 与内置助手自动接入（v0.9.38）：
   - 侧边栏新增「Agent 接入」页面：可创建、收窄权限、吊销并审计分级个人访问令牌（PAT，支持「只读分析」「Key 管家」「自定义」预设及默认关闭的高危 `keys:secret_read` 开关），并提供双模式（Remote MCP / 纯 REST OpenAPI）中英文提示词一键复制（默认占位符、显式勾选才填入一次性明文）。
@@ -166,7 +166,7 @@ CI（`.github/workflows/ci.yml`）在 macOS 和 Windows 上跑测试，并打包
 ## 目录
 
 - `src/`：界面（React + Tailwind），其中 `src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
-- `src-tauri/src/`：`api.rs` 中转站接口，`session.rs` 登录、令牌存储和刷新，`accounts.rs` 已保存账号的列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具的读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带的 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
+- `src-tauri/src/`：`api.rs` 中转站接口，`session.rs` 登录、令牌存储和刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录、本机环回监听与 PKCE 校验，`accounts.rs` 已保存账号的列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具的读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带的 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
 - `brand/`：图标和 logo，全部从 `brand/build.mjs` 里的几何参数生成，不手改 SVG。
 - `docs/PLAN.md`：v0.1 的范围、技术栈和接口。
 - `docs/DOUDIZHU-IMPROVEMENT-2026-10-15.md`：斗地主设计、布局修复、发布证据与回滚边界。
