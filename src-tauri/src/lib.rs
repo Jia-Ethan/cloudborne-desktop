@@ -3,6 +3,7 @@ mod agent;
 mod api;
 mod commands;
 mod ddz;
+mod desktop_auth;
 mod error;
 mod fsx;
 mod install;
