@@ -639,10 +639,10 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
             assert_eq!(callback.await.unwrap().unwrap(), "test-code");
             assert!(read_response(idle).await.is_empty());
-            assert_closed(&redirect).await;
         })
         .await
         .expect("valid callback and idle connection teardown took too long");
+        assert_closed(&redirect).await;
     }
 
     #[tokio::test]
