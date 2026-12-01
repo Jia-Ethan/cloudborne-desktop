@@ -1,7 +1,7 @@
 //! RFC 8252 system-browser sign-in with a one-use IPv4 loopback listener.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -9,7 +9,8 @@ use reqwest::Url;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ const CALLBACK_PATH: &str = "/callback";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_BYTES: usize = 8 * 1024;
+const MAX_CONNECTIONS: usize = 8;
 
 type Message = (&'static str, &'static str);
 const CANCELLED: Message = ("已取消 Passkey 登录", "Passkey sign-in cancelled");
@@ -177,16 +179,43 @@ impl Loopback {
     }
 
     async fn wait(self, state: &str, language: Language, max_wait: Duration) -> Result<String> {
-        timeout(max_wait, async {
-            loop {
-                let (socket, _) = self.listener.accept().await.map_err(loopback_error)?;
-                // A partial request or idle browser preconnection must not hold the listener.
-                if let Ok(Some(result)) =
-                    timeout(CONNECTION_TIMEOUT, respond(socket, state, language)).await
-                {
-                    return result;
+        timeout(max_wait, async move {
+            let listener = self.listener;
+            let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+            let state: Arc<str> = Arc::from(state);
+            // Dropping the set also aborts its tasks on cancellation or timeout.
+            let mut connections = JoinSet::new();
+            let (mut socket, callback) = loop {
+                tokio::select! {
+                    biased;
+                    joined = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Ok(Some(callback))) = joined {
+                            break callback;
+                        }
+                    }
+                    accepted = async {
+                        let permit = permits.clone().acquire_owned().await.expect("semaphore is open");
+                        let (socket, _) = listener.accept().await.map_err(loopback_error)?;
+                        Ok::<_, Error>((socket, permit))
+                    } => {
+                        let (socket, permit) = accepted?;
+                        let state = state.clone();
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            timeout(CONNECTION_TIMEOUT, handle_connection(socket, &state, language))
+                                .await.ok().flatten()
+                        });
+                    }
                 }
-            }
+            };
+            drop(listener);
+            drop(connections);
+            let (status, message) = match &callback {
+                Ok(_) => ("200 OK", VERIFIED),
+                Err(message) => ("400 Bad Request", *message),
+            };
+            let _ = timeout(CONNECTION_TIMEOUT, write_page(&mut socket, status, message, language)).await;
+            callback.map_err(|message| language.error(message))
         })
         .await
         .map_err(|_| language.error(TIMED_OUT))?
@@ -295,26 +324,32 @@ async fn read_headers<'a>(socket: &mut TcpStream, buffer: &'a mut [u8]) -> io::R
     Err(io::ErrorKind::InvalidData.into())
 }
 
-async fn respond(mut socket: TcpStream, state: &str, language: Language) -> Option<Result<String>> {
+async fn handle_connection(
+    mut socket: TcpStream,
+    state: &str,
+    language: Language,
+) -> Option<(TcpStream, std::result::Result<String, Message>)> {
     let mut buffer = [0; MAX_HEADER_BYTES];
     let callback = match read_headers(&mut socket, &mut buffer).await {
         Ok(headers) => parse_callback(headers, state),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Callback::Invalid,
         Err(_) => return None,
     };
-    let (status, message, result) = match callback {
+    match callback {
         Callback::Ignore => {
             let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n").await;
-            return None;
+            None
         }
-        Callback::Invalid => ("400 Bad Request", INVALID_CALLBACK, None),
-        Callback::Denied(message) => (
-            "400 Bad Request",
-            message,
-            Some(Err(language.error(message))),
-        ),
-        Callback::Code(code) => ("200 OK", VERIFIED, Some(Ok(code))),
-    };
+        Callback::Invalid => {
+            write_page(&mut socket, "400 Bad Request", INVALID_CALLBACK, language).await;
+            None
+        }
+        Callback::Denied(message) => Some((socket, Err(message))),
+        Callback::Code(code) => Some((socket, Ok(code))),
+    }
+}
+
+async fn write_page(socket: &mut TcpStream, status: &str, message: Message, language: Language) {
     let body = response_page(message, language);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
@@ -323,7 +358,6 @@ async fn respond(mut socket: TcpStream, state: &str, language: Language) -> Opti
         body.len(),
     );
     let _ = socket.write_all(response.as_bytes()).await;
-    result
 }
 
 fn response_page(title: Message, language: Language) -> String {
@@ -508,6 +542,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_preconnect_does_not_delay_a_valid_callback_and_is_closed() {
+        let callback = Loopback::bind().await.unwrap();
+        let redirect = callback.redirect_uri.clone();
+        let idle = connect(&redirect).await;
+        let callback = tokio::spawn(callback.wait(STATE, ENGLISH, TEST_TIMEOUT));
+        timeout(Duration::from_millis(500), async {
+            let response = request(&redirect, "/callback?code=test-code&state=test-state").await;
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert_eq!(callback.await.unwrap().unwrap(), "test-code");
+            assert!(read_response(idle).await.is_empty());
+            assert_closed(&redirect).await;
+        })
+        .await
+        .expect("valid callback and idle connection teardown took too long");
+    }
+
+    #[tokio::test]
     async fn verified_browser_error_returns_localized_html_and_ends_attempt() {
         let callback = Loopback::bind().await.unwrap();
         let redirect = callback.redirect_uri.clone();
@@ -534,11 +585,13 @@ mod tests {
         assert_eq!(CALLBACK_TIMEOUT, Duration::from_secs(180));
         let callback = Loopback::bind().await.unwrap();
         let redirect = callback.redirect_uri.clone();
+        let idle = connect(&redirect).await;
         let error = callback
             .wait(STATE, ENGLISH, Duration::from_millis(20))
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), TIMED_OUT.1);
+        assert!(timeout(Duration::from_millis(500), read_response(idle)).await.unwrap().is_empty());
         assert_closed(&redirect).await;
     }
 
@@ -574,6 +627,7 @@ mod tests {
             .write_all(b"GET /callback?code=partial")
             .await
             .unwrap();
+        assert!(request(first_redirect, "/favicon.ico").await.starts_with("HTTP/1.1 204"));
         let (second, second_task) = start(auth.clone(), "http://127.0.0.1", "zh").await;
         let error = timeout(TEST_TIMEOUT, first_task)
             .await
@@ -581,10 +635,12 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.to_string(), CANCELLED.1);
+        assert!(timeout(Duration::from_millis(500), read_response(socket)).await.unwrap().is_empty());
         assert_closed(first_redirect).await;
 
         let params = browser_params(&second);
         let second_redirect = &params["redirect_uri"];
+        let idle = connect(second_redirect).await;
         assert!(request(second_redirect, "/favicon.ico")
             .await
             .starts_with("HTTP/1.1 204"));
@@ -596,6 +652,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.to_string(), CANCELLED.0);
+        assert!(timeout(Duration::from_millis(500), read_response(idle)).await.unwrap().is_empty());
         assert_closed(second_redirect).await;
     }
 
