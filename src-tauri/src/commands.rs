@@ -40,12 +40,14 @@ async fn sign_in(s: &Session, email: &str, password: &str, remember: bool) -> Re
 }
 
 #[tauri::command]
-pub async fn login(s: State<'_, Session>, email: String, password: String, remember: Option<bool>) -> Result<LoginOutcome> {
+pub async fn login(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, email: String, password: String, remember: Option<bool>) -> Result<LoginOutcome> {
+    auth.cancel();
     sign_in(&s, &email, &password, remember.unwrap_or(false)).await
 }
 
 #[tauri::command]
-pub async fn login_2fa(s: State<'_, Session>, code: String) -> Result<LoginOutcome> {
+pub async fn login_2fa(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, code: String) -> Result<LoginOutcome> {
+    auth.cancel();
     let (temp, remember) = {
         let p = s.pending_2fa.lock().await;
         let p = p
@@ -83,8 +85,8 @@ pub async fn passkey_login_start(
     auth: State<'_, SharedDesktopAuth>,
     lang: Option<String>,
 ) -> Result<User> {
-    let (user, tokens) = auth
-        .sign_in(&s.client, lang.as_deref(), |url| {
+    let user = auth
+        .sign_in(&s, lang.as_deref(), |url| {
             app.opener()
                 .open_url(String::from(url), None::<&str>)
                 .map_err(|_| {
@@ -95,8 +97,6 @@ pub async fn passkey_login_start(
                 })
         })
         .await?;
-    s.add_keeping_password(&user, tokens).await?;
-    *s.pending_2fa.lock().await = None;
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -141,7 +141,8 @@ pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
 /// code next (`{ kind: "two_factor" }`). Otherwise `{ kind: "signed_out",
 /// email }`: it needs its password typed again.
 #[tauri::command]
-pub async fn account_switch(s: State<'_, Session>, user_id: i64) -> Result<SwitchOutcome> {
+pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, user_id: i64) -> Result<SwitchOutcome> {
+    auth.cancel();
     let out = s.switch(user_id).await?;
     let SwitchOutcome::SignedOut { .. } = out else { return Ok(out) };
     let Some((email, password)) = s.saved_login(user_id).await else { return Ok(out) };
@@ -161,7 +162,8 @@ pub async fn account_switch(s: State<'_, Session>, user_id: i64) -> Result<Switc
 /// The UI is about to show the login page to add an account; the current one
 /// stays active until a login finishes. Drops a half-done 2FA step.
 #[tauri::command]
-pub async fn account_add_begin(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
+pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>) -> Result<Vec<AccountInfo>> {
+    auth.cancel();
     *s.pending_2fa.lock().await = None;
     Ok(s.list().await)
 }

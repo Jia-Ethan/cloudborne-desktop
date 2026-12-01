@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 
 use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
 use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
+use crate::desktop_auth::Attempt;
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
 
@@ -236,17 +237,57 @@ impl Session {
     /// `remember` the password is kept for one-click sign-in later; without it
     /// any remembered one is forgotten.
     pub async fn add(&self, user: &User, t: Tokens, remember: Option<&str>) -> Result<()> {
-        self.add_account(user, t, remember.map_or(PasswordUpdate::Forget, PasswordUpdate::Remember)).await
-    }
-
-    /// A finished Passkey login leaves the account's saved password intact.
-    pub async fn add_keeping_password(&self, user: &User, t: Tokens) -> Result<()> {
-        self.add_account(user, t, PasswordUpdate::Keep).await
-    }
-
-    async fn add_account(&self, user: &User, t: Tokens, password: PasswordUpdate<'_>) -> Result<()> {
         let _guard = self.assistant_pat.lock().await;
-        let mut a = self.accounts.lock().await;
+        {
+            let mut accounts = self.accounts.lock().await;
+            let password = remember.map_or(PasswordUpdate::Forget, PasswordUpdate::Remember);
+            self.save_signed_in_account(&mut accounts, user, t, password)?;
+        }
+        self.retry_sign_in_revokes(user.id).await;
+        Ok(())
+    }
+
+    pub(crate) async fn commit_passkey(
+        &self,
+        attempt: &mut Attempt<'_>,
+        user: &User,
+        tokens: Tokens,
+    ) -> Result<()> {
+        let refresh_token = tokens.refresh_token.clone();
+        let result = async {
+            let (_pat, mut accounts, mut pending_2fa) = tokio::select! {
+                biased;
+                error = attempt.cancelled() => return Err(error),
+                guards = async {
+                    let pat = self.assistant_pat.lock().await;
+                    let accounts = self.accounts.lock().await;
+                    let pending_2fa = self.pending_2fa.lock().await;
+                    (pat, accounts, pending_2fa)
+                } => guards,
+            };
+            attempt.commit(|| {
+                self.save_signed_in_account(&mut accounts, user, tokens, PasswordUpdate::Keep)?;
+                *pending_2fa = None;
+                Ok(())
+            })?;
+            drop(pending_2fa);
+            drop(accounts);
+            self.retry_sign_in_revokes(user.id).await;
+            Ok(())
+        }.await;
+        if result.is_err() {
+            self.client.logout(refresh_token.as_deref()).await;
+        }
+        result
+    }
+
+    fn save_signed_in_account(
+        &self,
+        a: &mut Accounts,
+        user: &User,
+        t: Tokens,
+        password: PasswordUpdate<'_>,
+    ) -> Result<()> {
         accounts::save_tokens(self.store.as_ref(), user.id, &t)?;
         let has = match password {
             // Signing in worked either way; a password that failed to save is just not offered later.
@@ -262,12 +303,14 @@ impl Session {
         };
         a.upsert(user.id, &user.email, &user.username, t);
         a.set_has_password(user.id, has);
-        self.save_index(&a);
-        drop(a);
-        if self.retry_pending_agent_revokes(user.id).await.is_err() {
+        self.save_index(a);
+        Ok(())
+    }
+
+    async fn retry_sign_in_revokes(&self, user_id: i64) {
+        if self.retry_pending_agent_revokes(user_id).await.is_err() {
             eprintln!("cloudborne assistant: could not update pending PAT revocations");
         }
-        Ok(())
     }
 
     /// The remembered password and email of a saved account, if it has one.
@@ -556,7 +599,10 @@ impl Session {
 pub(crate) mod tests {
     use super::*;
     use crate::api::test_relay::{ok, serve, token};
+    use crate::desktop_auth::SharedDesktopAuth;
     use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
     pub(crate) fn session(path: &std::path::Path, origin: &str) -> Session {
         Session {
@@ -596,7 +642,8 @@ pub(crate) mod tests {
         s.record_pending_agent_revoke(3, 7, &origin).unwrap();
 
         let new = Tokens { access_token: "dummy-new".into(), refresh_token: Some("dummy-refresh".into()) };
-        s.add_keeping_password(&user, new).await.unwrap();
+        let auth = SharedDesktopAuth::default();
+        s.commit_passkey(&mut auth.begin(Some("en")), &user, new).await.unwrap();
 
         assert_eq!(s.active().await, Some(3));
         assert!(s.list().await.iter().any(|a| a.user_id == 3 && a.active && a.signed_in && a.has_password));
@@ -611,6 +658,111 @@ pub(crate) mod tests {
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
         assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_exchange_revokes_unused_token_and_preserves_session_and_2fa() {
+        let (origin, seen) = serve(vec![
+            ok(json!({
+                "user": {"id": 3, "email": "passkey@example.com"},
+                "access_token": "dummy-new", "refresh_token": "dummy-unused-refresh",
+            })),
+            ok(Value::Null),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 4).await;
+        let auth = SharedDesktopAuth::default();
+        let mut attempt = auth.begin(Some("en"));
+        let (user, tokens) = s.client.desktop_exchange("dummy-code", "dummy-verifier", "dummy-uri").await.unwrap();
+        let pat = s.assistant_pat.lock().await;
+        let mut commit = std::pin::pin!(s.commit_passkey(&mut attempt, &user, tokens));
+        assert!(futures_util::poll!(&mut commit).is_pending());
+        auth.cancel();
+        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-2fa".into(), remember: Some("dummy-password".into()) });
+
+        let error = timeout(Duration::from_secs(5), commit).await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Passkey sign-in cancelled");
+        drop(pat);
+        assert_eq!(s.active().await, Some(4));
+        assert_eq!(Accounts::load(s.store.as_ref()).active_signed_in(), Some(4));
+        assert!(accounts::load_tokens(s.store.as_ref(), 3).unwrap().is_none());
+        let pending = s.pending_2fa.lock().await;
+        let pending = pending.as_ref().unwrap();
+        assert_eq!(pending.temp_token, "dummy-2fa");
+        assert_eq!(pending.remember.as_deref(), Some("dummy-password"));
+
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("POST /api/v1/auth/desktop/exchange "));
+        assert!(requests[1].starts_with("POST /api/v1/auth/logout "));
+        let (_, body) = requests[1].split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"refresh_token": "dummy-unused-refresh"}));
+    }
+
+    #[tokio::test]
+    async fn superseded_passkey_cannot_commit_or_discard_its_successor() {
+        let (origin, seen) = serve(vec![ok(Value::Null)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 4).await;
+        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-2fa".into(), remember: None });
+        let auth = SharedDesktopAuth::default();
+        let mut first = auth.begin(Some("en"));
+        let mut second = auth.begin(Some("en"));
+        let first_user = serde_json::from_value(json!({"id": 3, "email": "first@example.com"})).unwrap();
+        let first_tokens = Tokens { access_token: "dummy-first".into(), refresh_token: Some("dummy-stale-refresh".into()) };
+        let error = s.commit_passkey(&mut first, &first_user, first_tokens).await.unwrap_err();
+        assert_eq!(error.to_string(), "Passkey sign-in cancelled");
+        drop(first);
+        assert_eq!(s.active().await, Some(4));
+        assert!(accounts::load_tokens(s.store.as_ref(), 3).unwrap().is_none());
+        assert_eq!(s.pending_2fa.lock().await.as_ref().unwrap().temp_token, "dummy-2fa");
+
+        let second_user = serde_json::from_value(json!({"id": 5, "email": "second@example.com"})).unwrap();
+        let second_tokens = Tokens { access_token: "dummy-second".into(), refresh_token: None };
+        s.commit_passkey(&mut second, &second_user, second_tokens).await.unwrap();
+        assert_eq!(s.active().await, Some(5));
+        assert!(s.pending_2fa.lock().await.is_none());
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("POST /api/v1/auth/logout "));
+        let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"refresh_token": "dummy-stale-refresh"}));
+    }
+
+    #[tokio::test]
+    async fn failed_pat_revoke_stays_pending_after_passkey_commit_and_late_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-old-2fa".into(), remember: None });
+        s.record_pending_agent_revoke(3, 7, &origin).unwrap();
+        let auth = SharedDesktopAuth::default();
+        let mut attempt = auth.begin(Some("en"));
+        let user = serde_json::from_value(json!({"id": 3, "email": "user@example.com"})).unwrap();
+        let tokens = Tokens { access_token: "dummy-new".into(), refresh_token: Some("dummy-refresh".into()) };
+        let relay = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = crate::api::test_relay::read_request(&mut socket).await;
+            assert!(request.starts_with("DELETE /api/v1/user/agent-tokens/7 "));
+            assert!(request.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
+            assert_eq!(s.active().await, Some(3));
+            assert!(s.pending_2fa.lock().await.is_none());
+            auth.cancel();
+            *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-new-2fa".into(), remember: None });
+            socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(s.commit_passkey(&mut attempt, &user, tokens), relay)
+        }).await.unwrap();
+        result.unwrap();
+        assert_eq!(s.active().await, Some(3));
+        assert_eq!(s.pending_2fa.lock().await.as_ref().unwrap().temp_token, "dummy-new-2fa");
+        let pending = accounts::load_pending_agent_revokes(s.store.as_ref(), 3).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 7);
+        assert_eq!(pending[0].origin, origin);
     }
 
     #[tokio::test]

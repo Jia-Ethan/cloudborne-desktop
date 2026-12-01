@@ -14,8 +14,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::api::{desktop_auth_error, Client, Tokens, User};
+use crate::api::{desktop_auth_error, User};
 use crate::error::{Error, Result};
+use crate::session::Session;
 
 const CALLBACK_PATH: &str = "/callback";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -70,53 +71,103 @@ impl Language {
 
 #[derive(Default)]
 pub struct SharedDesktopAuth {
-    active: Mutex<Option<watch::Sender<()>>>,
+    attempts: Mutex<Attempts>,
 }
 
-struct Attempt<'a> {
+#[derive(Default)]
+struct Attempts {
+    last_id: u64,
+    active: Option<ActiveAttempt>,
+}
+
+struct ActiveAttempt {
+    attempt_id: u64,
+    // Dropping this sender signals cancellation to the attempt.
+    _cancellation: watch::Sender<()>,
+}
+
+pub(crate) struct Attempt<'a> {
     auth: &'a SharedDesktopAuth,
+    attempt_id: u64,
     cancellation: watch::Receiver<()>,
+    language: Language,
+}
+
+impl Attempt<'_> {
+    pub(crate) async fn cancelled(&mut self) -> Error {
+        let _ = self.cancellation.changed().await;
+        self.language.error(CANCELLED)
+    }
+
+    pub(crate) fn commit(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut attempts = self.auth.attempts.lock().unwrap();
+        if !attempts
+            .active
+            .as_ref()
+            .is_some_and(|active| active.attempt_id == self.attempt_id)
+        {
+            return Err(self.language.error(CANCELLED));
+        }
+        // Hold the same lock as cancel/replacement through the synchronous session writes.
+        let result = commit();
+        attempts.active.take();
+        result
+    }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        let mut active = self.auth.active.lock().unwrap();
+        let mut attempts = self.auth.attempts.lock().unwrap();
         // A replaced attempt may finish unwinding after its successor starts.
-        if active
+        if attempts
+            .active
             .as_ref()
-            .is_some_and(|sender| sender.subscribe().same_channel(&self.cancellation))
+            .is_some_and(|active| active.attempt_id == self.attempt_id)
         {
-            active.take();
+            attempts.active.take();
         }
     }
 }
 
 impl SharedDesktopAuth {
-    fn begin(&self) -> Attempt<'_> {
+    pub(crate) fn begin(&self, lang: Option<&str>) -> Attempt<'_> {
+        let language = Language::new(lang);
         let (sender, cancellation) = watch::channel(());
+        let mut attempts = self.attempts.lock().unwrap();
+        let attempt_id = attempts
+            .last_id
+            .checked_add(1)
+            .expect("Passkey attempt ID overflow");
+        attempts.last_id = attempt_id;
         // Closing the previous channel wakes its select and drops its sockets.
-        self.active.lock().unwrap().replace(sender);
+        attempts.active = Some(ActiveAttempt {
+            attempt_id,
+            _cancellation: sender,
+        });
         Attempt {
             auth: self,
+            attempt_id,
             cancellation,
+            language,
         }
     }
 
     pub fn cancel(&self) {
-        self.active.lock().unwrap().take();
+        self.attempts.lock().unwrap().active.take();
     }
 
     pub async fn sign_in(
         &self,
-        client: &Client,
+        session: &Session,
         lang: Option<&str>,
         open_browser: impl FnOnce(Url) -> Result<()>,
-    ) -> Result<(User, Tokens)> {
-        let language = Language::new(lang);
-        let mut attempt = self.begin();
-        tokio::select! {
+    ) -> Result<User> {
+        let client = &session.client;
+        let mut attempt = self.begin(lang);
+        let language = attempt.language;
+        let (code, verifier, redirect_uri) = tokio::select! {
             biased;
-            _ = attempt.cancellation.changed() => Err(language.error(CANCELLED)),
+            error = attempt.cancelled() => return Err(error),
             result = async {
                 let callback = Loopback::bind().await?;
                 let state = random_url_token();
@@ -126,9 +177,21 @@ impl SharedDesktopAuth {
 
                 let redirect_uri = callback.redirect_uri.clone();
                 let code = callback.wait(&state, language, CALLBACK_TIMEOUT).await?;
-                client.desktop_exchange(&code, &verifier, &redirect_uri).await
-            } => result,
-        }
+                Ok::<_, Error>((code, verifier, redirect_uri))
+            } => result?,
+        };
+        // Read the exchange response even if cancelled in flight so any issued refresh token can be revoked.
+        let (user, tokens) = match client
+            .desktop_exchange(&code, &verifier, &redirect_uri)
+            .await
+        {
+            Err(_) if attempt.cancellation.has_changed().is_err() => {
+                return Err(language.error(CANCELLED));
+            }
+            result => result?,
+        };
+        session.commit_passkey(&mut attempt, &user, tokens).await?;
+        Ok(user)
     }
 }
 
@@ -389,10 +452,34 @@ mod tests {
 
     use super::*;
     use crate::api::test_relay::{ok, serve};
+    use crate::api::Tokens;
+    use crate::session::FileStore;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const STATE: &str = "test-state";
     const ENGLISH: Language = Language { english: true };
+
+    #[test]
+    fn commit_gate_rejects_stale_ids_and_finalizes_the_current_attempt() {
+        let auth = SharedDesktopAuth::default();
+        let stale = auth.begin(Some("en"));
+        let current = auth.begin(Some("en"));
+        assert!(current.attempt_id > stale.attempt_id);
+        let error = stale
+            .commit(|| panic!("stale commit entered the session write"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), CANCELLED.1);
+        drop(stale);
+        let mut committed = false;
+        current
+            .commit(|| {
+                committed = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(committed);
+        assert!(auth.attempts.lock().unwrap().active.is_none());
+    }
 
     #[test]
     fn pkce_s256_matches_rfc_7636_and_tokens_use_unpadded_base64url() {
@@ -591,7 +678,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), TIMED_OUT.1);
-        assert!(timeout(Duration::from_millis(500), read_response(idle)).await.unwrap().is_empty());
+        assert!(timeout(Duration::from_millis(500), read_response(idle))
+            .await
+            .unwrap()
+            .is_empty());
         assert_closed(&redirect).await;
     }
 
@@ -600,14 +690,22 @@ mod tests {
         origin: &str,
         lang: &'static str,
     ) -> (Url, JoinHandle<Result<(User, Tokens)>>) {
-        let client = Client::new(origin, origin, "test-device").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::tests::session(dir.path(), origin);
         let (opened, browser) = oneshot::channel();
         let task = tokio::spawn(async move {
-            auth.sign_in(&client, Some(lang), |url| {
-                opened.send(url).unwrap();
-                Ok(())
-            })
-            .await
+            let user = auth
+                .sign_in(&session, Some(lang), |url| {
+                    opened.send(url).unwrap();
+                    Ok(())
+                })
+                .await?;
+            assert_eq!(session.active().await, Some(user.id));
+            let store = FileStore::new(dir.path().into());
+            let tokens = crate::accounts::load_tokens(&store, user.id)
+                .unwrap()
+                .unwrap();
+            Ok((user, tokens))
         });
         (timeout(TEST_TIMEOUT, browser).await.unwrap().unwrap(), task)
     }
@@ -627,7 +725,9 @@ mod tests {
             .write_all(b"GET /callback?code=partial")
             .await
             .unwrap();
-        assert!(request(first_redirect, "/favicon.ico").await.starts_with("HTTP/1.1 204"));
+        assert!(request(first_redirect, "/favicon.ico")
+            .await
+            .starts_with("HTTP/1.1 204"));
         let (second, second_task) = start(auth.clone(), "http://127.0.0.1", "zh").await;
         let error = timeout(TEST_TIMEOUT, first_task)
             .await
@@ -635,7 +735,10 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.to_string(), CANCELLED.1);
-        assert!(timeout(Duration::from_millis(500), read_response(socket)).await.unwrap().is_empty());
+        assert!(timeout(Duration::from_millis(500), read_response(socket))
+            .await
+            .unwrap()
+            .is_empty());
         assert_closed(first_redirect).await;
 
         let params = browser_params(&second);
@@ -652,7 +755,10 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.to_string(), CANCELLED.0);
-        assert!(timeout(Duration::from_millis(500), read_response(idle)).await.unwrap().is_empty());
+        assert!(timeout(Duration::from_millis(500), read_response(idle))
+            .await
+            .unwrap()
+            .is_empty());
         assert_closed(second_redirect).await;
     }
 
@@ -684,7 +790,7 @@ mod tests {
         assert_eq!(tokens.access_token, "dummy-access");
         assert_eq!(tokens.refresh_token.as_deref(), Some("dummy-refresh"));
         assert_closed(redirect).await;
-        assert!(auth.active.lock().unwrap().is_none());
+        assert!(auth.attempts.lock().unwrap().active.is_none());
 
         let requests = timeout(TEST_TIMEOUT, seen).await.unwrap().unwrap();
         let (headers, body) = requests[0].split_once("\r\n\r\n").unwrap();
