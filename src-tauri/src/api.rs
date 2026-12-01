@@ -340,7 +340,7 @@ fn code_any<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i64, 
 
 pub struct Client {
     http: reqwest::Client,
-    admin_http: reqwest::Client,
+    no_redirect_http: reqwest::Client,
     origin: String,
     admin_config: AdminConfig,
     user_agent: String,
@@ -368,9 +368,8 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
-        // Never follow redirects on admin calls so access-gate credentials and
-        // bearer tokens cannot be forwarded to an external login redirect.
-        let admin_http = reqwest::Client::builder()
+        // Admin calls and desktop exchange both carry secrets that must stay at the original URL.
+        let no_redirect_http = reqwest::Client::builder()
             .user_agent(ua.clone())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -379,7 +378,7 @@ impl Client {
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self {
             http,
-            admin_http,
+            no_redirect_http,
             origin: origin.trim_end_matches('/').to_string(),
             admin_config: admin_config.normalized(),
             user_agent: ua,
@@ -407,7 +406,8 @@ impl Client {
         req: reqwest::RequestBuilder,
         agent_tokens_collection: bool,
     ) -> Result<T> {
-        match self.send_raw(req, agent_tokens_collection).await {
+        let response = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        match Self::read_response(response, agent_tokens_collection).await {
             Err(Unauth401(_)) => Err(Error::Unauthorized),
             Err(Other(e)) => Err(e),
             Ok(v) => Ok(v),
@@ -417,7 +417,12 @@ impl Client {
     /// Sends a login-type request, where a 401 carries a message for the user
     /// (wrong password, bad 2FA code) rather than meaning "session expired".
     async fn send_public<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
-        match self.send_raw(req, false).await {
+        let response = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        Self::read_public_response(response).await
+    }
+
+    async fn read_public_response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+        match Self::read_response(response, false).await {
             Err(Unauth401(env)) => {
                 let message = env.as_ref().map(friendly).filter(|message| !message.is_empty());
                 Err(Error::Api(message.unwrap_or_else(|| bad_credentials().into())))
@@ -427,12 +432,10 @@ impl Client {
         }
     }
 
-    async fn send_raw<T: DeserializeOwned>(
-        &self,
-        req: reqwest::RequestBuilder,
+    async fn read_response<T: DeserializeOwned>(
+        resp: reqwest::Response,
         agent_tokens_collection: bool,
     ) -> std::result::Result<T, RawErr> {
-        let resp = req.send().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let status = resp.status();
         if agent_tokens_collection && matches!(status.as_u16(), 404 | 405 | 501) {
             return Err(Other(Error::AgentTokensUnsupported));
@@ -533,9 +536,9 @@ impl Client {
         };
         let url = self.admin_url(path);
         let req = match method {
-            Method::Get => self.admin_http.get(url),
-            Method::Post => self.admin_http.post(url),
-            Method::Put => self.admin_http.put(url),
+            Method::Get => self.no_redirect_http.get(url),
+            Method::Post => self.no_redirect_http.post(url),
+            Method::Put => self.no_redirect_http.put(url),
         };
         let mut req = req.query(query).bearer_auth(access);
         if let Some((id, secret)) = cf_headers {
@@ -628,14 +631,21 @@ impl Client {
     }
 
     pub async fn desktop_exchange(&self, code: &str, code_verifier: &str, redirect_uri: &str) -> Result<(User, Tokens)> {
-        let data = self
-            .send_public(self.http.post(self.url("/api/v1/auth/desktop/exchange")).json(&json!({
+        let response = self.no_redirect_http
+            .post(self.url("/api/v1/auth/desktop/exchange"))
+            .json(&json!({
                 "code": code,
                 "code_verifier": code_verifier,
                 "redirect_uri": redirect_uri,
-            })))
-            .await?;
-        Self::login_details(data)
+            }))
+            .send().await.map_err(|e| Error::Network(e.to_string()))?;
+        if response.status().is_redirection() {
+            return Err(Error::Api(tr(
+                "中转站返回异常重定向，已中止登录",
+                "The relay returned an unexpected redirect; sign-in was aborted",
+            ).into()));
+        }
+        Self::login_details(Self::read_public_response(response).await?)
     }
 
     pub async fn login(&self, email: &str, password: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
@@ -877,7 +887,7 @@ pub fn parse_model_ids(v: &Value) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod test_relay {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -895,20 +905,7 @@ pub(crate) mod test_relay {
             let mut seen = vec![];
             for (status, body) in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = vec![];
-                loop {
-                    assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                        let content_length = headers.lines().filter_map(|line| line.split_once(':'))
-                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                            .map_or(0, |(_, size)| size.trim().parse::<usize>().unwrap());
-                        if bytes.len() >= end + 4 + content_length {
-                            break;
-                        }
-                    }
-                }
-                let request = String::from_utf8(bytes).unwrap();
+                let request = read_request(&mut socket).await;
                 before_response(&request);
                 seen.push(request);
                 let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -917,6 +914,22 @@ pub(crate) mod test_relay {
             seen
         });
         (origin, task)
+    }
+
+    pub async fn read_request(socket: &mut TcpStream) -> String {
+        let mut bytes = vec![];
+        loop {
+            assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                let content_length = headers.lines().filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, size)| size.trim().parse::<usize>().unwrap());
+                if bytes.len() >= end + 4 + content_length {
+                    return String::from_utf8(bytes).unwrap();
+                }
+            }
+        }
     }
 
     pub fn ok(data: Value) -> (&'static str, String) {
@@ -978,6 +991,46 @@ mod tests {
             let (headers, body) = request.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("POST /api/v1/auth/desktop/exchange HTTP/1.1\r\n"));
             assert!(headers.lines().any(|line| line == format!("user-agent: {}", user_agent("test-device"))));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+                "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_exchange_does_not_forward_307_or_308_to_another_origin() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/forwarded", destination.local_addr().unwrap());
+        let redirect_uri = "http://127.0.0.1:12345/callback";
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", relay.local_addr().unwrap());
+            let client = Client::new(&origin, &origin, "test-device").unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let relay = tokio::spawn(async move {
+                let (mut socket, _) = relay.accept().await.unwrap();
+                let request = test_relay::read_request(&mut socket).await;
+                socket.write_all(response.as_bytes()).await.unwrap();
+                request
+            });
+
+            let error = tokio::select! {
+                result = timeout(Duration::from_secs(5), client.desktop_exchange("test-code", "test-verifier", redirect_uri)) => {
+                    result.unwrap().unwrap_err()
+                }
+                _ = destination.accept() => panic!("desktop exchange followed {status}"),
+            };
+            assert_eq!(error.to_string(), tr(
+                "中转站返回异常重定向，已中止登录",
+                "The relay returned an unexpected redirect; sign-in was aborted",
+            ));
+            let request = relay.await.unwrap();
+            assert!(request.starts_with("POST /api/v1/auth/desktop/exchange HTTP/1.1\r\n"));
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
             assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
                 "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
             }));
