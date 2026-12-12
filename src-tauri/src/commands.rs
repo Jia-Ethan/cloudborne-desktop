@@ -279,24 +279,64 @@ pub async fn tools_status() -> Result<Vec<ToolStatus>> {
         .collect())
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct GroupChoice {
     #[serde(flatten)]
     group: Group,
 }
 
-/// Groups this account can use for `tool`, preferred platform first.
-#[tauri::command]
-pub async fn groups_for(s: State<'_, Session>, tool: ToolId) -> Result<Vec<GroupChoice>> {
-    let c = &s.client;
-    let all = s.authed(|a| async move { c.groups(&a).await }).await?;
-    let mut out: Vec<Group> = all
+fn apply_own_rates(groups: Vec<Group>, own: &std::collections::HashMap<i64, f64>) -> Vec<Group> {
+    groups
         .into_iter()
         .filter(|g| g.status.is_empty() || g.status == "active")
+        .map(|mut g| {
+            if let Some(&r) = own.get(&g.id) {
+                if r > 0.0 {
+                    g.rate_multiplier = r;
+                }
+            }
+            g
+        })
+        .collect()
+}
+
+fn select_groups_for(
+    groups: Vec<Group>,
+    own: &std::collections::HashMap<i64, f64>,
+    tool: ToolId,
+) -> Vec<GroupChoice> {
+    let mut out: Vec<Group> = apply_own_rates(groups, own)
+        .into_iter()
         .filter(|g| tool.platforms().contains(&g.platform.as_str()))
         .collect();
     out.sort_by_key(|g| tool.platforms().iter().position(|p| *p == g.platform).unwrap_or(usize::MAX));
-    Ok(out.into_iter().map(|group| GroupChoice { group }).collect())
+    out.into_iter().map(|group| GroupChoice { group }).collect()
+}
+
+/// Per-user group multipliers. Falls back to empty only for older relays that
+/// lack `/api/v1/groups/rates` (`Error::Api`), while propagating auth, network,
+/// and 5xx failures so callers do not silently render raw group defaults.
+async fn fetch_own_group_rates(s: &Session) -> Result<std::collections::HashMap<i64, f64>> {
+    let c = &s.client;
+    match s.authed(|a| async move { c.group_rates(&a).await }).await {
+        Ok(own) => Ok(own),
+        Err(Error::Api(_)) => Ok(std::collections::HashMap::new()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn fetch_groups_for(s: &Session, tool: ToolId) -> Result<Vec<GroupChoice>> {
+    let c = &s.client;
+    let all = s.authed(|a| async move { c.groups(&a).await }).await?;
+    let own = fetch_own_group_rates(s).await?;
+    Ok(select_groups_for(all, &own, tool))
+}
+
+/// Groups this account can use for `tool`, preferred platform first, with this
+/// account's own rate multiplier applied where it has one.
+#[tauri::command]
+pub async fn groups_for(s: State<'_, Session>, tool: ToolId) -> Result<Vec<GroupChoice>> {
+    fetch_groups_for(s.inner(), tool).await
 }
 
 async fn ensure_key(s: &Session, tool: ToolId, group_id: i64) -> Result<ApiKey> {
@@ -399,8 +439,7 @@ pub struct Rates {
 pub async fn rates(s: State<'_, Session>) -> Result<Rates> {
     let c = &s.client;
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    // Older relays have no per-user rates; the group's own then applies.
-    let own = s.authed(|a| async move { c.group_rates(&a).await }).await.unwrap_or_default();
+    let own = fetch_own_group_rates(s.inner()).await?;
     let cny = s.authed(|a| async move { c.cny_per_usd(&a).await }).await.unwrap_or(0.0);
     Ok(Rates {
         cny_per_usd: if cny > 0.0 { cny } else { DEFAULT_CNY_PER_USD },
@@ -471,17 +510,8 @@ pub async fn keys_list(s: State<'_, Session>) -> Result<Vec<serde_json::Value>> 
 pub async fn key_groups(s: State<'_, Session>) -> Result<Vec<Group>> {
     let c = &s.client;
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    let own = s.authed(|a| async move { c.group_rates(&a).await }).await.unwrap_or_default();
-    Ok(groups
-        .into_iter()
-        .filter(|g| g.status.is_empty() || g.status == "active")
-        .map(|mut g| {
-            if let Some(r) = own.get(&g.id) {
-                g.rate_multiplier = *r;
-            }
-            g
-        })
-        .collect())
+    let own = fetch_own_group_rates(s.inner()).await?;
+    Ok(apply_own_rates(groups, &own))
 }
 
 #[tauri::command]
@@ -1118,6 +1148,47 @@ mod auth_tests {
         assert!(!capabilities.reachable);
         assert!(!capabilities.passkey_enabled);
     }
+
+    #[tokio::test]
+    async fn fetch_groups_for_merges_own_rates_falls_back_on_404_and_propagates_503() {
+        use crate::session::tests::{session, sign_in};
+
+        let available = json!([
+            {"id": 57, "name": "Pro", "platform": "openai", "status": "active", "rate_multiplier": 0.35},
+            {"id": 79, "name": "Claude", "platform": "anthropic", "status": "active", "rate_multiplier": 2.85},
+            {"id": 103, "name": "Lite", "platform": "deepseek", "status": "active", "rate_multiplier": 0.30}
+        ]);
+
+        let (origin, seen) = serve(vec![
+            ok(available.clone()),
+            ok(json!({"57": 0.30, "103": 0.20})),
+            ok(available.clone()),
+            ("404 Not Found", r#"{"code":404,"message":"not found"}"#.into()),
+            ok(available),
+            ("503 Service Unavailable", r#"{"code":503,"message":"unavailable"}"#.into()),
+        ]).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 37).await;
+
+        let merged = fetch_groups_for(&s, ToolId::Codex).await.unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].group.id, 57);
+        assert_eq!(merged[0].group.rate_multiplier, 0.30);
+
+        let fallback = fetch_groups_for(&s, ToolId::Codex).await.unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].group.rate_multiplier, 0.35);
+
+        let err = fetch_groups_for(&s, ToolId::Codex).await.unwrap_err();
+        assert!(matches!(err, Error::RelayUnavailable(503)));
+
+        let requests = seen.await.unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[0].starts_with("GET /api/v1/groups/available "));
+        assert!(requests[1].starts_with("GET /api/v1/groups/rates "));
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1197,26 @@ mod agent_tests {
 
     fn group(id: i64, platform: &str, rate: f64, status: &str) -> Group {
         Group { id, name: String::new(), platform: platform.into(), status: status.into(), rate_multiplier: rate }
+    }
+
+    #[test]
+    fn select_groups_for_applies_own_rates_and_sorts_by_tool_platform() {
+        let groups = vec![
+            group(79, "anthropic", 2.85, "active"),
+            group(57, "openai", 0.35, "active"),
+            group(103, "deepseek", 0.30, "active"),
+            group(115, "openai", 0.10, "disabled"),
+            group(102, "openai", 0.70, "active"),
+        ];
+        let own = [(57, 0.30), (102, 0.0), (103, 0.20)].into_iter().collect();
+
+        let codex = select_groups_for(groups.clone(), &own, ToolId::Codex);
+        let codex_summary: Vec<_> = codex.iter().map(|c| (c.group.id, c.group.rate_multiplier)).collect();
+        assert_eq!(codex_summary, vec![(57, 0.30), (102, 0.70)]);
+
+        let key_list = apply_own_rates(groups, &own);
+        let key_summary: Vec<_> = key_list.iter().map(|g| (g.id, g.rate_multiplier)).collect();
+        assert_eq!(key_summary, vec![(79, 2.85), (57, 0.30), (103, 0.20), (102, 0.70)]);
     }
 
     #[test]
