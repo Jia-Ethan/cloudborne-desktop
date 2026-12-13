@@ -33,16 +33,45 @@ describe('keys', () => {
     expect(snippet('python', 'openai', 'https://api.x.cn', 'sk-a', 'gpt-x')).toContain('base_url="https://api.x.cn/v1"');
     expect(snippet('node', 'antigravity', 'https://api.x.cn', 'sk-a', 'm')).toContain("baseURL: 'https://api.x.cn/antigravity'");
     expect(exampleModel('openai', ['gpt-image-2', 'gpt-6-luna'])).toBe('gpt-6-luna');
+    expect(exampleModel('openai', ['deepseek-v4.1-flash-1017-cyber', 'gpt-5.6-luna', 'gpt-6.3-astra'])).toBe('gpt-6.3-astra');
+    expect(exampleModel('openai', ['gpt-4o-2024-05-13', 'gpt-4o-2024-11-20'])).toBe('gpt-4o-2024-11-20');
+    expect(exampleModel('openai', ['gpt-5.4-mini', 'gpt-5.4'])).toBe('gpt-5.4');
     expect(exampleModel('grok', [])).toBe('grok-4.5');
   });
 
   it('builds the CC Switch link the web console uses', () => {
+    const oai = new URL(ccSwitchLink('openai', 'https://api.x.cn/', 'sk-a', 'gpt-6.3-astra'));
+    expect(oai.protocol).toBe('ccswitch:');
+    expect(oai.searchParams.get('app')).toBe('codex');
+    expect(oai.searchParams.get('endpoint')).toBe('https://api.x.cn/v1');
+    expect(oai.searchParams.get('usageBaseUrl')).toBe('https://api.x.cn');
+    expect(oai.searchParams.get('model')).toBe('gpt-6.3-astra');
+    const script = atob(oai.searchParams.get('usageScript')!);
+    const evalUrl = (baseUrl: string) =>
+      (new Function(`return ${script.replace('{{baseUrl}}', baseUrl).replace('{{apiKey}}', 'sk-a')}`)() as { request: { url: string } }).request.url;
+    expect(evalUrl('https://api.x.cn/v1')).toBe('https://api.x.cn/v1/usage');
+    expect(evalUrl('https://api.x.cn')).toBe('https://api.x.cn/v1/usage');
+    expect(evalUrl('https://api.x.cn/antigravity')).toBe('https://api.x.cn/v1/usage');
+
     const u = new URL(ccSwitchLink('grok', 'https://api.x.cn', 'sk-a', 'grok-4.7'));
     expect(u.protocol).toBe('ccswitch:');
     expect(u.searchParams.get('app')).toBe('grokbuild');
     expect(u.searchParams.get('endpoint')).toBe('https://api.x.cn/v1');
+    expect(u.searchParams.get('usageBaseUrl')).toBe('https://api.x.cn');
     expect(u.searchParams.get('model')).toBe('grok-4.7');
-    expect(new URL(ccSwitchLink('anthropic', 'https://api.x.cn', 'sk-a')).searchParams.get('model')).toBeNull();
+
+    const oaiV1 = new URL(ccSwitchLink('openai', 'https://api.x.cn/v1/', 'sk-a', 'gpt-6.3-astra'));
+    expect(oaiV1.searchParams.get('endpoint')).toBe('https://api.x.cn/v1');
+    expect(oaiV1.searchParams.get('usageBaseUrl')).toBe('https://api.x.cn');
+
+    const claude = new URL(ccSwitchLink('anthropic', 'https://api.x.cn', 'sk-a'));
+    expect(claude.searchParams.get('model')).toBeNull();
+    expect(claude.searchParams.get('usageBaseUrl')).toBeNull();
+
+    const gemini = new URL(ccSwitchLink('gemini', 'https://api.x.cn', 'sk-a'));
+    expect(gemini.searchParams.get('app')).toBe('gemini');
+    expect(gemini.searchParams.get('endpoint')).toBe('https://api.x.cn');
+    expect(gemini.searchParams.get('usageBaseUrl')).toBeNull();
   });
 });
 

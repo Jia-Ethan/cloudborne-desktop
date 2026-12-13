@@ -11,15 +11,47 @@ export const MESSAGES_PLATFORMS = ['anthropic', 'antigravity'];
 const DEFAULT_MODEL: Record<string, string> = {
   anthropic: 'claude-opus-5-5',
   antigravity: 'claude-sonnet-4-6',
-  openai: 'gpt-5.4',
+  openai: 'gpt-6.2-astra',
   gemini: 'gemini-2.5-flash',
   grok: 'grok-4.5',
 };
 
+function gptVersionKey(id: string): number[] {
+  const m = /^gpt-(\d+(?:\.\d+)*)/i.exec(id);
+  return m ? m[1].split('.').map(Number) : [];
+}
+
+function splitDatedSuffix(id: string): [string, string] | null {
+  const m = /^(.*)-(\d{4}-\d{2}-\d{2})$/.exec(id);
+  return m ? [m[1], m[2]] : null;
+}
+
+function compareDescVersion(a: string, b: string): number {
+  const va = gptVersionKey(a);
+  const vb = gptVersionKey(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] ?? 0) - (va[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  const da = splitDatedSuffix(a);
+  const db = splitDatedSuffix(b);
+  if (da && db && da[0] === db[0]) {
+    return db[1].localeCompare(da[1]);
+  }
+  return a.localeCompare(b);
+}
+
 /** A chat model to put in the examples: the first one the key serves, else a known default. */
 export function exampleModel(platform: string, models: string[]): string {
-  const chat = models.find((m) => !/(image|audio|embed|tts|whisper|moderation|imagine)/i.test(m));
-  return chat ?? DEFAULT_MODEL[platform] ?? 'gpt-5.4';
+  const chats = models.filter((m) => !/(image|audio|embed|tts|whisper|moderation|imagine|realtime|compact)/i.test(m));
+  if (platform === 'openai') {
+    const gpts = chats.filter((m) => /^gpt-/i.test(m));
+    if (gpts.length) {
+      return [...gpts].sort(compareDescVersion)[0];
+    }
+  }
+  return chats[0] ?? DEFAULT_MODEL[platform] ?? 'gpt-6.2-astra';
 }
 
 export type SnippetLang = 'curl' | 'python' | 'node';
@@ -105,7 +137,7 @@ console.log(completion.choices[0].message.content)`;
 // Same balance query the relay's web console hands CC Switch.
 const CCS_USAGE_SCRIPT = `({
     request: {
-      url: "{{baseUrl}}/v1/usage",
+      url: "{{baseUrl}}".replace(/[?#].*$/, "").replace(/\\/+$/, "").replace(/(?:\\/(?:v1|antigravity))+$/i, "") + "/v1/usage",
       method: "GET",
       headers: { "Authorization": "Bearer {{apiKey}}" }
     },
@@ -123,7 +155,7 @@ const CCS_USAGE_SCRIPT = `({
 /** CC Switch app per platform; platforms it has no app for are left out. */
 const CCS_APP: Record<string, { app: string; v1?: boolean }> = {
   anthropic: { app: 'claude' },
-  openai: { app: 'codex' },
+  openai: { app: 'codex', v1: true },
   gemini: { app: 'gemini' },
   grok: { app: 'grokbuild', v1: true },
 };
@@ -135,19 +167,27 @@ export function canImportToCcSwitch(platform: string): boolean {
 /** The `ccswitch://` link that adds this key as a provider, as the web console builds it. */
 export function ccSwitchLink(platform: string, origin: string, key: string, model?: string): string {
   const c = CCS_APP[platform];
-  const base = origin.replace(/\/+$/, '');
+  let root: string;
+  try {
+    const parsed = new URL(origin.trim());
+    root = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '').replace(/(?:\/(?:v1|antigravity))+$/i, '')}`;
+  } catch {
+    root = origin.trim().replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/(?:\/(?:v1|antigravity))+$/i, '');
+  }
+  const endpoint = c.v1 ? `${root}/v1` : root;
   const entries: [string, string][] = [
     ['resource', 'provider'],
     ['app', c.app],
     ['name', 'Cloudborne'],
-    ['homepage', base],
-    ['endpoint', c.v1 ? `${base}/v1` : base],
+    ['homepage', root],
+    ['endpoint', endpoint],
     ['apiKey', key],
     ['configFormat', 'json'],
     ['usageEnabled', 'true'],
     ['usageScript', btoa(CCS_USAGE_SCRIPT)],
     ['usageAutoInterval', '30'],
   ];
+  if (endpoint !== root) entries.push(['usageBaseUrl', root]);
   if (model && (platform === 'openai' || platform === 'grok')) entries.splice(2, 0, ['model', model]);
   return `ccswitch://v1/import?${new URLSearchParams(entries).toString()}`;
 }
