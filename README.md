@@ -6,7 +6,11 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v0.9.40 已发布（未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+v0.9.41 已发布（未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+
+- 修复 CC Switch Codex 导入丢失 `/v1` 与默认模型（v0.9.41）：
+  - Codex 导入链接改为携带 `/v1` 端点并单独传递站点根地址 `usageBaseUrl`（同时在用量脚本内兜底剥离 `/v1` / `/antigravity` 后缀），修复导入 CC Switch 后 Codex 请求 `POST /responses` / `GET /models` 返回 404 的问题。
+  - 更新 Codex 默认模型为 `gpt-6.2-astra`，并优化可用 GPT 模型排序，优先选择最新主版本与日期快照。
 
 - 工具分组选择器同步显示个人专属倍率（v0.9.40）：
   - 统一 `groups_for`、`key_groups` 与 `rates` 三个入口叠加 `/api/v1/groups/rates` 个人专属分组倍率，修复代理客户或会员优惠用户在「连接工具」分组选择器中仍看到全局默认倍率的问题；仅在旧版中转站返回 API 404 时降级回退，网络或鉴权异常不再静默吞掉。
@@ -200,6 +204,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v0.9.40`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v0.9.40)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/download/v0.9.40/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v0.9.41`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v0.9.41)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/download/v0.9.41/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
