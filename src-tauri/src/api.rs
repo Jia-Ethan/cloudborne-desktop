@@ -14,8 +14,6 @@ use crate::error::{Error, Result};
 use crate::lang::tr;
 use crate::tr_fmt;
 
-
-
 /// Local-only admin surface settings. Never hardcoded in public builds so the
 /// operator origin and access credentials stay out of distributed binaries.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

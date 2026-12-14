@@ -241,6 +241,9 @@ impl Session {
             self.store.set(PREFERENCE, station.id)?;
             *current = Arc::new(next);
         }
+        // Publish the complete tuple before probing. Readers (including
+        // station_get) need not wait for an unreachable relay.
+        let current = tokio::sync::RwLockWriteGuard::downgrade(current);
         let user = match current.active().await {
             Some(id) => current.profile(id).await.ok(),
             None => None,
@@ -417,9 +420,14 @@ impl StationSession {
                 // Keep the old entry; the move is tried again next launch.
                 return;
             }
-            let _ = accounts::delete_tokens(self.store.as_ref(), id);
+            // Removing the legacy entry before the index is durable would
+            // strand the new token if the second write failed.
+            if a.save_index(self.store.as_ref()).is_ok() {
+                let _ = accounts::delete_tokens(self.store.as_ref(), id);
+            }
+        } else {
+            self.save_index(&a);
         }
-        self.save_index(&a);
     }
 
     /// The account's profile, refreshing its token if needed.
@@ -734,6 +742,68 @@ pub(crate) mod tests {
         let user = serde_json::from_value(json!({"id": id, "email": "user@example.com"})).unwrap();
         let tokens = Tokens { access_token: format!("dummy-jwt-{id}"), refresh_token: Some("dummy-refresh".into()) };
         s.add(&user, tokens, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_global_adoption_retains_the_legacy_login() {
+        struct RejectIndex(FileStore);
+        impl Store for RejectIndex {
+            fn get(&self, name: &str) -> Result<Option<String>> { self.0.get(name) }
+            fn set(&self, name: &str, value: &str) -> Result<()> {
+                if name == accounts::INDEX {
+                    return Err(Error::Other("index write failed".into()));
+                }
+                self.0.set(name, value)
+            }
+            fn delete(&self, name: &str) -> Result<()> { self.0.delete(name) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(RejectIndex(FileStore::new(dir.path().into())));
+        store.set(accounts::LEGACY, &json!({"access_token":"legacy"}).to_string()).unwrap();
+        let session = Session::start(store.clone(), None).unwrap();
+        let user = serde_json::from_value(json!({"id":3,"email":"test@example.org"})).unwrap();
+        session.current().await.identify(accounts::UNKNOWN, &user).await;
+        assert!(store.get("session.3").unwrap().is_some());
+        let restarted = Session::start(store, None).unwrap();
+        assert_eq!(restarted.current().await.access(accounts::UNKNOWN).await.unwrap(), "legacy");
+    }
+
+    #[tokio::test]
+    async fn station_switch_closes_the_live_ddz_socket_before_returning() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(dir.path().into()));
+        let session = Session::start(store, None).unwrap();
+        let auth = SharedDesktopAuth::default();
+        let line = crate::ddz::Line::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let global = StationInfo { origin, ..StationInfo::builtin("global").unwrap() };
+        session.switch_to(global, &auth, &line).await.unwrap();
+        let (opened, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let channel = tauri::ipc::Channel::new(move |event| {
+            if let tauri::ipc::InvokeResponseBody::Json(data) = event {
+                let value: Value = serde_json::from_str(&data).unwrap();
+                let _ = opened.send(value["state"].as_str().unwrap_or_default().to_owned());
+            }
+            Ok(())
+        });
+        {
+            let current = session.current().await;
+            sign_in(&current, 7).await;
+            crate::ddz::connect_station(current.clone(), &line, channel).await;
+        }
+        let (tcp, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        for state in ["connecting", "open"] {
+            let event = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            assert_eq!(event, state);
+        }
+        session.switch_station("cn", &auth, &line).await.unwrap();
+        assert!(crate::ddz::send(&line, &Value::Null).await.is_err());
+        assert!(matches!(timeout(Duration::from_secs(5), ws.next()).await.unwrap(), Some(Ok(Message::Close(_)))));
+        assert!(events.recv().await.is_none());
     }
 
     #[tokio::test]

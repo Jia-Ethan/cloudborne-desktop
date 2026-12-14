@@ -55,15 +55,19 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Opens the line, replacing any open one; events go to `channel`.
 pub async fn connect(app: AppHandle, line: &Line, channel: Channel<Event>) {
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let (stop_tx, stop_rx) = oneshot::channel();
     let session = app.state::<Session>();
     let current = session.current().await;
+    connect_station(current.clone(), line, channel).await;
+}
+
+pub(crate) async fn connect_station(session: Arc<StationSession>, line: &Line, channel: Channel<Event>) {
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
     let mut slot = line.cur.lock().await;
     if let Some(old) = slot.take() {
         old.close().await;
     }
-    let task = tauri::async_runtime::spawn(run(current.clone(), out_rx, stop_rx, channel));
+    let task = tauri::async_runtime::spawn(run(session, out_rx, stop_rx, channel));
     *slot = Some(Handle { out: out_tx, stop: stop_tx, task });
 }
 
