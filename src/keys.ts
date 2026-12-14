@@ -11,7 +11,7 @@ export const MESSAGES_PLATFORMS = ['anthropic', 'antigravity'];
 const DEFAULT_MODEL: Record<string, string> = {
   anthropic: 'claude-opus-5-5',
   antigravity: 'claude-sonnet-4-6',
-  openai: 'gpt-6.2-astra',
+  openai: 'gpt-6.3-astra',
   gemini: 'gemini-2.5-flash',
   grok: 'grok-4.5',
 };
@@ -42,16 +42,17 @@ function compareDescVersion(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
-/** A chat model to put in the examples: the first one the key serves, else a known default. */
-export function exampleModel(platform: string, models: string[]): string {
-  const chats = models.filter((m) => !/(image|audio|embed|tts|whisper|moderation|imagine|realtime|compact)/i.test(m));
+/** A chat model to put in the examples: the first one the key serves (or group allowlist), else a known default. */
+export function exampleModel(platform: string, models: string[], allowlist?: string[] | null): string {
+  const source = models.length > 0 ? models : (allowlist ?? []);
+  const chats = source.filter((m) => !/(image|audio|embed|tts|whisper|moderation|imagine|realtime|compact)/i.test(m));
   if (platform === 'openai') {
     const gpts = chats.filter((m) => /^gpt-/i.test(m));
     if (gpts.length) {
       return [...gpts].sort(compareDescVersion)[0];
     }
   }
-  return chats[0] ?? DEFAULT_MODEL[platform] ?? 'gpt-6.2-astra';
+  return chats[0] ?? DEFAULT_MODEL[platform] ?? 'gpt-6.3-astra';
 }
 
 export type SnippetLang = 'curl' | 'python' | 'node';

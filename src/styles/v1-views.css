@@ -1,0 +1,853 @@
+/* ==========================================================================
+   Cloudborne Desktop v1.0 Views: Station Switcher, Song Membership, Group
+   Selector, V2 Service Status, Online Recharge & Orders, Model Plaza,
+   Profile/Alerts/Settings, Partner Overview, and Shared Motion Controls.
+   ========================================================================== */
+
+@layer components {
+  /* ---------- Station Switcher (Global | CN) ---------- */
+  .station-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--quiet);
+    border: 1px solid var(--line);
+    gap: 2px;
+    -webkit-app-region: no-drag;
+  }
+  .station-switch button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--ink-2);
+    transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .station-switch button:hover:not(:disabled):not(.on) {
+    color: var(--ink);
+  }
+  .station-switch button.on {
+    background: var(--menu-solid);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.1);
+  }
+  .station-switch--sidebar {
+    width: 100%;
+    margin: 0 0 8px;
+  }
+  .station-switch--sidebar button {
+    flex: 1;
+    justify-content: center;
+    height: 26px;
+  }
+  .station-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #2f9e6e;
+  }
+  .station-dot.cn {
+    background: #d97757;
+  }
+
+  /* Region blocked inline card on Login */
+  .region-blocked-card {
+    display: grid;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: 14px;
+    border: 1px solid rgb(217 119 6 / 0.35);
+    background: rgb(245 158 11 / 0.1);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .region-blocked-card b {
+    font-weight: 650;
+  }
+  .region-blocked-card p {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: 12.5px;
+  }
+
+  /* ---------- Sidebar Song Membership Plaque & L3 Avatar Halo ---------- */
+  .sidebar-tier-plaque {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    transition: transform 0.18s var(--cb-ease-out), border-color 0.2s ease, background-color 0.2s ease;
+  }
+  .sidebar-tier-plaque:hover {
+    transform: translateY(-1px);
+  }
+  .sidebar-tier-plaque[data-tier='L1'] {
+    border-color: rgba(76, 119, 112, 0.34);
+    background: linear-gradient(135deg, rgba(237, 246, 243, 0.85), rgba(226, 240, 236, 0.55));
+  }
+  html[data-theme='dark'] .sidebar-tier-plaque[data-tier='L1'] {
+    background: linear-gradient(135deg, rgba(42, 76, 70, 0.45), rgba(30, 52, 49, 0.32));
+  }
+  .sidebar-tier-plaque[data-tier='L2'] {
+    border-color: rgba(49, 75, 105, 0.38);
+    background: linear-gradient(135deg, rgba(236, 242, 249, 0.88), rgba(220, 232, 245, 0.55));
+  }
+  html[data-theme='dark'] .sidebar-tier-plaque[data-tier='L2'] {
+    background: linear-gradient(135deg, rgba(35, 56, 82, 0.52), rgba(24, 38, 56, 0.35));
+  }
+  .sidebar-tier-plaque[data-tier='L3'] {
+    border-color: rgba(206, 166, 94, 0.55);
+    background: linear-gradient(135deg, #21232a 0%, #15171c 100%);
+    color: #f4e6c8;
+  }
+  .sidebar-tier-plaque__main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    position: relative;
+    z-index: 2;
+  }
+  .sidebar-tier-plaque__label {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sidebar-tier-plaque__sub {
+    font-size: 11px;
+    opacity: 0.78;
+    white-space: nowrap;
+    position: relative;
+    z-index: 2;
+  }
+
+  .avatar-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .avatar-halo-l3 {
+    position: absolute;
+    inset: -2px;
+    border-radius: 999px;
+    padding: 1.5px;
+    background: conic-gradient(from 0deg, #b88c46, #f5dfb0, #8a6428, #e4c385, #b88c46);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    animation: cb-gold-halo-spin 8.5s linear infinite;
+    pointer-events: none;
+  }
+
+  /* ---------- Daily Song Welcome Banner ---------- */
+  .cb-welcome-wrap {
+    display: grid;
+    grid-template-rows: 1fr;
+    transition: grid-template-rows 0.3s var(--cb-ease-out), opacity 0.24s ease, margin 0.3s var(--cb-ease-out);
+    margin-bottom: 16px;
+  }
+  .cb-welcome-wrap.is-closing {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    margin-bottom: 0;
+  }
+  .cb-welcome-wrap > div {
+    overflow: hidden;
+  }
+  .cb-welcome-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .cb-welcome-banner[data-tier='L1'] {
+    border-color: rgba(76, 119, 112, 0.32);
+    background: linear-gradient(90deg, rgba(237, 246, 243, 0.78), rgba(251, 248, 245, 0.72));
+  }
+  html[data-theme='dark'] .cb-welcome-banner[data-tier='L1'] {
+    background: linear-gradient(90deg, rgba(40, 74, 68, 0.42), rgba(36, 33, 40, 0.72));
+  }
+  .cb-welcome-banner[data-tier='L2'] {
+    border-color: rgba(49, 75, 105, 0.35);
+    background: linear-gradient(90deg, rgba(236, 242, 249, 0.8), rgba(251, 248, 245, 0.72));
+  }
+  html[data-theme='dark'] .cb-welcome-banner[data-tier='L2'] {
+    background: linear-gradient(90deg, rgba(35, 56, 82, 0.45), rgba(36, 33, 40, 0.72));
+  }
+  .cb-welcome-banner[data-tier='L3'] {
+    border-color: rgba(184, 140, 70, 0.42);
+    background: linear-gradient(90deg, rgba(252, 246, 232, 0.92), rgba(251, 248, 245, 0.8));
+  }
+  html[data-theme='dark'] .cb-welcome-banner[data-tier='L3'] {
+    border-color: rgba(228, 195, 133, 0.38);
+    background: linear-gradient(90deg, rgba(44, 38, 28, 0.72), rgba(28, 27, 32, 0.78));
+  }
+  .cb-welcome-banner__left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    position: relative;
+    z-index: 2;
+  }
+  .cb-welcome-banner__text {
+    font-size: 13px;
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  .cb-welcome-banner__text small {
+    display: inline-block;
+    margin-left: 8px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .cb-welcome-banner__actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    position: relative;
+    z-index: 2;
+  }
+
+  /* ---------- Physical Song Membership Card (Profile & Settings) ---------- */
+  .cbc-mcard-stage {
+    padding: 14px;
+    border-radius: 20px;
+    background: color-mix(in srgb, var(--paper) 65%, var(--surface));
+    border: 1px solid var(--line);
+    perspective: 1100px;
+  }
+  .cbc-mcard {
+    position: relative;
+    border-radius: 16px;
+    padding: 22px 24px 20px;
+    overflow: hidden;
+    display: grid;
+    gap: 18px;
+    transform-style: preserve-3d;
+    will-change: transform;
+    border: 1px solid rgba(20, 20, 20, 0.08);
+    box-shadow: 0 14px 34px -18px rgba(20, 20, 20, 0.25);
+  }
+  .cbc-mcard[data-tier='L0'] {
+    background: linear-gradient(145deg, #fbf9f4 0%, #f1ece3 100%);
+    color: #2c2723;
+    --cb-grain-opacity: 0.055;
+    --cb-sheen-color: rgba(255, 255, 255, 0.4);
+  }
+  html[data-theme='dark'] .cbc-mcard[data-tier='L0'] {
+    background: linear-gradient(145deg, #2a2726 0%, #1e1c1e 100%);
+    color: #efeae3;
+    border-color: rgba(255, 255, 255, 0.1);
+  }
+  .cbc-mcard[data-tier='L1'] {
+    background: linear-gradient(145deg, #eef6f4 0%, #dcebe7 52%, #cfe3dd 100%);
+    color: #1c3b36;
+    border-color: rgba(76, 119, 112, 0.34);
+    --cb-grain-opacity: 0.05;
+    --cb-sheen-color: rgba(255, 255, 255, 0.45);
+    --cb-rim-color: rgba(124, 178, 168, 0.65);
+  }
+  html[data-theme='dark'] .cbc-mcard[data-tier='L1'] {
+    background: linear-gradient(145deg, #1d322f 0%, #162624 55%, #121f1e 100%);
+    color: #e4f3ef;
+    border-color: rgba(138, 184, 176, 0.36);
+    --cb-sheen-color: rgba(146, 212, 200, 0.2);
+  }
+  .cbc-mcard[data-tier='L2'] {
+    background: linear-gradient(145deg, #253b56 0%, #1a2d44 55%, #122133 100%);
+    color: #eaf2fb;
+    border-color: rgba(140, 178, 219, 0.35);
+    --cb-grain-opacity: 0.05;
+    --cb-sheen-color: rgba(160, 202, 248, 0.24);
+    --cb-foil-primary: rgba(162, 204, 248, 0.22);
+    --cb-foil-secondary: rgba(114, 164, 224, 0.16);
+    --cb-rim-color: rgba(169, 204, 242, 0.55);
+  }
+  .cbc-mcard[data-tier='L3'] {
+    background: linear-gradient(145deg, #202229 0%, #16181e 50%, #101116 100%);
+    color: #f6ead2;
+    border-color: rgba(228, 195, 133, 0.36);
+    --cb-grain-opacity: 0.06;
+    --cb-sheen-color: rgba(242, 212, 152, 0.2);
+    --cb-foil-primary: rgba(244, 212, 148, 0.28);
+    --cb-foil-secondary: rgba(196, 148, 72, 0.2);
+    --cb-rim-color: rgba(245, 223, 176, 0.68);
+  }
+  .cbc-mcard__mountain {
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 62%;
+    width: 100%;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0.14;
+  }
+  .cbc-mcard__top,
+  .cbc-mcard__value-band,
+  .cbc-mcard__footer {
+    position: relative;
+    z-index: 4;
+  }
+  .cbc-mcard__top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .cbc-mcard__eyebrow {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    opacity: 0.68;
+  }
+  .cbc-mcard__title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .cbc-mcard__tier {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+  .cbc-mcard__disc-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 650;
+    background: color-mix(in srgb, currentColor 13%, transparent);
+  }
+  .cbc-mcard__tenure {
+    margin: 4px 0 0;
+    font-size: 12px;
+    opacity: 0.72;
+  }
+  .cbc-mcard__right-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .cbc-mcard__action-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: inherit;
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+    cursor: pointer;
+    transition: background-color 0.16s ease;
+  }
+  .cbc-mcard__action-btn:hover {
+    background: color-mix(in srgb, currentColor 20%, transparent);
+  }
+  .cbc-mcard__savings-num {
+    font-size: 26px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .cbc-mcard__perks-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cbc-mcard__perk-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 550;
+    background: color-mix(in srgb, currentColor 10%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  }
+  .cbc-mcard__footer {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    padding-top: 14px;
+    border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  }
+  .cbc-mcard__spec {
+    display: grid;
+    gap: 2px;
+  }
+  .cbc-mcard__spec-label {
+    font-size: 11px;
+    opacity: 0.66;
+  }
+  .cbc-mcard__spec-val {
+    font-size: 15px;
+    font-weight: 680;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 4-color micro-material ladder */
+  .cbc-ladder {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 14px;
+  }
+  @media (max-width: 720px) {
+    .cbc-ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cbc-mcard__footer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .cbc-ladder-tile {
+    display: grid;
+    gap: 4px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--field);
+    text-align: left;
+    cursor: pointer;
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .cbc-ladder-tile:hover { transform: translateY(-1px); }
+  .cbc-ladder-tile.is-selected {
+    border-color: var(--solid);
+    box-shadow: 0 0 0 1px var(--solid);
+  }
+  .cbc-ladder-tile[data-tier='L1'] { background: linear-gradient(155deg, rgba(237, 246, 243, 0.72), var(--field)); }
+  .cbc-ladder-tile[data-tier='L2'] { background: linear-gradient(155deg, rgba(236, 242, 249, 0.75), var(--field)); }
+  .cbc-ladder-tile[data-tier='L3'] { background: linear-gradient(155deg, rgba(246, 237, 218, 0.65), var(--field)); }
+  html[data-theme='dark'] .cbc-ladder-tile[data-tier='L1'] { background: linear-gradient(155deg, rgba(35, 62, 57, 0.45), var(--field)); }
+  html[data-theme='dark'] .cbc-ladder-tile[data-tier='L2'] { background: linear-gradient(155deg, rgba(31, 48, 70, 0.5), var(--field)); }
+  html[data-theme='dark'] .cbc-ladder-tile[data-tier='L3'] { background: linear-gradient(155deg, rgba(52, 43, 28, 0.52), var(--field)); }
+
+  .cbc-exclusive-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .cbc-exclusive-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    font-size: 12px;
+    font-weight: 550;
+    border: 1px solid var(--line);
+    background: var(--field);
+    color: var(--ink);
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+  .cbc-exclusive-chip:hover {
+    background: var(--quiet-hover);
+  }
+  .cbc-exclusive-chip.locked {
+    opacity: 0.7;
+  }
+
+  /* ---------- Minimalist Song Group Picker (Keys + Tools) ---------- */
+  .cb-gpick {
+    display: grid;
+    gap: 10px;
+  }
+  .cb-gpick-sec-title {
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    color: var(--ink-3);
+    margin: 2px 0 6px;
+  }
+  .cb-gpick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 7px;
+  }
+  .cb-gpick-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 11px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: var(--field);
+    color: var(--ink);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.12s ease;
+  }
+  .cb-gpick-item:hover {
+    background: var(--quiet-hover);
+  }
+  .cb-gpick-item.on {
+    border-color: var(--solid);
+    background: color-mix(in srgb, var(--solid) 7%, var(--field));
+    box-shadow: 0 0 0 1px var(--solid);
+  }
+  .cb-gpick-item__rate {
+    margin-left: auto;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .cb-gpick-locked {
+    border-top: 1px dashed var(--line);
+    padding-top: 9px;
+    display: grid;
+    gap: 6px;
+  }
+  .cb-gpick-locked__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .cb-gpick-locked__cta {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .cb-gpick-locked__cta:hover { color: var(--ink); }
+  .cb-gpick-locked__rows {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cb-gpick-locked__pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--quiet);
+    color: var(--ink-2);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+  .cb-gpick-locked__pill:hover {
+    background: var(--quiet-hover);
+    color: var(--ink);
+  }
+
+  /* ---------- V2 Zero-Number Public Status View ---------- */
+  .status-v2-bar {
+    display: grid;
+    grid-template-columns: repeat(48, minmax(0, 1fr));
+    gap: 2.5px;
+    height: 26px;
+    margin-top: 10px;
+  }
+  .status-v2-bar i {
+    display: block;
+    border-radius: 3px;
+    background: var(--quiet);
+    transition: transform 0.14s ease, opacity 0.14s ease;
+  }
+  .status-v2-bar i:hover {
+    transform: scaleY(1.14);
+  }
+  .status-v2-bar i.s-up { background: #34b37a; }
+  .status-v2-bar i.s-slow { background: #e09132; }
+  .status-v2-bar i.s-down { background: #dc4c4c; }
+  html[data-theme='dark'] .status-v2-bar i.s-up { background: rgba(52, 199, 134, 0.72); }
+  html[data-theme='dark'] .status-v2-bar i.s-slow { background: rgba(245, 176, 65, 0.78); }
+  html[data-theme='dark'] .status-v2-bar i.s-down { background: rgba(239, 98, 98, 0.85); }
+
+  /* ---------- Wallet & Online Alipay Recharge (2-Column) ---------- */
+  .pay-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(270px, 0.9fr);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 860px) {
+    .pay-layout { grid-template-columns: 1fr; }
+  }
+  .pay-presets {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 520px) {
+    .pay-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .pay-preset {
+    display: grid;
+    gap: 2px;
+    padding: 13px 12px;
+    border-radius: 13px;
+    border: 1px solid var(--line);
+    background: var(--field);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, transform 0.12s ease, background-color 0.15s ease;
+  }
+  .pay-preset:hover:not(:disabled) {
+    background: var(--quiet-hover);
+  }
+  .pay-preset.on {
+    border-color: var(--solid);
+    background: color-mix(in srgb, var(--solid) 7%, var(--field));
+    box-shadow: 0 0 0 1px var(--solid);
+  }
+  .pay-preset b {
+    font-size: 16px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .pay-preset span {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .pay-summary {
+    position: sticky;
+    top: 12px;
+    padding: 20px;
+    display: grid;
+    gap: 14px;
+  }
+  .pay-tier-box {
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--field);
+    display: grid;
+    gap: 8px;
+  }
+  .pay-tier-box.is-upgrading {
+    border-color: rgba(206, 166, 94, 0.55);
+    animation: cb-tier-cross-flash 0.8s var(--cb-ease-out);
+  }
+  .pay-tier-track {
+    position: relative;
+    height: 7px;
+  }
+  .pay-tier-delta {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-radius: 999px;
+    background: #f08a4b;
+    opacity: 0.72;
+    transition: left 0.4s var(--cb-ease-out), width 0.4s var(--cb-ease-out);
+  }
+  .pay-tier-delta[data-tier='L1'] { background: #59a398; }
+  .pay-tier-delta[data-tier='L2'] { background: #6496cb; }
+  .pay-tier-delta[data-tier='L3'] { background: #e4c385; }
+
+  .pay-submit-btn {
+    height: 44px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 650;
+    background: #1c1714;
+    color: #fff;
+    cursor: pointer;
+    transition: transform 0.14s ease, opacity 0.14s ease, background-color 0.14s ease;
+  }
+  .pay-submit-btn:hover:not(:disabled) { background: #b8461a; }
+  .pay-submit-btn:disabled { opacity: 0.48; cursor: default; }
+  html[data-theme='dark'] .pay-submit-btn {
+    background: #ff9b66;
+    color: #161311;
+  }
+  html[data-theme='dark'] .pay-submit-btn:hover:not(:disabled) {
+    background: #ffad80;
+  }
+
+  /* ---------- Expandable Usage Table & Member Savings Strip ---------- */
+  .usage-savings-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  .usage-vendor-row {
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+  .usage-vendor-row:hover {
+    background: var(--quiet);
+  }
+  .usage-child-row td {
+    font-size: 12.5px;
+    color: var(--ink-2);
+    background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+  }
+  .usage-child-row td:first-child {
+    padding-left: 34px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+
+  /* ---------- Model Plaza Cards ---------- */
+  .plaza-group-card {
+    padding: 18px 20px;
+    display: grid;
+    gap: 12px;
+  }
+  .plaza-model-row {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.6fr) repeat(3, minmax(85px, 1fr));
+    gap: 10px;
+    align-items: center;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    border-top: 1px solid var(--line);
+  }
+  .plaza-model-row:first-child {
+    border-top: none;
+  }
+  .plaza-model-row code {
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--ink);
+  }
+
+  /* ---------- Upgrade Celebration Modal ---------- */
+  .cb-celebrate-modal {
+    max-width: 440px;
+    width: calc(100vw - 32px);
+    padding: 28px 26px 24px;
+    text-align: center;
+    display: grid;
+    justify-items: center;
+    gap: 14px;
+    position: relative;
+    overflow: hidden;
+  }
+  .cb-celebrate-seal {
+    position: relative;
+    animation: cb-seal-stamp 0.56s var(--cb-ease-out) both;
+  }
+  .cb-celebrate-ripple {
+    position: absolute;
+    inset: -8px;
+    border-radius: 12px;
+    border: 1.5px solid currentColor;
+    animation: cb-seal-ripple 0.9s var(--cb-ease-out) 0.16s both;
+    pointer-events: none;
+  }
+
+  /* ---------- Settings & Alerts Grid ---------- */
+  .settings-section {
+    padding: 20px 22px;
+    display: grid;
+    gap: 14px;
+  }
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+  .settings-row:first-of-type {
+    border-top: none;
+    padding-top: 0;
+  }
+  .settings-row-info b {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .settings-row-info span {
+    display: block;
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+
+  /* Switch control (aligned with cb-knob-switch) */
+  .cb-knob-switch {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--quiet-hover);
+    border: 1px solid var(--line);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.2s var(--cb-ease-out);
+  }
+  .cb-knob-switch.on {
+    background: #2f9e6e;
+    border-color: transparent;
+  }
+  .cb-knob-switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.22);
+    transition: transform 0.22s var(--cb-ease-out);
+  }
+  .cb-knob-switch.on::after {
+    transform: translateX(18px);
+  }
+
+  /* Unified danger text color */
+  .text-err {
+    color: var(--danger);
+  }
+}

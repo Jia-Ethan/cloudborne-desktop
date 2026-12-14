@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { api, errorText, type ApiKey, type Group } from '../api';
+import { api, errorText, type ApiKey, type Group, type PublicSettings, type UserMembershipInfo } from '../api';
 import { useI18n } from '../i18n';
 import { maskKey } from '../keys';
+import { normalizeTierCode } from '../membership';
 import { money } from '../usage';
 import { BrandMark } from './BrandMark';
 import { Icon } from './Icon';
@@ -9,9 +10,23 @@ import { KeyForm } from './KeyForm';
 import { KeyUse } from './KeyUse';
 import { ToolGlyph } from './ToolGlyph';
 
-type Sheet = { kind: 'create' } | { kind: 'edit'; key: ApiKey } | { kind: 'use'; key: ApiKey } | null;
+type Sheet = { kind: 'create'; groupId?: number | null } | { kind: 'edit'; key: ApiKey } | { kind: 'use'; key: ApiKey } | null;
 
-export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
+export function KeysView({
+  membership,
+  publicSettings,
+  initialGroupId,
+  onInitialGroupConsumed,
+  onUpgrade,
+  onToast,
+}: {
+  membership?: UserMembershipInfo | null;
+  publicSettings?: PublicSettings | null;
+  initialGroupId?: number | null;
+  onInitialGroupConsumed?: () => void;
+  onUpgrade?: () => void;
+  onToast: (msg: string) => void;
+}) {
   const { t } = useI18n();
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
@@ -38,6 +53,13 @@ export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (initialGroupId && groups.length > 0) {
+      setSheet({ kind: 'create', groupId: initialGroupId });
+      onInitialGroupConsumed?.();
+    }
+  }, [initialGroupId, groups.length, onInitialGroupConsumed]);
 
   // The available list carries this account's own rates; the key's copy only the group's.
   const groupOf = useCallback((k: ApiKey) => groups.find((g) => g.id === k.group_id) ?? k.group ?? null, [groups]);
@@ -101,6 +123,11 @@ export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
                           <span className="key-group">
                             {k.tool && <BrandMark platform={g.platform} />}
                             {g.name}
+                            {g.min_membership_tier && (
+                              <span className="cb-tier-tag cb-tier-tag--compact" data-tier={g.min_membership_tier}>
+                                {t('member.exclusiveTag', { tier: t(`member.tier.${normalizeTierCode(g.min_membership_tier)}`) })}
+                              </span>
+                            )}
                             {g.rate_multiplier > 0 && g.rate_multiplier !== 1 && <em>×{g.rate_multiplier}</em>}
                           </span>
                         )}
@@ -175,6 +202,9 @@ export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
       {sheet?.kind === 'create' && (
         <KeyForm
           groups={groups}
+          initialGroupId={sheet.groupId ?? null}
+          lockedGroups={membership?.tier_exclusive_groups}
+          onUpgrade={onUpgrade}
           onClose={() => setSheet(null)}
           onSaved={(k) => {
             onToast(t('keys.created', { name: k.name }));
@@ -187,6 +217,8 @@ export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
         <KeyForm
           groups={groups}
           editing={sheet.key}
+          lockedGroups={membership?.tier_exclusive_groups}
+          onUpgrade={onUpgrade}
           onClose={() => setSheet(null)}
           onSaved={(k) => {
             onToast(t('keys.saved', { name: k.name }));
@@ -195,7 +227,15 @@ export function KeysView({ onToast }: { onToast: (msg: string) => void }) {
           }}
         />
       )}
-      {sheet?.kind === 'use' && <KeyUse apiKey={sheet.key} group={groupOf(sheet.key)} onClose={() => setSheet(null)} onToast={onToast} />}
+      {sheet?.kind === 'use' && (
+        <KeyUse
+          apiKey={sheet.key}
+          group={groupOf(sheet.key)}
+          hideCcSwitch={Boolean(publicSettings?.hide_ccs_import_button)}
+          onClose={() => setSheet(null)}
+          onToast={onToast}
+        />
+      )}
     </div>
   );
 }

@@ -29,7 +29,7 @@ export function titleOf(prompt: string): string {
  * user is not looking at it is marked unread until they open it (in memory
  * only, like Claude's sidebar dot).
  */
-export function useAgent(lang: string, account: number | null) {
+export function useAgent(lang: string, accountKey: string | number | null) {
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
   const [open, setOpen] = useState<Record<string, Session>>({});
   const [currentId, setCurrentId] = useState<string | null>(null);
@@ -59,20 +59,35 @@ export function useAgent(lang: string, account: number | null) {
     if (id) markRead(id);
   }, []);
 
+  const genRef = useRef(0);
+
   useEffect(() => {
+    const gen = ++genRef.current;
+    setSummaries([]);
+    setOpen({});
+    setCurrentId(null);
+    setUnread(new Set());
     setModels(null);
     setModelsError('');
     setDrafts({});
-    if (account === null) return;
-    agentApi.sessions().then(setSummaries).catch(() => {});
+    if (accountKey === null) return;
+    agentApi
+      .sessions()
+      .then((list) => {
+        if (gen === genRef.current) setSummaries(list);
+      })
+      .catch(() => {});
     agentApi
       .models()
       .then((m) => {
+        if (gen !== genRef.current) return;
         setModels(m);
         setModelState((cur) => (m.models.includes(cur) ? cur : (m.default ?? '')));
       })
-      .catch((e) => setModelsError(errorText(e, '')));
-  }, [account]);
+      .catch((e) => {
+        if (gen === genRef.current) setModelsError(errorText(e, ''));
+      });
+  }, [accountKey]);
 
   const setModel = useCallback((m: string) => {
     localStorage.setItem(MODEL_KEY, m);

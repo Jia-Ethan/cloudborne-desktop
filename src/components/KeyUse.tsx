@@ -14,11 +14,13 @@ const LANGS: { id: SnippetLang; name: string }[] = [
 export function KeyUse({
   apiKey,
   group,
+  hideCcSwitch,
   onClose,
   onToast,
 }: {
   apiKey: ApiKey;
   group: Group | null;
+  hideCcSwitch?: boolean;
   onClose: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -33,7 +35,10 @@ export function KeyUse({
     api.keyModels(apiKey.key).then(setModels, () => {});
   }, [apiKey.key]);
 
-  const model = exampleModel(platform, models);
+  const allowlist = Array.isArray(group?.model_allowlist)
+    ? group.model_allowlist
+    : (group?.model_allowlist?.models ?? null);
+  const model = exampleModel(platform, models, allowlist);
   const base = origin + (platform === 'antigravity' ? '/antigravity' : '');
 
   return (
@@ -56,7 +61,7 @@ export function KeyUse({
           {origin && <CodeBlock code={snippet(lang, platform, origin, apiKey.key, model)} />}
         </div>
 
-        {origin && canImportToCcSwitch(platform) && (
+        {origin && !hideCcSwitch && canImportToCcSwitch(platform) && (
           <button
             className="btn btn-quiet justify-self-start"
             onClick={() =>

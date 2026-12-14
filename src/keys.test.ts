@@ -36,6 +36,8 @@ describe('keys', () => {
     expect(exampleModel('openai', ['deepseek-v4.1-flash-1017-cyber', 'gpt-5.6-luna', 'gpt-6.3-astra'])).toBe('gpt-6.3-astra');
     expect(exampleModel('openai', ['gpt-4o-2024-05-13', 'gpt-4o-2024-11-20'])).toBe('gpt-4o-2024-11-20');
     expect(exampleModel('openai', ['gpt-5.4-mini', 'gpt-5.4'])).toBe('gpt-5.4');
+    expect(exampleModel('openai', [])).toBe('gpt-6.3-astra');
+    expect(exampleModel('openai', [], ['gpt-6.2-astra', 'gpt-6.3-astra'])).toBe('gpt-6.3-astra');
     expect(exampleModel('grok', [])).toBe('grok-4.5');
   });
 

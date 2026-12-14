@@ -1,7 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { api, errorText, type AdminUsageRecord, type UsageKey, type UsageRecord, type UsageQuery } from '../api';
+import {
+  api,
+  errorText,
+  type AdminUsageRecord,
+  type UsageErrorRequest,
+  type UsageKey,
+  type UsageQuery,
+  type UsageRecord,
+} from '../api';
 import { useI18n } from '../i18n';
-import { ADMIN_RANGES, money, rangeDates, USER_RANGES, type Range } from '../usage';
+import {
+  ADMIN_RANGES,
+  ALL_USER_RANGES,
+  compact,
+  money,
+  rangeDates,
+  rangeUnlockedForDays,
+  type Range,
+} from '../usage';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 
@@ -39,12 +55,38 @@ function tokens(r: RecordRow) {
   return `${(r.input_tokens ?? 0).toLocaleString()} / ${(r.output_tokens ?? 0).toLocaleString()}`;
 }
 
+function cacheTokens(r: RecordRow) {
+  const rd = r.cache_read_tokens ?? 0;
+  const wr = r.cache_creation_tokens ?? 0;
+  if (rd === 0 && wr === 0) return '—';
+  return `${compact(rd)} / ${compact(wr)}`;
+}
+
 function duration(r: RecordRow) {
   return r.duration_ms == null ? '—' : `${r.duration_ms.toLocaleString()} ms`;
 }
 
-export function UsageRecordsView({ admin = false, userId, embedded = false }: { admin?: boolean; userId?: number; embedded?: boolean }) {
+function firstToken(r: RecordRow) {
+  return r.first_token_ms == null ? '—' : `${r.first_token_ms.toLocaleString()} ms`;
+}
+
+export function UsageRecordsView({
+  admin = false,
+  userId,
+  embedded = false,
+  usageHistoryDays = 30,
+  allowErrors = false,
+  onUpgrade,
+}: {
+  admin?: boolean;
+  userId?: number;
+  embedded?: boolean;
+  usageHistoryDays?: number;
+  allowErrors?: boolean;
+  onUpgrade?: () => void;
+}) {
   const { t } = useI18n();
+  const [mode, setMode] = useState<'records' | 'errors'>('records');
   const [range, setRange] = useState<Range>('week');
   const [model, setModel] = useState('');
   const [requestType, setRequestType] = useState('');
@@ -52,10 +94,12 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
   const [userFilter, setUserFilter] = useState(userId ? String(userId) : '');
   const [page, setPage] = useState(1);
   const [records, setRecords] = useState<RecordRow[] | null>(null);
+  const [errorRows, setErrorRows] = useState<UsageErrorRequest[] | null>(null);
   const [total, setTotal] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<RecordRow | null>(null);
+  const [selectedErr, setSelectedErr] = useState<Record<string, unknown> | null>(null);
   const [keys, setKeys] = useState<UsageKey[]>([]);
   const generation = useRef(0);
   // Typed filters query a beat after the last key; pickers apply at once.
@@ -68,6 +112,12 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
     if (admin) return;
     api.usageKeys().then(setKeys, () => {});
   }, [admin]);
+
+  useEffect(() => {
+    if (!admin && !rangeUnlockedForDays(range, usageHistoryDays)) {
+      setRange('week');
+    }
+  }, [admin, range, usageHistoryDays]);
 
   useEffect(() => {
     if (userId == null) return;
@@ -97,33 +147,79 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
     setBusy(true);
     setError('');
     try {
-      const result = admin ? await api.adminUsage(query) : await api.usageRecords(query);
-      if (g !== generation.current) return;
-      setRecords(result.items);
-      setTotal(result.total);
+      if (!admin && mode === 'errors') {
+        const result = await api.usageErrors(query);
+        if (g !== generation.current) return;
+        setErrorRows(result.items);
+        setTotal(result.total);
+      } else {
+        const result = admin ? await api.adminUsage(query) : await api.usageRecords(query);
+        if (g !== generation.current) return;
+        setRecords(result.items);
+        setTotal(result.total);
+      }
     } catch (e) {
       if (g === generation.current) setError(errorText(e, t('common.genericError')));
     } finally {
       if (g === generation.current) setBusy(false);
     }
-  }, [admin, query, t]);
+  }, [admin, mode, query, t]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const ranges = admin ? ADMIN_RANGES : ALL_USER_RANGES;
+
+  async function openErrorDetail(row: UsageErrorRequest) {
+    try {
+      const detail = await api.usageErrorDetail(row.id);
+      setSelectedErr(detail);
+    } catch {
+      setSelectedErr(row as unknown as Record<string, unknown>);
+    }
+  }
 
   return (
     <div className={embedded ? 'usage-records-embedded' : 'main-scroll'}>
       <div className="main-column">
-        <div className="usage-head rise" style={{ '--i': 0 } as CSSProperties}>
-          <div className="seg" role="tablist" aria-label={t('usage.range.week')}>
-            {(admin ? ADMIN_RANGES : USER_RANGES).map((r) => (
-              <button key={r} role="tab" aria-selected={range === r} className={range === r ? 'on' : ''} onClick={() => { setRange(r); setPage(1); }}>
-                {t(`usage.range.${r}`)}
-              </button>
-            ))}
+        <div className="usage-head rise flex-wrap gap-2" style={{ '--i': 0 } as CSSProperties}>
+          <div className="flex flex-wrap items-center gap-2">
+            {!admin && allowErrors && (
+              <div className="seg seg-sm" role="tablist">
+                <button role="tab" aria-selected={mode === 'records'} className={mode === 'records' ? 'on' : ''} onClick={() => { setMode('records'); setPage(1); }}>
+                  {t('usage.records')}
+                </button>
+                <button role="tab" aria-selected={mode === 'errors'} className={mode === 'errors' ? 'on' : ''} onClick={() => { setMode('errors'); setPage(1); }}>
+                  {t('usage.errors')}
+                </button>
+              </div>
+            )}
+            <div className="seg" role="tablist" aria-label={t('usage.range.week')}>
+              {ranges.map((r) => {
+                const unlocked = admin || rangeUnlockedForDays(r, usageHistoryDays);
+                return (
+                  <button
+                    key={r}
+                    role="tab"
+                    aria-selected={range === r}
+                    className={`${range === r ? 'on' : ''} ${unlocked ? '' : 'opacity-60'}`}
+                    onClick={() => {
+                      if (!unlocked) {
+                        onUpgrade?.();
+                        return;
+                      }
+                      setRange(r);
+                      setPage(1);
+                    }}
+                  >
+                    {!unlocked && <Icon name="lock" className="mr-1 inline size-3" />}
+                    {t(`usage.range.${r}`)}
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <button className="usage-refresh" title={t('usage.refresh')} aria-label={t('usage.refresh')} disabled={busy} onClick={() => void load()}>
             <Icon name="refresh" className={`size-[15px] ${busy ? 'animate-spin' : ''}`} />
@@ -136,12 +232,14 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
               <input className="field" inputMode="numeric" value={userFilter} placeholder={t('usage.userId')} aria-label={t('usage.userId')} onChange={(e) => { setUserFilter(e.target.value.replace(/\D/g, '')); setPage(1); }} />
             )}
             <input className="field" value={model} placeholder={t('usage.model')} aria-label={t('usage.model')} onChange={(e) => { setModel(e.target.value); setPage(1); }} />
-            <select className="field" value={requestType} aria-label={t('usage.type')} onChange={(e) => { setRequestType(e.target.value); setPage(1); }}>
-              <option value="">{t('usage.typeAll')}</option>
-              {REQUEST_TYPES.map((type) => (
-                <option key={type} value={type}>{t(`usage.type.${type}`)}</option>
-              ))}
-            </select>
+            {mode === 'records' && (
+              <select className="field" value={requestType} aria-label={t('usage.type')} onChange={(e) => { setRequestType(e.target.value); setPage(1); }}>
+                <option value="">{t('usage.typeAll')}</option>
+                {REQUEST_TYPES.map((type) => (
+                  <option key={type} value={type}>{t(`usage.type.${type}`)}</option>
+                ))}
+              </select>
+            )}
             {admin ? (
               <input className="field" inputMode="numeric" value={apiKeyId} placeholder={t('usage.apiKey')} aria-label={t('usage.apiKey')} onChange={(e) => { setApiKeyId(e.target.value.replace(/\D/g, '')); setPage(1); }} />
             ) : (
@@ -163,7 +261,38 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
         {error && <div className="usage-error rise">{error}</div>}
 
         <section className="card usage-card rise" style={{ '--i': 2 } as CSSProperties}>
-          {records === null && busy ? (
+          {mode === 'errors' && !admin ? (
+            errorRows === null && busy ? (
+              <p className="usage-empty">{t('common.wait')}</p>
+            ) : errorRows?.length === 0 ? (
+              <p className="usage-empty">{t('usage.errorsEmpty')}</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="usage-table usage-records">
+                  <thead>
+                    <tr>
+                      <th>{t('usage.time')}</th>
+                      <th>{t('usage.model')}</th>
+                      <th>{t('usage.status')}</th>
+                      <th>{t('usage.duration')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(errorRows ?? []).map((row) => (
+                      <tr key={row.id} tabIndex={0} onClick={() => void openErrorDetail(row)}>
+                        <td>{dateText(row.created_at)}</td>
+                        <td className="usage-model">{row.model || '—'}</td>
+                        <td>
+                          <span className="user-status">{row.status_code || row.error_type || 'ERR'}</span>
+                        </td>
+                        <td>{row.duration_ms != null ? `${row.duration_ms.toLocaleString()} ms` : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : records === null && busy ? (
             <p className="usage-empty">{t('common.wait')}</p>
           ) : records?.length === 0 ? (
             <p className="usage-empty">{t('usage.recordNone')}</p>
@@ -178,6 +307,7 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
                       <th>{t('usage.model')}</th>
                       <th>{t('usage.type')}</th>
                       <th>{t('usage.tokens')}</th>
+                      <th>{t('usage.cacheTokens')}</th>
                       <th>{t('usage.cost')}</th>
                       <th>{t('usage.duration')}</th>
                       <th>{t('usage.status')}</th>
@@ -194,6 +324,7 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
                           <td className="usage-model" title={record.model}>{record.model || '—'}</td>
                           <td>{isRequestType(record.request_type) ? t(`usage.type.${record.request_type}`) : value(record.request_type)}</td>
                           <td>{tokens(record)}</td>
+                          <td>{cacheTokens(record)}</td>
                           <td>{money(record.actual_cost ?? record.total_cost ?? 0)}</td>
                           <td>{duration(record)}</td>
                           <td><span className="user-status on">{value(record.status, t('usage.recorded'))}</span></td>
@@ -220,6 +351,18 @@ export function UsageRecordsView({ admin = false, userId, embedded = false }: { 
       </div>
 
       {selected && <RecordDialog record={selected} admin={admin} onClose={() => setSelected(null)} />}
+      {selectedErr && (
+        <Dialog
+          title={t('usage.errors')}
+          wide
+          onClose={() => setSelectedErr(null)}
+          footer={<button className="btn btn-quiet" onClick={() => setSelectedErr(null)}>{t('common.close')}</button>}
+        >
+          <pre className="max-h-96 overflow-auto rounded-xl bg-quiet p-3 font-mono text-xs whitespace-pre-wrap break-all">
+            {JSON.stringify(selectedErr, null, 2)}
+          </pre>
+        </Dialog>
+      )}
     </div>
   );
 }
@@ -238,7 +381,9 @@ function RecordDialog({ record, admin, onClose }: { record: RecordRow; admin: bo
         <div><dt>{t('usage.upstreamModel')}</dt><dd>{value(record.upstream_model ?? record.upstream_response_model)}</dd></div>
         <div><dt>{t('usage.apiKey')}</dt><dd>{value(record.api_key?.name, record.api_key_id ? `#${record.api_key_id}` : '—')}</dd></div>
         <div><dt>{t('usage.tokens')}</dt><dd>{tokens(record)}</dd></div>
+        <div><dt>{t('usage.cacheTokens')}</dt><dd>{cacheTokens(record)}</dd></div>
         <div><dt>{t('usage.cost')}</dt><dd>{money(record.actual_cost ?? record.total_cost ?? 0)}</dd></div>
+        <div><dt>{t('usage.firstToken')}</dt><dd>{firstToken(record)}</dd></div>
         <div><dt>{t('usage.duration')}</dt><dd>{duration(record)}</dd></div>
         {admin && adminRecord.ip_address && <div><dt>{t('usage.ip')}</dt><dd>{adminRecord.ip_address}</dd></div>}
       </dl>

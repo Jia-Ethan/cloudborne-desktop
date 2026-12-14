@@ -22,11 +22,9 @@ export const isBig = (r: Rarity) => r === 'epic' || r === 'legendary';
 /** Settings an older relay leaves out read as these, the relay's own defaults. */
 export const GUARANTEE_DEFAULTS = { pity_epic: 30, batch_rare: 5, first_open_boost: 2 } as const;
 
-/** Dollars with two decimals, the unit balance and usage are shown in. */
-export function dollars(n: number): string {
-  const v = Number.isFinite(n) ? n : 0;
-  return `$${v.toFixed(2)}`;
-}
+import { dollars } from './format';
+
+export { dollars };
 
 /** Each prize's chance of being picked, by weight. All zero when no weight is set. */
 export function probabilities(prizes: Pick<Prize, 'weight'>[]): number[] {

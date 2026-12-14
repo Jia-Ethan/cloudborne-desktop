@@ -12,7 +12,19 @@ import { when } from './WinnerSheet';
 const PAGE = 20;
 
 /** Redeem codes: balance on top, the code field, time-limited token packs, transfers and invites, then every balance change, newest first. */
-export function RedeemView({ balance, onRedeemed, onToast }: { balance: number; onRedeemed: () => void; onToast: (m: string) => void }) {
+export function RedeemView({
+  balance,
+  embedded = false,
+  hideTransfer = false,
+  onRedeemed,
+  onToast,
+}: {
+  balance: number;
+  embedded?: boolean;
+  hideTransfer?: boolean;
+  onRedeemed: () => void;
+  onToast: (m: string) => void;
+}) {
   const { t } = useI18n();
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -87,56 +99,58 @@ export function RedeemView({ balance, onRedeemed, onToast }: { balance: number; 
     input.current?.focus();
   }
 
-  return (
-    <div className="main-scroll">
-      <div className="main-column redeem-column">
+  const content = (
+    <>
+      {!embedded && (
         <section className="redeem-hero rise" style={{ '--i': 0 } as CSSProperties}>
           <span className="redeem-hero-label">{t('redeem.balance')}</span>
           <span className="redeem-hero-amount">{dollars(balance)}</span>
           <Icon name="ticket" className="redeem-hero-glyph" />
         </section>
+      )}
 
-        <form className="card redeem-card rise" style={{ '--i': 1 } as CSSProperties} onSubmit={submit}>
-          <h2>{t('redeem.title')}</h2>
-          <div className={`redeem-field ${error ? 'bad' : ''}`}>
-            <Icon name="ticket" className="size-[18px] text-ink-3" />
-            <input
-              ref={input}
-              value={code}
-              placeholder={t('redeem.placeholder')}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              autoComplete="off"
-              autoFocus
-              onChange={(e) => {
-                setCode(e.target.value);
-                setError('');
-              }}
-            />
-            {!code && (
-              <button type="button" className="redeem-paste" onClick={paste}>
-                {t('redeem.paste')}
-              </button>
-            )}
-          </div>
-          <button className="btn btn-primary h-11 w-full" disabled={busy || !code.trim()}>
-            {busy ? t('redeem.busy') : t('redeem.submit')}
-          </button>
-          {error ? (
-            <p className="redeem-note bad">{error}</p>
-          ) : done ? (
-            <p key={done.key} className="redeem-note ok">
-              <Icon name="check" className="size-4" />
-              {done.text}
-            </p>
-          ) : (
-            <p className="redeem-note">{t('redeem.hint')}</p>
+      <form className="card redeem-card rise" style={{ '--i': 1 } as CSSProperties} onSubmit={submit}>
+        <h2>{t('redeem.title')}</h2>
+        <div className={`redeem-field ${error ? 'bad' : ''}`}>
+          <Icon name="ticket" className="size-[18px] text-ink-3" />
+          <input
+            ref={input}
+            value={code}
+            placeholder={t('redeem.placeholder')}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            autoFocus={!embedded}
+            onChange={(e) => {
+              setCode(e.target.value);
+              setError('');
+            }}
+          />
+          {!code && (
+            <button type="button" className="redeem-paste" onClick={paste}>
+              {t('redeem.paste')}
+            </button>
           )}
-        </form>
+        </div>
+        <button className="btn btn-primary h-11 w-full" disabled={busy || !code.trim()}>
+          {busy ? t('redeem.busy') : t('redeem.submit')}
+        </button>
+        {error ? (
+          <p className="redeem-note bad">{error}</p>
+        ) : done ? (
+          <p key={done.key} className="redeem-note ok">
+            <Icon name="check" className="size-4" />
+            {done.text}
+          </p>
+        ) : (
+          <p className="redeem-note">{t('redeem.hint')}</p>
+        )}
+      </form>
 
-        <TokenPackCard reload={packsVersion} />
+      <TokenPackCard reload={packsVersion} />
 
+      {!hideTransfer && (
         <TransferCard
           balance={balance}
           onToast={onToast}
@@ -145,46 +159,54 @@ export function RedeemView({ balance, onRedeemed, onToast }: { balance: number; 
             load(1);
           }}
         />
-        <InviteCard onToast={onToast} />
+      )}
+      <InviteCard onToast={onToast} />
 
-        <section className="card usage-card rise" style={{ '--i': 2 } as CSSProperties}>
-          <div className="usage-card-head">
-            <h2>{t('redeem.history')}</h2>
-            <button className="usage-refresh" title={t('redeem.refresh')} aria-label={t('redeem.refresh')} disabled={loading} onClick={() => load(1)}>
-              <Icon name="refresh" className={`size-[15px] ${loading ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-          {listError && <div className="usage-error">{listError}</div>}
-          {items === null ? (
-            !listError && <p className="usage-empty">{t('common.wait')}</p>
-          ) : items.length === 0 ? (
-            <p className="usage-empty">{t('redeem.empty')}</p>
-          ) : (
-            <ul className="redeem-list">
-              {items.map((it) => (
-                <li key={it.id} className={`redeem-row d-${direction(it)}`}>
-                  <i aria-hidden>
-                    <Icon name={it.type === 'lottery' ? 'gift' : direction(it) === 'out' ? 'minus' : 'plus'} className="size-3.5" />
-                  </i>
-                  <div className="min-w-0 flex-1">
-                    <b>{historyTitle(it, t)}</b>
-                    <span className="truncate">{it.notes || it.code}</span>
-                  </div>
-                  <div className="redeem-row-end">
-                    <b>{historyValue(it, t)}</b>
-                    <time>{when(it.used_at || it.created_at)}</time>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-          {items !== null && items.length < total && (
-            <button className="btn btn-quiet mt-2 h-9 w-full" disabled={loading} onClick={() => load(Math.floor(items.length / PAGE) + 1)}>
-              {loading ? t('common.wait') : t('redeem.more')}
-            </button>
-          )}
-        </section>
-      </div>
+      <section className="card usage-card rise" style={{ '--i': 2 } as CSSProperties}>
+        <div className="usage-card-head">
+          <h2>{t('redeem.history')}</h2>
+          <button className="usage-refresh" title={t('redeem.refresh')} aria-label={t('redeem.refresh')} disabled={loading} onClick={() => load(1)}>
+            <Icon name="refresh" className={`size-[15px] ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+        {listError && <div className="usage-error">{listError}</div>}
+        {items === null ? (
+          !listError && <p className="usage-empty">{t('common.wait')}</p>
+        ) : items.length === 0 ? (
+          <p className="usage-empty">{t('redeem.empty')}</p>
+        ) : (
+          <ul className="redeem-list">
+            {items.map((it) => (
+              <li key={it.id} className={`redeem-row d-${direction(it)}`}>
+                <i aria-hidden>
+                  <Icon name={it.type === 'lottery' ? 'gift' : direction(it) === 'out' ? 'minus' : 'plus'} className="size-3.5" />
+                </i>
+                <div className="min-w-0 flex-1">
+                  <b>{historyTitle(it, t)}</b>
+                  <span className="truncate">{it.notes || it.code}</span>
+                </div>
+                <div className="redeem-row-end">
+                  <b>{historyValue(it, t)}</b>
+                  <time>{when(it.used_at || it.created_at)}</time>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        {items !== null && items.length < total && (
+          <button className="btn btn-quiet mt-2 h-9 w-full" disabled={loading} onClick={() => load(Math.floor(items.length / PAGE) + 1)}>
+            {loading ? t('common.wait') : t('redeem.more')}
+          </button>
+        )}
+      </section>
+    </>
+  );
+
+  if (embedded) return <div className="grid gap-4">{content}</div>;
+
+  return (
+    <div className="main-scroll">
+      <div className="main-column redeem-column">{content}</div>
     </div>
   );
 }

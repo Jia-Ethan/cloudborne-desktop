@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import {
   api,
+  errorCode,
   errorText,
   type AgentToken,
   type AgentTokenAuditLog,
   type McpToolId,
   type McpToolStatus,
+  type UserMembershipInfo,
 } from '../api';
+import { getEffectiveUserPerks } from '../membership';
 import {
   AGENT_SCOPES,
   buildClaudeCliCommand,
@@ -79,9 +82,16 @@ function useCopied(onError?: () => void): [boolean, (v: string) => Promise<void>
   ];
 }
 
-export function AgentAccessView({ onToast }: { onToast: (msg: string) => void }) {
+export function AgentAccessView({
+  membership,
+  onToast,
+}: {
+  membership?: UserMembershipInfo | null;
+  onToast: (msg: string) => void;
+}) {
   const { t, lang } = useI18n();
   const promptDefaultLang: PromptLang = lang === 'zh-CN' ? 'zh' : 'en';
+  const perks = getEffectiveUserPerks(membership);
 
   const [origin, setOrigin] = useState('https://api.cloudborne.cn');
   const [mcpTools, setMcpTools] = useState<McpToolStatus[]>([]);
@@ -101,6 +111,7 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
   const [auditToken, setAuditToken] = useState<AgentToken | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<number | null>(null);
   const [revokingId, setRevokingId] = useState<number | null>(null);
+  const [stepUpRetry, setStepUpRetry] = useState<(() => Promise<void>) | null>(null);
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -140,7 +151,14 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
       setConnectingTool(null);
       await load();
     } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
+      const code = errorCode(e);
+      if (code === 'STEP_UP_REQUIRED') {
+        setStepUpRetry(() => () => handleConnectTool(toolId));
+      } else if (code === 'STEP_UP_TOTP_NOT_ENABLED') {
+        onToast(t('stepUp.totpNotEnabled'));
+      } else {
+        onToast(errorText(e, t('common.genericError')));
+      }
     } finally {
       setToolWorking(null);
     }
@@ -417,8 +435,11 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
         {/* Agent PAT list */}
         <div className="rise mb-2.5 flex items-baseline justify-between px-1" style={{ '--i': 5 } as CSSProperties}>
           <h2 className="text-[15px] font-semibold">{t('agentAccess.tokensHeading')}</h2>
-          <span className="text-[12px] text-ink-3">
-            {t('agentAccess.activeCount', { n: (tokens ?? []).filter((x) => x.status === 'active').length })}
+          <span className="text-[12px] text-ink-3 tabular-nums">
+            {t('agentAccess.quotaPill', {
+              used: (tokens ?? []).filter((x) => x.status === 'active').length,
+              max: perks.max_agent_pats,
+            })}
           </span>
         </div>
 
@@ -595,6 +616,17 @@ export function AgentAccessView({ onToast }: { onToast: (msg: string) => void })
       {auditToken && (
         <AuditLogDialog token={auditToken} onClose={() => setAuditToken(null)} />
       )}
+
+      {stepUpRetry && (
+        <TotpStepUpDialog
+          onClose={() => setStepUpRetry(null)}
+          onVerified={async () => {
+            const retry = stepUpRetry;
+            setStepUpRetry(null);
+            await retry();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -621,6 +653,7 @@ function TokenFormDialog({
   const [ipsText, setIpsText] = useState(editing?.allowed_ips.join('\n') ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [needsStepUp, setNeedsStepUp] = useState(false);
 
   const [customForced, setCustomForced] = useState(false);
   const allowedOnEdit = editing ? new Set(editing.scopes) : null;
@@ -667,7 +700,17 @@ function TokenFormDialog({
         onCreated(created);
       }
     } catch (e) {
-      setError(errorText(e, t('common.genericError')));
+      const code = errorCode(e);
+      if (code === 'STEP_UP_REQUIRED') {
+        setNeedsStepUp(true);
+        setBusy(false);
+        return;
+      }
+      if (code === 'STEP_UP_TOTP_NOT_ENABLED') {
+        setError(t('stepUp.totpNotEnabled'));
+      } else {
+        setError(errorText(e, t('common.genericError')));
+      }
       setBusy(false);
     }
   }
@@ -830,6 +873,15 @@ function TokenFormDialog({
 
         <button type="submit" hidden />
       </form>
+      {needsStepUp && (
+        <TotpStepUpDialog
+          onClose={() => setNeedsStepUp(false)}
+          onVerified={async () => {
+            setNeedsStepUp(false);
+            await save();
+          }}
+        />
+      )}
     </Dialog>
   );
 }
@@ -1113,5 +1165,70 @@ function CodeBlock({ code, onError }: { code: string; onError?: () => void }) {
         <Icon name={copied ? 'check' : 'copy'} className="size-3.5" />
       </button>
     </div>
+  );
+}
+
+function TotpStepUpDialog({
+  onClose,
+  onVerified,
+}: {
+  onClose: () => void;
+  onVerified: () => Promise<void> | void;
+}) {
+  const { t } = useI18n();
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit() {
+    const clean = code.replace(/\s+/g, '');
+    if (clean.length < 6 || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.totpStepUp(clean);
+      await onVerified();
+    } catch (e) {
+      setError(errorText(e, t('common.genericError')));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      title={t('stepUp.title')}
+      onClose={onClose}
+      footer={
+        <>
+          {error && <p className="mr-auto text-xs text-[#c2410c]">{error}</p>}
+          <button className="btn btn-quiet" onClick={onClose}>
+            {t('common.cancel')}
+          </button>
+          <button className="btn btn-primary" disabled={code.replace(/\s+/g, '').length < 6 || busy} onClick={submit}>
+            {busy ? t('common.wait') : t('stepUp.submit')}
+          </button>
+        </>
+      }
+    >
+      <form
+        className="form-grid"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <p className="text-[13px] leading-relaxed text-ink-2">{t('stepUp.desc')}</p>
+        <input
+          className="field text-center font-mono text-[18px] tracking-[0.28em]"
+          inputMode="numeric"
+          maxLength={6}
+          placeholder="000000"
+          value={code}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+          autoFocus
+        />
+        <button type="submit" hidden />
+      </form>
+    </Dialog>
   );
 }

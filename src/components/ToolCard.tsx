@@ -1,17 +1,31 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { api, errorText, type Group, type ToolStatus } from '../api';
+import { api, errorText, type Group, type ToolStatus, type UserMembershipInfo } from '../api';
 import { useI18n } from '../i18n';
+import { GroupPicker } from './GroupPicker';
 import { ToolGlyph } from './ToolGlyph';
 
 type Phase = 'idle' | 'picking' | 'working' | 'confirm-disconnect';
 
+const TOOL_PLATFORMS: Record<string, string[]> = {
+  codex: ['openai'],
+  claude: ['anthropic'],
+  zcode: ['anthropic', 'openai'],
+  grok: ['grok', 'openai'],
+  pi: ['anthropic', 'openai', 'gemini', 'grok'],
+  dsh: ['anthropic', 'openai'],
+};
+
 export function ToolCard({
   tool,
   index,
+  membership,
+  onUpgrade,
   onChanged,
 }: {
   tool: ToolStatus;
   index: number;
+  membership?: UserMembershipInfo | null;
+  onUpgrade?: () => void;
   onChanged: (msg: string) => void;
 }) {
   const { t } = useI18n();
@@ -141,20 +155,22 @@ export function ToolCard({
 
       {phase === 'picking' && (
         <div className="slide-in mt-4 border-t border-line pt-4">
-          <p className="mb-2.5 text-[13px] text-ink-2">{t('tool.pickGroup')}</p>
-          <div className="flex flex-wrap gap-2">
-            {groups.map((g) => (
-              <button key={g.id} className="btn btn-quiet" onClick={() => connect(g)}>
-                {g.name}
-                {g.rate_multiplier > 0 && g.rate_multiplier !== 1 && (
-                  <span className="text-xs font-normal text-ink-3">×{g.rate_multiplier}</span>
-                )}
-              </button>
-            ))}
-            <button className="btn text-ink-3" onClick={() => setPhase('idle')}>
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <p className="text-[13px] text-ink-2">{t('tool.pickGroup')}</p>
+            <button className="btn btn-quiet h-7 px-2.5 text-xs" onClick={() => setPhase('idle')}>
               {t('common.cancel')}
             </button>
           </div>
+          <GroupPicker
+            groups={groups}
+            selectedId={null}
+            lockedGroups={(membership?.tier_exclusive_groups ?? []).filter((g) => {
+              const allowed = TOOL_PLATFORMS[tool.id];
+              return !allowed || allowed.includes(g.platform.toLowerCase());
+            })}
+            onSelect={(g) => connect(g)}
+            onUpgrade={onUpgrade}
+          />
         </div>
       )}
 

@@ -1,18 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { Rates } from '../api';
+import { BRANDS, DISCOUNT_PLATFORMS } from '../brands';
 import { useI18n } from '../i18n';
 import { Logo, type LogoId } from './Logo';
 
-/** `cny`: the relay lists this vendor's models at its yuan prices, read as dollars. */
-const BRANDS: { platform: string; name: string; logo: LogoId; cny?: boolean }[] = [
-  { platform: 'openai', name: 'GPT', logo: 'openai' },
-  { platform: 'anthropic', name: 'Claude', logo: 'claude' },
-  { platform: 'gemini', name: 'Gemini', logo: 'gemini' },
-  { platform: 'grok', name: 'Grok', logo: 'grok' },
-  { platform: 'deepseek', name: 'DeepSeek', logo: 'deepseek', cny: true },
-  { platform: 'zhipu', name: 'GLM', logo: 'zhipu', cny: true },
-  { platform: 'kimi', name: 'Kimi', logo: 'kimi', cny: true },
-];
+const DISCOUNT_BRANDS: { platform: string; name: string; logo: LogoId; cny?: boolean }[] = DISCOUNT_PLATFORMS.flatMap(
+  (p) => {
+    const b = BRANDS[p];
+    return b?.logo ? [{ platform: p, name: b.name, logo: b.logo, cny: b.cny }] : [];
+  },
+);
 
 /**
  * Share of the official price, 0–1. Balance is topped up at ¥1 = $1. A model
@@ -41,7 +38,7 @@ export function percent(s: number): number {
 
 export function DiscountBar({ rates }: { rates: Rates | null }) {
   const { t } = useI18n();
-  const items = BRANDS.flatMap((b) => {
+  const items = DISCOUNT_BRANDS.flatMap((b) => {
     const r = rates?.rates.find((x) => x.platform === b.platform);
     const s = r && rates ? share(r.rate, rates.cny_per_usd, b.cny) : 1;
     return s < 1 ? [{ ...b, value: zhe(s), pct: percent(s) }] : [];

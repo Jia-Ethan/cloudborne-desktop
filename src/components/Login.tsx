@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { api, displayName, errorText, type SavedAccount, type User } from '../api';
+import { api, displayName, errorCode, errorText, type SavedAccount, type StationInfo, type User } from '../api';
 import { useI18n } from '../i18n';
 import { Avatar } from './AccountMenu';
 import { Hero } from './Hero';
 import { Icon } from './Icon';
 import { LanguagePicker } from './LanguagePicker';
+import { StationSwitcher } from './StationSwitcher';
 
 /** True when clicking the account signs it in without typing anything. */
 const oneClick = (a: SavedAccount) => a.signed_in || a.has_password;
@@ -19,6 +20,10 @@ const oneClick = (a: SavedAccount) => a.signed_in || a.has_password;
 export function Login({
   onDone,
   update,
+  station,
+  switchingStation,
+  regionBlocked = false,
+  onSwitchStation,
   accounts = [],
   prefill = '',
   form = false,
@@ -31,6 +36,10 @@ export function Login({
 }: {
   onDone: (u: User) => void;
   update?: ReactNode;
+  station?: StationInfo | null;
+  switchingStation?: boolean;
+  regionBlocked?: boolean;
+  onSwitchStation?: (target: 'global' | 'cn') => void;
   accounts?: SavedAccount[];
   prefill?: string;
   /** Open on the form even when there are saved accounts (adding a new one). */
@@ -60,6 +69,7 @@ export function Login({
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [fetchedPasskeyEnabled, setFetchedPasskeyEnabled] = useState(false);
   const [error, setError] = useState(notice);
+  const [ipBlocked, setIpBlocked] = useState(false);
   const passkeyRunRef = useRef(0);
   const passkeyActiveRef = useRef(false);
 
@@ -154,6 +164,7 @@ export function Login({
       if (r.kind === 'done') onDone(r.user);
       else setTwoFactor(r.email_masked);
     } catch (err) {
+      if (errorCode(err) === 'IP_BLOCKED') setIpBlocked(true);
       setError(errorText(err, t('common.genericError')));
     } finally {
       setBusy(false);
@@ -233,6 +244,9 @@ export function Login({
 
       <section className="dot-field flex min-h-0 flex-col px-8" onMouseMove={trackPointer} data-tauri-drag-region>
         <div className="flex h-14 shrink-0 items-center justify-end gap-2 pt-3">
+          {station && onSwitchStation && (
+            <StationSwitcher station={station} busy={switchingStation} onSwitch={onSwitchStation} />
+          )}
           {update}
           <LanguagePicker />
         </div>
@@ -310,6 +324,20 @@ export function Login({
                   {t('login.passkey')}
                 </button>
               )
+            )}
+            {(regionBlocked || ipBlocked) && station?.can_switch && station.id === 'global' && onSwitchStation && (
+              <div className="region-blocked-card">
+                <b>{t('station.regionBlockedTitle')}</b>
+                <p>{t('station.regionBlockedDesc')}</p>
+                <button
+                  type="button"
+                  className="btn btn-primary h-9 justify-self-start text-xs"
+                  disabled={switchingStation}
+                  onClick={() => onSwitchStation('cn')}
+                >
+                  {t('station.switchToCn')}
+                </button>
+              </div>
             )}
             {error && <p className="text-sm text-[#c2410c]">{error}</p>}
             {onBack && (
@@ -435,6 +463,20 @@ export function Login({
               )}
             </div>
 
+            {(regionBlocked || ipBlocked) && station?.can_switch && station.id === 'global' && onSwitchStation && (
+              <div className="region-blocked-card">
+                <b>{t('station.regionBlockedTitle')}</b>
+                <p>{t('station.regionBlockedDesc')}</p>
+                <button
+                  type="button"
+                  className="btn btn-primary h-9 justify-self-start text-xs"
+                  disabled={switchingStation}
+                  onClick={() => onSwitchStation('cn')}
+                >
+                  {t('station.switchToCn')}
+                </button>
+              </div>
+            )}
             {error && <p className="text-sm text-[#c2410c]">{error}</p>}
 
             <button className="btn btn-primary mt-3 h-11 w-full" disabled={busy || passkeyBusy}>

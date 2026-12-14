@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, displayName, errorText, type SavedAccount, type User } from '../api';
+import { api, displayName, errorText, type SavedAccount, type User, type UserMembershipInfo } from '../api';
 import { LANGS, useI18n } from '../i18n';
+import { getEffectiveMemberIdentity, normalizeTierCode } from '../membership';
+import { useTheme, type ThemeMode } from '../theme';
 import type { Updater } from '../update';
 import { Icon } from './Icon';
+import { MemberSeal } from './MemberSeal';
 import { updateLabel } from './UpdateButton';
 
 // The relay's own home is a landing page; the account pages start at /keys.
@@ -35,13 +38,15 @@ export function Avatar({ name, seed = 0, size }: { name: string; seed?: number; 
 /**
  * Sidebar footer: avatar and username; clicking opens a glass menu upward
  * with this account, the other saved accounts (one click to switch), console,
- * language, updates, about and sign out.
+ * theme, language, updates, about and sign out.
  */
 export function AccountMenu({
   user,
   accounts,
   updater,
+  membership,
   passkeyEnabled = false,
+  onOpenProfile,
   onToast,
   onAbout,
   onSwitch,
@@ -52,7 +57,9 @@ export function AccountMenu({
   user: User;
   accounts: SavedAccount[];
   updater: Updater;
+  membership?: UserMembershipInfo | null;
   passkeyEnabled?: boolean;
+  onOpenProfile?: () => void;
   onToast?: (message: string) => void;
   onAbout: () => void;
   onSwitch: (a: SavedAccount) => void;
@@ -61,8 +68,10 @@ export function AccountMenu({
   onLogout: () => void;
 }) {
   const { t, lang, setLang } = useI18n();
+  const isZh = lang.startsWith('zh');
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const { mode: theme, setMode: setThemeMode } = useTheme();
   const wrap = useRef<HTMLDivElement>(null);
   const { state } = updater;
   const offer = updateLabel(state, t);
@@ -88,6 +97,8 @@ export function AccountMenu({
   }, [copied]);
 
   const others = accounts.filter((a) => a.user_id !== user.id);
+  const tierCode = membership?.enabled && membership.eligible ? normalizeTierCode(membership.current_tier.code) : null;
+  const isL3 = tierCode === 'L3';
 
   const checkLabel =
     state.kind === 'checking'
@@ -97,6 +108,10 @@ export function AccountMenu({
         : state.kind === 'error'
           ? t('update.failed')
           : t('menu.checkUpdate');
+
+  function pickTheme(mode: ThemeMode, e: MouseEvent<HTMLButtonElement>) {
+    setThemeMode(mode, { x: e.clientX, y: e.clientY });
+  }
 
   return (
     <div ref={wrap} className="relative">
@@ -110,7 +125,10 @@ export function AccountMenu({
               setCopied(true);
             }}
           >
-            <Avatar name={displayName(user)} seed={user.id} size="lg" />
+            <span className="avatar-wrap">
+              {isL3 && <span className="avatar-halo-l3" aria-hidden />}
+              <Avatar name={displayName(user)} seed={user.id} size="lg" />
+            </span>
             <span className="min-w-0 flex-1">
               <b className="block truncate">{displayName(user)}</b>
               <span className="menu-identity-email">{copied ? t('menu.copyEmailDone') : user.email}</span>
@@ -162,6 +180,20 @@ export function AccountMenu({
           </button>
           <div className="menu-sep" />
 
+          {onOpenProfile && (
+            <button
+              className="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenProfile();
+              }}
+            >
+              <Icon name="user" />
+              <span className="flex-1">{t('nav.profile')}</span>
+            </button>
+          )}
+
           <button
             className="menu-item"
             role="menuitem"
@@ -195,6 +227,29 @@ export function AccountMenu({
               <span className="flex-1">{t('menu.passkeys')}</span>
             </button>
           )}
+
+          <div className="submenu-wrap">
+            <button className="menu-item" role="menuitem" aria-haspopup="menu">
+              <Icon name={theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'monitor'} />
+              <span className="flex-1">{t('theme.label')}</span>
+              <span className="menu-meta">{t(`theme.${theme}`)}</span>
+              <Icon name="chevronRight" className="size-3.5 text-ink-3" />
+            </button>
+            <div className="menu submenu" role="menu">
+              {(['system', 'light', 'dark'] as ThemeMode[]).map((m) => (
+                <button
+                  key={m}
+                  className="menu-item"
+                  role="menuitemradio"
+                  aria-checked={theme === m}
+                  onClick={(e) => pickTheme(m, e)}
+                >
+                  <span className="flex-1">{t(`theme.${m}`)}</span>
+                  {theme === m && <Icon name="check" className="size-3.5" />}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="submenu-wrap">
             <button className="menu-item" role="menuitem" aria-haspopup="menu">
@@ -254,8 +309,14 @@ export function AccountMenu({
       )}
 
       <button className="account-button" aria-expanded={open} aria-label={t('menu.account')} onClick={() => setOpen((o) => !o)}>
-        <Avatar name={displayName(user)} seed={user.id} />
+        <span className="avatar-wrap">
+          {isL3 && <span className="avatar-halo-l3" aria-hidden />}
+          <Avatar name={displayName(user)} seed={user.id} />
+        </span>
         <span className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold">{displayName(user)}</span>
+        {tierCode && tierCode !== 'L0' && membership && (
+          <MemberSeal tier={tierCode} label={getEffectiveMemberIdentity(membership, isZh).sealChar} size="xs" variant="paper" />
+        )}
         <Icon name="chevronUpDown" className="size-3.5 text-ink-3" />
         {offer && <span className="update-dot" />}
       </button>

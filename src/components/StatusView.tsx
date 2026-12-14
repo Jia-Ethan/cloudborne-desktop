@@ -1,17 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { api, errorText, type Monitor } from '../api';
+import {
+  api,
+  errorText,
+  type Monitor,
+  type PublicSettings,
+  type PublicStatusLevel,
+  type PublicStatusSlot,
+  type PublicStatusV2,
+} from '../api';
 import { brandOf } from '../brands';
 import { useI18n } from '../i18n';
-import { byProvider, duration, uptime, worst } from '../status';
+import { byProvider, duration, stateOf, uptime, worst } from '../status';
 import { BrandMark } from './BrandMark';
 import { Icon } from './Icon';
 
-// The relay probes about once a minute.
-const POLL_MS = 60_000;
+const DEFAULT_POLL_MS = 60_000;
+const SLOT_MS = 30 * 60 * 1000;
 
-export function StatusView() {
-  const { t } = useI18n();
-  const [items, setItems] = useState<Monitor[] | null>(null);
+function normalizeV2Level(value: string | null | undefined): PublicStatusLevel {
+  if (value === 'disrupted') return 'disrupted';
+  if (value === 'degraded') return 'degraded';
+  return 'operational';
+}
+
+function v2Class(level: PublicStatusLevel): 'up' | 'slow' | 'down' {
+  if (level === 'disrupted') return 'down';
+  if (level === 'degraded') return 'slow';
+  return 'up';
+}
+
+export function StatusView({ publicSettings }: { publicSettings: PublicSettings | null }) {
+  const { t, lang } = useI18n();
+  const preferV1 = publicSettings?.channel_monitor_mode === 'v1';
+  const pollMs = Math.max(
+    15_000,
+    (publicSettings?.channel_monitor_default_interval_seconds || 60) * 1000,
+  );
+
+  const [mode, setMode] = useState<'v2' | 'v1'>(preferV1 ? 'v1' : 'v2');
+  const [v2, setV2] = useState<PublicStatusV2 | null>(null);
+  const [v1Items, setV1Items] = useState<Monitor[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const alive = useRef(true);
@@ -19,48 +47,198 @@ export function StatusView() {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const r = await api.serviceStatus();
-      if (!alive.current) return;
-      setItems(r.items ?? []);
-      setError('');
+      if (preferV1) {
+        const r = await api.serviceStatus();
+        if (!alive.current) return;
+        setMode('v1');
+        setV1Items(r.items ?? []);
+        setV2(null);
+        setError('');
+      } else {
+        try {
+          const data = await api.serviceStatusV2();
+          if (!alive.current) return;
+          setMode('v2');
+          setV2({
+            overall: normalizeV2Level(data.overall),
+            updated_at: data.updated_at || '',
+            providers: (data.providers ?? []).map((p) => ({
+              provider: p.provider,
+              status: normalizeV2Level(p.status),
+              slots: (p.slots ?? []).map((s) => ({
+                bucket_start: s.bucket_start,
+                status: normalizeV2Level(s.status),
+              })),
+            })),
+          });
+          setV1Items(null);
+          setError('');
+        } catch (err) {
+          // Graceful fallback to legacy V1 on older custom relays where V2 returns 404.
+          const msg = errorText(err, '');
+          if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+            const r = await api.serviceStatus();
+            if (!alive.current) return;
+            setMode('v1');
+            setV1Items(r.items ?? []);
+            setV2(null);
+            setError('');
+          } else {
+            throw err;
+          }
+        }
+      }
     } catch (e) {
-      if (alive.current) setError(errorText(e, t('common.genericError')));
+      if (alive.current) setError(errorText(e, t('status.v2.loadFailed')));
     } finally {
       if (alive.current) setBusy(false);
     }
-  }, [t]);
+  }, [preferV1, t]);
 
   useEffect(() => {
     alive.current = true;
-    load();
-    const id = setInterval(load, POLL_MS);
+    void load();
+    const id = setInterval(() => {
+      if (!document.hidden) void load();
+    }, pollMs || DEFAULT_POLL_MS);
+    const onVis = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       alive.current = false;
       clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
     };
-  }, [load]);
+  }, [load, pollMs]);
 
-  const rows = useMemo(() => byProvider(items ?? []), [items]);
-  const overall = worst(rows.map((r) => r.state));
+  const v1Rows = useMemo(() => byProvider(v1Items ?? []), [v1Items]);
+  const v1Overall = worst(v1Rows.map((r) => r.state));
+
+  const updatedLabel = useMemo(() => {
+    if (!v2?.updated_at) return '';
+    const d = new Date(v2.updated_at);
+    if (Number.isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+  }, [v2?.updated_at, lang]);
+
+  function slotTitle(slot: PublicStatusSlot): string {
+    const label = t(`status.v2.state.${slot.status}`);
+    if (!slot.bucket_start) return label;
+    const start = new Date(slot.bucket_start);
+    if (Number.isNaN(start.getTime())) return label;
+    const end = new Date(start.getTime() + SLOT_MS);
+    const day = new Intl.DateTimeFormat(lang, { month: '2-digit', day: '2-digit' }).format(start);
+    const hm = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit', hour12: false });
+    return `${day} ${hm.format(start)}–${hm.format(end)} · ${label}`;
+  }
+
+  const loadingInitial = busy && v2 === null && v1Items === null;
 
   return (
     <div className="main-scroll">
       <div className="main-column">
         <div className="usage-head rise" style={{ '--i': 0 } as CSSProperties}>
-          <div className={`status-overall s-${overall}`}>
+          <div
+            className={`status-overall s-${
+              mode === 'v2' ? (v2 ? v2Class(v2.overall) : 'unknown') : v1Overall
+            }`}
+          >
             <span className="status-dot" />
-            {items === null ? t('common.wait') : rows.length === 0 ? t('status.none') : t(`status.overall.${overall}`)}
+            <span>
+              {loadingInitial
+                ? t('common.wait')
+                : mode === 'v2'
+                  ? v2 && v2.providers.length > 0
+                    ? t(`status.v2.overall.${v2.overall}`)
+                    : t('status.none')
+                  : v1Rows.length === 0
+                    ? t('status.none')
+                    : t(`status.overall.${v1Overall}`)}
+            </span>
+            {mode === 'v2' && updatedLabel && (
+              <span className="ml-2 text-[12px] font-normal text-ink-3">
+                {t('status.v2.updatedAt', { time: updatedLabel })}
+              </span>
+            )}
           </div>
-          <button className="usage-refresh" title={t('status.refresh')} aria-label={t('status.refresh')} disabled={busy} onClick={load}>
+          <button
+            className="usage-refresh"
+            title={t('status.refresh')}
+            aria-label={t('status.refresh')}
+            disabled={busy}
+            onClick={() => void load()}
+          >
             <Icon name="refresh" className={`size-[15px] ${busy ? 'animate-spin' : ''}`} />
           </button>
         </div>
 
-        {error && <div className="usage-error rise">{error}</div>}
+        {loadingInitial && (
+          <section className="card status-card space-y-5 p-5" aria-busy="true">
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="space-y-2.5">
+                <div className="flex justify-between">
+                  <div className="cb-sk-bone h-4 w-28" />
+                  <div className="cb-sk-bone cb-sk-bone--soft h-4 w-16" />
+                </div>
+                <div className="cb-sk-bone h-6 w-full" />
+              </div>
+            ))}
+          </section>
+        )}
 
-        {rows.length > 0 && (
+        {error && v2 === null && v1Items === null && (
+          <section className="card p-6 text-center">
+            <p className="text-[14px] font-medium text-ink">{t('status.v2.loadFailed')}</p>
+            <p className="mt-1 text-[12.5px] text-ink-3">{error}</p>
+            <button type="button" className="btn btn-quiet mt-4" onClick={() => void load()}>
+              {t('status.v2.retry')}
+            </button>
+          </section>
+        )}
+
+        {error && (v2 !== null || v1Items !== null) && <div className="usage-error rise">{error}</div>}
+
+        {/* V2 Zero-Number Privacy Mode (SG default) */}
+        {mode === 'v2' && v2 && v2.providers.length > 0 && (
           <section className="card status-card rise" style={{ '--i': 1 } as CSSProperties}>
-            {rows.map((r) => (
+            {v2.providers.map((p) => {
+              const cls = v2Class(p.status);
+              return (
+                <div key={p.provider} className="status-row">
+                  <div className="status-row-head">
+                    <span className="inline-flex min-w-0 items-center gap-3">
+                      <BrandMark platform={p.provider} size="md" />
+                      <b className="truncate">{brandOf(p.provider).name}</b>
+                    </span>
+                    <span className={`status-state s-${cls}`}>
+                      <span className="status-dot" />
+                      {t(`status.v2.state.${p.status}`)}
+                    </span>
+                  </div>
+                  <div className="status-v2-bar" role="img" aria-label={brandOf(p.provider).name}>
+                    {p.slots.map((slot, idx) => (
+                      <i
+                        key={slot.bucket_start || idx}
+                        className={`s-${v2Class(slot.status)}`}
+                        title={slotTitle(slot)}
+                      />
+                    ))}
+                  </div>
+                  <div className="status-meta">
+                    <span>{t('status.v2.windowStart')}</span>
+                    <span>{t('status.v2.now')}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {/* V1 Legacy Mode (CN domestic providers) */}
+        {mode === 'v1' && v1Rows.length > 0 && (
+          <section className="card status-card rise" style={{ '--i': 1 } as CSSProperties}>
+            {v1Rows.map((r) => (
               <div key={r.provider} className="status-row">
                 <div className="status-row-head">
                   <span className="inline-flex min-w-0 items-center gap-3">
@@ -74,7 +252,7 @@ export function StatusView() {
                 </div>
                 <div className="status-bar" aria-hidden>
                   {r.history.map((s, i) => (
-                    <i key={i} className={`s-${s}`} />
+                    <i key={i} className={`s-${stateOf(s === 'up' ? 'operational' : s === 'slow' ? 'degraded' : s === 'down' ? 'failed' : '')}`} />
                   ))}
                 </div>
                 <div className="status-meta">

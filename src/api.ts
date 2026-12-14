@@ -91,6 +91,26 @@ export interface DdzSummary {
     | null;
 }
 
+export type StationId = 'global' | 'cn' | 'custom';
+
+export interface StationInfo {
+  id: StationId;
+  origin: string;
+  can_switch: boolean;
+}
+
+export interface StationSwitchResult {
+  station: StationInfo;
+  user: User | null;
+  accounts: SavedAccount[];
+}
+
+export interface NotifyEmailEntry {
+  email: string;
+  verified?: boolean;
+  disabled?: boolean;
+}
+
 export interface User {
   id: number;
   email: string;
@@ -99,6 +119,18 @@ export interface User {
   status: string;
   /** `admin` or `user`; empty on relays that do not send it. */
   role?: string;
+  frozen_balance?: number;
+  concurrency?: number;
+  total_recharged?: number;
+  rpm_limit?: number;
+  is_partner?: boolean;
+  partner_status?: string;
+  funding_mode?: string;
+  managed_by_partner?: boolean;
+  partner_display_name?: string;
+  balance_notify_enabled?: boolean;
+  balance_notify_threshold?: number | null;
+  balance_notify_extra_emails?: NotifyEmailEntry[];
 }
 
 export const isAdmin = (u: User | null | undefined) => u?.role === 'admin';
@@ -363,6 +395,39 @@ export interface AuthCapabilities {
   passkey_enabled: boolean;
   origin: string;
   reachable: boolean;
+  region_blocked?: boolean;
+  station?: StationInfo;
+}
+
+export interface PublicSettings {
+  reachable: boolean;
+  region_blocked: boolean;
+  origin: string;
+  station: StationInfo;
+  passkey_enabled: boolean;
+  totp_enabled: boolean;
+  registration_enabled: boolean;
+  promo_code_enabled: boolean;
+  payment_enabled: boolean;
+  payment_balance_disabled: boolean;
+  primary_site_url: string;
+  balance_synced_from_primary: boolean;
+  password_managed_by_primary: boolean;
+  channel_monitor_enabled: boolean;
+  channel_monitor_mode: 'v1' | 'v2' | string;
+  channel_monitor_default_interval_seconds: number;
+  model_plaza_enabled: boolean;
+  model_plaza_require_auth: boolean;
+  balance_low_notify_enabled: boolean;
+  balance_low_notify_threshold: number;
+  allow_user_view_error_requests: boolean;
+  hide_ccs_import_button: boolean;
+  contact_info: string;
+  doc_url: string;
+  icp_number: string;
+  icp_url: string;
+  public_security_beian_number: string;
+  public_security_beian_url: string;
 }
 
 export interface SavedAccount {
@@ -421,9 +486,22 @@ export interface ToolStatus {
 export interface Group {
   id: number;
   name: string;
+  description?: string;
   platform: string;
   status: string;
   rate_multiplier: number;
+  is_exclusive?: boolean;
+  min_membership_tier?: '' | 'L1' | 'L2' | 'L3' | string;
+  subscription_type?: string;
+  model_allowlist?: { mode?: string; models?: string[] } | string[] | null;
+  peak_rate_enabled?: boolean;
+  peak_start?: string;
+  peak_end?: string;
+  peak_rate_multiplier?: number;
+  image_rate_independent?: boolean;
+  image_rate_multiplier?: number;
+  video_rate_independent?: boolean;
+  video_rate_multiplier?: number;
 }
 
 /** A group as the admin group list returns it; only what the lottery editor reads. */
@@ -654,6 +732,349 @@ export interface Monitor {
   timeline: MonitorPoint[] | null;
 }
 
+export type PublicStatusLevel = 'operational' | 'degraded' | 'disrupted';
+
+export interface PublicStatusSlot {
+  bucket_start: string;
+  status: PublicStatusLevel;
+}
+
+export interface PublicStatusProvider {
+  provider: string;
+  status: PublicStatusLevel;
+  slots: PublicStatusSlot[];
+}
+
+export interface PublicStatusV2 {
+  overall: PublicStatusLevel;
+  updated_at: string;
+  providers: PublicStatusProvider[];
+}
+
+export interface MembershipTierPerks {
+  max_notify_emails: number;
+  max_agent_pats: number;
+  max_webhook_channels: number;
+  daily_spend_alert_enabled: boolean;
+  usage_history_days: number;
+  usage_export_csv: boolean;
+  monthly_statement_export: boolean;
+  custom_identity_mode: 'none' | 'welcome' | 'preset' | 'custom';
+  early_access_groups: boolean;
+  batch_image_auto_unlock: boolean;
+  invite_link_limit: number;
+  priority_support: 'standard' | 'priority' | 'concierge';
+  promotion_concurrency_bonus: number;
+}
+
+export interface MembershipIdentityPreset {
+  id: string;
+  title_zh: string;
+  title_en: string;
+  seal_zh: string;
+  seal_en: string;
+}
+
+export interface MembershipUserIdentity {
+  display_name: string;
+  preset_id: string;
+  custom_title: string;
+  custom_seal: string;
+  updated_at?: string | null;
+  presets: MembershipIdentityPreset[];
+}
+
+export interface UserMembershipTierInfo {
+  code: string;
+  name: string;
+  name_en: string;
+  min_recharge_cny: number;
+  discount_percent: number;
+  promotion_concurrency_bonus?: number;
+  perks?: MembershipTierPerks;
+}
+
+export interface UserMembershipNextTier extends UserMembershipTierInfo {
+  remaining_recharge_cny?: number;
+}
+
+export interface UserEffectiveGroupRate {
+  group_id: number;
+  name: string;
+  description?: string;
+  platform: string;
+  base_rate: number;
+  effective_rate: number;
+  source: 'default' | 'tier' | 'manual' | 'partner';
+  is_exclusive?: boolean;
+  min_membership_tier?: '' | 'L1' | 'L2' | 'L3';
+}
+
+export interface UserMembershipExclusiveGroup {
+  id: number;
+  name: string;
+  description: string;
+  platform: string;
+  rate_multiplier: number;
+  min_membership_tier: 'L1' | 'L2' | 'L3';
+  unlocked: boolean;
+}
+
+export interface UserMembershipInfo {
+  enabled: boolean;
+  shadow_mode: boolean;
+  eligible: boolean;
+  ineligible_reason?: 'partner' | 'partner_managed' | 'locked' | 'high_concurrency_vip' | 'admin' | '';
+  current_tier: UserMembershipTierInfo;
+  next_tier: UserMembershipNextTier | null;
+  qualified_recharge_total: number;
+  concurrency: number;
+  auto_concurrency_granted: number;
+  tier_promotion_concurrency_granted?: number;
+  concurrency_step_cny: number;
+  next_concurrency_remaining_cny: number | null;
+  tiers: UserMembershipTierInfo[];
+  effective_group_rates: UserEffectiveGroupRate[];
+  tier_exclusive_groups?: UserMembershipExclusiveGroup[];
+  member_since?: string | null;
+  tier_achieved_at?: string | null;
+  member_savings_total_usd?: number;
+  member_savings_30d_usd?: number;
+  identity?: MembershipUserIdentity;
+  identity_read_only?: boolean;
+  perks?: MembershipTierPerks;
+  daily_spend_alert_threshold?: number | null;
+  concierge_contact?: string;
+}
+
+export interface PaymentMethodLimit {
+  currency?: string;
+  display_name?: string;
+  daily_limit: number;
+  daily_used: number;
+  daily_remaining: number;
+  single_min: number;
+  single_max: number;
+  fee_rate: number;
+  available: boolean;
+}
+
+export interface PaymentCheckoutInfo {
+  methods: Record<string, PaymentMethodLimit>;
+  global_min: number;
+  global_max: number;
+  balance_disabled: boolean;
+  balance_recharge_multiplier: number;
+  subscription_usd_to_cny_rate: number;
+  recharge_fee_rate: number;
+  refund_fee_rate?: number;
+  help_text?: string;
+  alipay_desktop_web_only?: boolean;
+}
+
+export interface CreateOrderResult {
+  order_id: number;
+  amount: number;
+  pay_amount: number;
+  fee_rate: number;
+  expires_at: string;
+  pay_url?: string;
+  qr_code?: string;
+  out_trade_no?: string;
+  currency?: string;
+  payment_type?: string;
+}
+
+export interface PaymentOrder {
+  id: number;
+  amount: number;
+  pay_amount: number;
+  currency?: string;
+  fee_rate: number;
+  payment_type: string;
+  out_trade_no: string;
+  status: string;
+  order_type: string;
+  created_at: string;
+  expires_at: string;
+  paid_at?: string;
+  completed_at?: string;
+  refund_amount?: number;
+  refund_reason?: string;
+  provider_instance_id?: string;
+}
+
+export interface ExportedFile {
+  path: string;
+  filename: string;
+  bytes: number;
+}
+
+export interface UsageMonthlyStatement {
+  month: string;
+  account_email: string;
+  display_name: string;
+  tier_code: string;
+  tier_name: string;
+  total_requests: number;
+  total_tokens: number;
+  total_actual_cost_usd: number;
+  estimated_savings_usd: number;
+  by_model: {
+    model: string;
+    requests: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    total_tokens: number;
+    actual_cost_usd: number;
+  }[];
+  by_api_key: {
+    api_key_id: number;
+    api_key_name: string;
+    requests: number;
+    total_tokens: number;
+    actual_cost_usd: number;
+  }[];
+  daily: {
+    date: string;
+    requests: number;
+    total_tokens: number;
+    actual_cost_usd: number;
+  }[];
+}
+
+export interface UsageErrorRequest {
+  id: number;
+  request_id?: string;
+  model: string;
+  status_code?: number;
+  error_type?: string;
+  error_message?: string;
+  duration_ms?: number | null;
+  created_at: string;
+  api_key_name?: string;
+}
+
+export type AlertWebhookChannelType = 'feishu' | 'wecom' | 'dingtalk' | 'bark' | 'telegram' | 'generic';
+export type AlertWebhookEventType = 'balance_low' | 'daily_spend_surge';
+
+export interface UserAlertWebhook {
+  id: number;
+  name: string;
+  channel_type: AlertWebhookChannelType;
+  url_masked: string;
+  has_secret: boolean;
+  events: AlertWebhookEventType[];
+  enabled: boolean;
+  last_triggered_at?: string | null;
+  last_status_code?: number | null;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserAlertWebhooksResponse {
+  items: UserAlertWebhook[];
+  max_channels: number;
+  daily_spend_alert_enabled: boolean;
+  daily_spend_alert_threshold: number | null;
+}
+
+export interface ModelPlazaModel {
+  name: string;
+  platform: string;
+  pricing: {
+    input_price?: number | null;
+    output_price?: number | null;
+    cache_read_price?: number | null;
+    cache_write_price?: number | null;
+    billing_mode?: string;
+  } | null;
+  official_pricing: {
+    input_price: number | null;
+    output_price: number | null;
+    cache_write_price: number | null;
+    cache_read_price: number | null;
+  } | null;
+}
+
+export interface ModelPlazaGroup {
+  id: number;
+  name: string;
+  description: string;
+  platform: string;
+  subscription_type: string;
+  rate_multiplier: number;
+  user_rate_multiplier?: number;
+  peak_rate_enabled: boolean;
+  peak_start: string;
+  peak_end: string;
+  peak_rate_multiplier: number;
+  is_exclusive: boolean;
+  min_membership_tier?: '' | 'L1' | 'L2' | 'L3' | string;
+  image_rate_independent: boolean;
+  image_rate_multiplier: number;
+  models: ModelPlazaModel[];
+}
+
+export interface ModelPlazaResponse {
+  description: string;
+  groups: ModelPlazaGroup[];
+}
+
+export interface PartnerOverview {
+  partner_user_id: number;
+  display_name: string;
+  status: string;
+  commission_mode?: 'gross_profit' | 'legacy_spread' | string;
+  commission_rate_bps?: number;
+  commission_settled_total?: number;
+  commission_7d?: number;
+  commission_30d?: number;
+  last_settled_date?: string | null;
+  invite_code?: string;
+  invite_path?: string;
+  total_managed_users?: number;
+  active_managed_users?: number;
+}
+
+export interface PartnerCommissionSummary {
+  commission_mode?: string;
+  commission_rate_bps?: number;
+  settled_total?: number;
+  commission_7d?: number;
+  commission_30d?: number;
+  last_settled_date?: string | null;
+}
+
+export interface PartnerSettlementItem {
+  id: number;
+  settlement_date?: string;
+  settled_date?: string;
+  commission_usd?: number;
+  amount?: number;
+  status?: string;
+  created_at?: string;
+}
+
+export interface PartnerShowcase {
+  display_name?: string;
+  showcase_enabled?: boolean;
+  showcase_slug?: string;
+  public_path?: string;
+}
+
+export interface ToolBackupsInfo {
+  count: number;
+  total_bytes: number;
+}
+
+export interface ToolBackupsPruneResult {
+  removed: number;
+  freed_bytes: number;
+}
+
 export type InstallStarted =
   | { kind: 'terminal' }
   | { kind: 'package'; path: string }
@@ -832,11 +1253,82 @@ export const api = {
       pageSize: q.pageSize,
     }),
   setLanguage: (code: string) => invoke<void>('set_language', { code }),
+  // v1.0 Station & Public Settings
+  stationGet: () => invoke<StationInfo>('station_get'),
+  stationSwitch: (station: 'global' | 'cn') => invoke<StationSwitchResult>('station_switch', { station }),
+  publicSettings: () => invoke<PublicSettings>('public_settings'),
+  // v1.0 Service Status V2 (Zero-number privacy)
+  serviceStatusV2: () => invoke<PublicStatusV2>('service_status_v2'),
+  // v1.0 Membership
+  membershipInfo: () => invoke<UserMembershipInfo>('membership_info'),
+  membershipUpdateIdentity: (payload: {
+    display_name?: string;
+    preset_id?: string;
+    custom_title?: string;
+    custom_seal?: string;
+  }) => invoke<{ identity: MembershipUserIdentity; username: string }>('membership_update_identity', { payload }),
+  // v1.0 Online Payment & Orders
+  paymentCheckoutInfo: () => invoke<PaymentCheckoutInfo>('payment_checkout_info'),
+  paymentCreateOrder: (payload: Record<string, unknown>) => invoke<CreateOrderResult>('payment_create_order', { payload }),
+  paymentOrderGet: (id: number) => invoke<PaymentOrder>('payment_order_get', { id }),
+  paymentOrderVerify: (outTradeNo: string) => invoke<PaymentOrder>('payment_order_verify', { outTradeNo }),
+  paymentOrderCancel: (id: number) => invoke<unknown>('payment_order_cancel', { id }),
+  paymentOrdersList: (page: number, pageSize: number, status?: string) =>
+    invoke<Page<PaymentOrder>>('payment_orders_list', { page, pageSize, status: status || null }),
+  paymentRefundRequest: (id: number, reason: string) => invoke<unknown>('payment_refund_request', { id, reason }),
+  paymentRefundEligibleProviders: () => invoke<{ provider_instance_ids: string[] }>('payment_refund_eligible_providers'),
+  // v1.0 Usage Export, Monthly Statement & Errors
+  usageExportCsv: (startDate: string, endDate: string, timezone: string, apiKeyId?: number | null) =>
+    invoke<ExportedFile>('usage_export_csv', { startDate, endDate, apiKeyId: apiKeyId ?? null, timezone }),
+  usageMonthlyStatement: (month: string, timezone: string) =>
+    invoke<UsageMonthlyStatement>('usage_monthly_statement', { month, timezone }),
+  usageMonthlyStatementExport: (month: string, timezone: string) =>
+    invoke<ExportedFile>('usage_monthly_statement_export', { month, timezone }),
+  usageErrors: (q: UsageQuery) =>
+    invoke<Page<UsageErrorRequest>>('usage_errors', { query: Object.entries(q).map(([k, v]) => [k, String(v)]) }),
+  usageErrorDetail: (id: number) => invoke<Record<string, unknown>>('usage_error_detail', { id }),
+  openExportedFile: (path: string) => invoke<void>('open_exported_file', { path }),
+  // v1.0 Profile, Notify Emails & Alert Webhooks
+  profileUpdate: (payload: Record<string, unknown>) => invoke<User>('profile_update', { payload }),
+  passwordChange: (oldPassword: string, newPassword: string, revokeAgentTokens?: boolean) =>
+    invoke<{ message?: string }>('password_change', { oldPassword, newPassword, revokeAgentTokens: revokeAgentTokens ?? null }),
+  notifyEmailSendCode: (email: string) => invoke<unknown>('notify_email_send_code', { email }),
+  notifyEmailVerify: (email: string, code: string) => invoke<unknown>('notify_email_verify', { email, code }),
+  notifyEmailToggle: (email: string, disabled: boolean) => invoke<User>('notify_email_toggle', { email, disabled }),
+  notifyEmailRemove: (email: string) => invoke<unknown>('notify_email_remove', { email }),
+  alertWebhooksList: () => invoke<UserAlertWebhooksResponse>('alert_webhooks_list'),
+  alertWebhookCreate: (payload: Record<string, unknown>) => invoke<UserAlertWebhook>('alert_webhook_create', { payload }),
+  alertWebhookUpdate: (id: number, payload: Record<string, unknown>) => invoke<UserAlertWebhook>('alert_webhook_update', { id, payload }),
+  alertWebhookDelete: (id: number) => invoke<{ id: number; deleted: boolean }>('alert_webhook_delete', { id }),
+  alertWebhookTest: (id: number) => invoke<{ ok: boolean; status_code: number; message: string }>('alert_webhook_test', { id }),
+  alertSettingsUpdate: (dailySpendAlertThreshold: number | null) =>
+    invoke<{ daily_spend_alert_threshold: number | null }>('alert_settings_update', { dailySpendAlertThreshold }),
+  // v1.0 Model Plaza, Partner, Step-Up TOTP, Backups
+  modelPlaza: () => invoke<ModelPlazaResponse>('model_plaza'),
+  partnerOverview: () => invoke<PartnerOverview>('partner_overview'),
+  partnerCommissionSummary: () => invoke<PartnerCommissionSummary>('partner_commission_summary'),
+  partnerCommissionSettlements: (page = 1, pageSize = 20) =>
+    invoke<Page<PartnerSettlementItem>>('partner_commission_settlements', { page, pageSize }),
+  partnerShowcase: () => invoke<PartnerShowcase>('partner_showcase'),
+  totpStepUp: (code: string) => invoke<{ verified: boolean; expires_in?: number }>('totp_step_up', { code }),
+  toolBackupsInfo: () => invoke<ToolBackupsInfo>('tool_backups_info'),
+  toolBackupsPrune: (keepPerFile = 3) => invoke<ToolBackupsPruneResult>('tool_backups_prune', { keepPerFile }),
 };
 
-/** Tauri rejects with the Rust error's string form. */
+/** Extracts machine-readable relay error code when Rust returned Error::Coded. */
+export function errorCode(e: unknown): string | null {
+  if (e && typeof e === 'object' && 'code' in e && typeof (e as { code?: unknown }).code === 'string') {
+    return (e as { code: string }).code;
+  }
+  return null;
+}
+
+/** Tauri rejects with the Rust error's string or coded `{ code, message }` form. */
 export function errorText(e: unknown, fallback: string): string {
-  if (typeof e === 'string') return e;
-  if (e instanceof Error) return e.message;
+  if (typeof e === 'string') return e || fallback;
+  if (e instanceof Error) return e.message || fallback;
+  if (e && typeof e === 'object' && 'message' in e && typeof (e as { message?: unknown }).message === 'string') {
+    return (e as { message: string }).message || fallback;
+  }
   return fallback;
 }

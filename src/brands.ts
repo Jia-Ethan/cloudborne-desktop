@@ -1,18 +1,86 @@
 import type { LogoId } from './components/Logo';
 
-/** Display name and mark for a relay platform or status provider. */
-const BRANDS: Record<string, { name: string; logo: LogoId | null }> = {
-  anthropic: { name: 'Claude', logo: 'claude' },
-  openai: { name: 'GPT', logo: 'openai' },
-  gemini: { name: 'Gemini', logo: 'gemini' },
-  grok: { name: 'Grok', logo: 'grok' },
-  deepseek: { name: 'DeepSeek', logo: 'deepseek' },
-  zhipu: { name: 'GLM', logo: 'zhipu' },
-  kimi: { name: 'Kimi', logo: 'kimi' },
-  minimax: { name: 'MiniMax', logo: 'minimax' },
-  antigravity: { name: 'Antigravity', logo: 'gemini' },
+export interface BrandMeta {
+  id: string;
+  name: string;
+  logo: LogoId | null;
+  color: string;
+  /** Official price listed in CNY on the relay (read directly as share vs USD). */
+  cny?: boolean;
+}
+
+/** Canonical display name, icon, accent color and pricing currency for every relay platform. */
+export const BRANDS: Record<string, BrandMeta> = {
+  anthropic: { id: 'anthropic', name: 'Claude', logo: 'claude', color: '#d97757' },
+  openai: { id: 'openai', name: 'GPT', logo: 'openai', color: '#10a37f' },
+  gemini: { id: 'gemini', name: 'Gemini', logo: 'gemini', color: '#4285f4' },
+  grok: { id: 'grok', name: 'Grok', logo: 'grok', color: '#78716c' },
+  deepseek: { id: 'deepseek', name: 'DeepSeek', logo: 'deepseek', color: '#4d6bfe', cny: true },
+  zhipu: { id: 'zhipu', name: 'GLM', logo: 'zhipu', color: '#3b82f6', cny: true },
+  kimi: { id: 'kimi', name: 'Kimi', logo: 'kimi', color: '#6366f1', cny: true },
+  minimax: { id: 'minimax', name: 'MiniMax', logo: 'minimax', color: '#ec4899', cny: true },
+  qwen: { id: 'qwen', name: 'Qwen', logo: 'qwen', color: '#7c3aed', cny: true },
+  hunyuan: { id: 'hunyuan', name: '混元', logo: 'hunyuan', color: '#0ea5e9', cny: true },
+  mimo: { id: 'mimo', name: 'MiMo', logo: 'mimo', color: '#f97316', cny: true },
+  antigravity: { id: 'antigravity', name: 'Antigravity', logo: 'gemini', color: '#8b5cf6' },
 };
 
-export function brandOf(platform: string | null | undefined): { name: string; logo: LogoId | null } {
-  return (platform && BRANDS[platform]) || { name: platform ?? '', logo: null };
+export const PLATFORM_ORDER = [
+  'openai',
+  'anthropic',
+  'gemini',
+  'grok',
+  'deepseek',
+  'zhipu',
+  'kimi',
+  'minimax',
+  'qwen',
+  'hunyuan',
+  'mimo',
+  'antigravity',
+] as const;
+
+export const DISCOUNT_PLATFORMS = [
+  'openai',
+  'anthropic',
+  'gemini',
+  'grok',
+  'deepseek',
+  'zhipu',
+  'kimi',
+  'minimax',
+  'qwen',
+] as const;
+
+export function brandOf(platform: string | null | undefined): BrandMeta {
+  const key = (platform ?? '').toLowerCase();
+  return BRANDS[key] ?? { id: key || 'other', name: platform ?? '', logo: null, color: '#8e8a93' };
+}
+
+export interface Vendor {
+  id: string;
+  name: string;
+  logo: LogoId | null;
+}
+
+const MODEL_VENDORS: [RegExp, Vendor][] = [
+  [/^claude/, { id: 'anthropic', name: 'Claude', logo: 'claude' }],
+  [/^(gpt|o\d|codex|chatgpt)/, { id: 'openai', name: 'GPT', logo: 'openai' }],
+  [/^gemini/, { id: 'gemini', name: 'Gemini', logo: 'gemini' }],
+  [/^grok/, { id: 'grok', name: 'Grok', logo: 'grok' }],
+  [/^deepseek/, { id: 'deepseek', name: 'DeepSeek', logo: 'deepseek' }],
+  [/^(glm|chatglm)/, { id: 'zhipu', name: 'GLM', logo: 'zhipu' }],
+  [/^(kimi|moonshot)/, { id: 'kimi', name: 'Kimi', logo: 'kimi' }],
+  [/^qwen/, { id: 'qwen', name: 'Qwen', logo: 'qwen' }],
+  [/^minimax/, { id: 'minimax', name: 'MiniMax', logo: 'minimax' }],
+  [/^(hy\d|hunyuan)/, { id: 'hunyuan', name: '混元', logo: 'hunyuan' }],
+  [/^mimo/, { id: 'mimo', name: 'MiMo', logo: 'mimo' }],
+];
+
+const OTHER_VENDOR: Vendor = { id: 'other', name: '', logo: null };
+
+/** The vendor behind a model id, judged by its name. */
+export function vendorOf(model: string): Vendor {
+  const m = model.toLowerCase().replace(/^.*\//, '');
+  return MODEL_VENDORS.find(([re]) => re.test(m))?.[1] ?? OTHER_VENDOR;
 }

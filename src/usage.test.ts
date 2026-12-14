@@ -41,11 +41,15 @@ describe('usage', () => {
     expect(compact(950)).toBe('950');
     expect(compact(1234)).toBe('1.23K');
     expect(compact(12_500)).toBe('12.5K');
+    expect(compact(100_000)).toBe('100K');
     expect(compact(3_000_000)).toBe('3M');
+    expect(compact(270_000_000)).toBe('270M');
     expect(compact(456_000_000)).toBe('456M');
+    expect(compact(999_999)).toBe('1M');
     expect(money(0.00042)).toBe('$0.0004');
     expect(money(0.5)).toBe('$0.500');
     expect(money(12.3456)).toBe('$12.35');
+    expect(money(-5)).toBe('-$5.00');
   });
 
   it('names the vendor behind each model', () => {

@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { api, errorText, type ApiKey, type Group } from '../api';
+import { api, errorText, type ApiKey, type Group, type UserMembershipExclusiveGroup } from '../api';
 import { useI18n } from '../i18n';
 import { createBody, customKeyProblem, emptyForm, formOf, updateBody, type KeyForm as Form } from '../keys';
-import { BrandMark } from './BrandMark';
 import { Dialog } from './Dialog';
+import { GroupPicker } from './GroupPicker';
 import { Icon } from './Icon';
 
 const EXPIRY: Form['expiry'][] = ['never', '7', '30', '90'];
@@ -11,16 +11,26 @@ const EXPIRY: Form['expiry'][] = ['never', '7', '30', '90'];
 export function KeyForm({
   groups,
   editing,
+  initialGroupId,
+  lockedGroups,
+  onUpgrade,
   onClose,
   onSaved,
 }: {
   groups: Group[];
   editing?: ApiKey;
+  initialGroupId?: number | null;
+  lockedGroups?: UserMembershipExclusiveGroup[];
+  onUpgrade?: () => void;
   onClose: () => void;
   onSaved: (k: ApiKey) => void;
 }) {
   const { t } = useI18n();
-  const [f, setF] = useState<Form>(() => (editing ? formOf(editing) : { ...emptyForm(), groupId: groups[0]?.id ?? null }));
+  const [f, setF] = useState<Form>(() => {
+    if (editing) return formOf(editing);
+    const preferred = initialGroupId && groups.some((g) => g.id === initialGroupId) ? initialGroupId : groups[0]?.id ?? null;
+    return { ...emptyForm(), groupId: preferred };
+  });
   const [more, setMore] = useState(() => !!editing && (editing.quota > 0 || editing.rate_limit_5h + editing.rate_limit_1d + editing.rate_limit_7d > 0 || !!editing.ip_whitelist?.length || !!editing.ip_blacklist?.length));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -76,22 +86,20 @@ export function KeyForm({
           {groups.length === 0 ? (
             <p className="text-[13px] text-ink-3">{t('keys.noGroups')}</p>
           ) : (
-            <div className="group-pick" role="radiogroup">
-              {groups.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={f.groupId === g.id}
-                  className={f.groupId === g.id ? 'on' : ''}
-                  onClick={() => set('groupId', g.id)}
-                >
-                  <BrandMark platform={g.platform} />
-                  <span className="truncate">{g.name}</span>
-                  {g.rate_multiplier > 0 && g.rate_multiplier !== 1 && <em>×{g.rate_multiplier}</em>}
-                </button>
-              ))}
-            </div>
+            <GroupPicker
+              groups={groups}
+              selectedId={f.groupId}
+              lockedGroups={lockedGroups}
+              onSelect={(g) => set('groupId', g.id)}
+              onUpgrade={
+                onUpgrade
+                  ? () => {
+                      onClose();
+                      onUpgrade();
+                    }
+                  : undefined
+              }
+            />
           )}
         </div>
 

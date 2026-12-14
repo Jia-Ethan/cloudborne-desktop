@@ -39,6 +39,24 @@ function historyKey(item: Pick<RedeemItem, 'type' | 'value'>): MessageKey {
       return 'redeem.type.ddz';
     case 'transfer':
       return item.value >= 0 ? 'redeem.type.transferIn' : 'redeem.type.transferOut';
+    case 'partner_commission':
+    case 'partner_spread':
+      return 'redeem.type.partnerCommission';
+    case 'online_recharge':
+    case 'payment':
+    case 'alipay':
+    case 'stripe':
+      return 'redeem.type.onlineRecharge';
+    case 'refund':
+    case 'payment_refund':
+      return 'redeem.type.refund';
+    case 'membership_concurrency':
+      return 'redeem.type.membershipConcurrency';
+    case 'partner_topup':
+    case 'partner_voucher':
+      return 'redeem.type.partnerTopup';
+    case 'partner_clawback':
+      return 'redeem.type.partnerClawback';
     default:
       return 'redeem.type.other';
   }

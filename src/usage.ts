@@ -1,12 +1,35 @@
 import type { ModelUsage, TokenCounts, TrendPoint } from './api';
-import type { LogoId } from './components/Logo';
+import { vendorOf, type Vendor } from './brands';
+import { compact, money, percent } from './format';
 
-export type Range = 'today' | 'week' | 'month';
+export { compact, money, percent, vendorOf };
+export type { Vendor };
 
-/** Ranges a customer can pick: at most 7 days, which the relay answers quickly (owner, 2026-10-28). */
+export type Range = 'today' | 'week' | 'month' | 'quarter';
+
+/** Default ranges for L0 / non-member accounts (never regresses L0). */
 export const USER_RANGES: Range[] = ['today', 'week'];
+/** Full user ranges gated by membership usage_history_days (7 / 30 / 30 / 90). */
+export const ALL_USER_RANGES: Range[] = ['today', 'week', 'month', 'quarter'];
 /** Admin views keep the 30-day range. */
 export const ADMIN_RANGES: Range[] = ['today', 'week', 'month'];
+
+export function rangeRequiredDays(r: Range): number {
+  switch (r) {
+    case 'today':
+      return 1;
+    case 'week':
+      return 7;
+    case 'month':
+      return 30;
+    case 'quarter':
+      return 90;
+  }
+}
+
+export function rangeUnlockedForDays(r: Range, maxDays: number): boolean {
+  return rangeRequiredDays(r) <= Math.max(7, maxDays);
+}
 
 /** Share of prompt tokens served from cache. Input excludes cached tokens. */
 export function hitRate(t: TokenCounts): number | null {
@@ -24,6 +47,7 @@ export function rangeDates(r: Range, now = new Date()): { start: string; end: st
   const start = new Date(now);
   if (r === 'week') start.setDate(start.getDate() - 6);
   if (r === 'month') start.setDate(start.getDate() - 29);
+  if (r === 'quarter') start.setDate(start.getDate() - 89);
   return { start: ymd(start), end: ymd(now) };
 }
 
@@ -49,7 +73,8 @@ export function fillTrend(points: TrendPoint[], r: Range, now = new Date()): Tre
     for (let h = 0; h <= now.getHours(); h++) keys.push(`${day} ${String(h).padStart(2, '0')}:00`);
   } else {
     const d = new Date(now);
-    d.setDate(d.getDate() - (r === 'week' ? 6 : 29));
+    const offset = r === 'week' ? 6 : r === 'month' ? 29 : 89;
+    d.setDate(d.getDate() - offset);
     while (ymd(d) <= ymd(now)) {
       keys.push(ymd(d));
       d.setDate(d.getDate() + 1);
@@ -58,66 +83,10 @@ export function fillTrend(points: TrendPoint[], r: Range, now = new Date()): Tre
   return keys.map((k) => by.get(k) ?? empty(k));
 }
 
-/** 1234 → 1.2K, 3456789 → 3.46M, 2.1e9 → 2.1B. */
-export function compact(n: number): string {
-  const units: [number, string][] = [
-    [1e9, 'B'],
-    [1e6, 'M'],
-    [1e3, 'K'],
-  ];
-  for (const [v, u] of units) {
-    if (n >= v) {
-      const x = n / v;
-      return `${x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)}${u}`.replace(/\.?0+(?=[KMB])/, '');
-    }
-  }
-  return String(Math.round(n));
-}
-
-/** Cost with enough digits that a single cheap request is not shown as $0.00. */
-export function money(n: number): string {
-  if (n === 0) return '$0';
-  if (n < 0.01) return `$${n.toFixed(4)}`;
-  if (n < 1) return `$${n.toFixed(3)}`;
-  return `$${n.toFixed(2)}`;
-}
-
-export function percent(x: number | null): string {
-  return x === null ? '—' : `${(x * 100).toFixed(1)}%`;
-}
-
-export interface Vendor {
-  id: string;
-  name: string;
-  logo: LogoId | null;
-}
-
-// First match wins; checked against the lower-cased model id.
-const VENDORS: [RegExp, Vendor][] = [
-  [/^claude/, { id: 'anthropic', name: 'Claude', logo: 'claude' }],
-  [/^(gpt|o\d|codex|chatgpt)/, { id: 'openai', name: 'GPT', logo: 'openai' }],
-  [/^gemini/, { id: 'gemini', name: 'Gemini', logo: 'gemini' }],
-  [/^grok/, { id: 'grok', name: 'Grok', logo: 'grok' }],
-  [/^deepseek/, { id: 'deepseek', name: 'DeepSeek', logo: 'deepseek' }],
-  [/^(glm|chatglm)/, { id: 'zhipu', name: 'GLM', logo: 'zhipu' }],
-  [/^(kimi|moonshot)/, { id: 'kimi', name: 'Kimi', logo: 'kimi' }],
-  [/^qwen/, { id: 'qwen', name: 'Qwen', logo: 'qwen' }],
-  [/^minimax/, { id: 'minimax', name: 'MiniMax', logo: 'minimax' }],
-  [/^(hy\d|hunyuan)/, { id: 'hunyuan', name: '混元', logo: 'hunyuan' }],
-  [/^mimo/, { id: 'mimo', name: 'MiMo', logo: 'mimo' }],
-];
-
-const OTHER: Vendor = { id: 'other', name: '', logo: null };
-
-/** The vendor behind a model id, judged by its name. */
-export function vendorOf(model: string): Vendor {
-  const m = model.toLowerCase().replace(/^.*\//, '');
-  return VENDORS.find(([re]) => re.test(m))?.[1] ?? OTHER;
-}
-
 export interface VendorUsage extends ModelUsage {
   vendor: Vendor;
   models: string[];
+  modelRows: ModelUsage[];
 }
 
 /** Per-model rows summed per vendor, most expensive first. */
@@ -127,7 +96,7 @@ export function byVendor(rows: ModelUsage[]): VendorUsage[] {
     const v = vendorOf(r.model);
     const cur = out.get(v.id);
     if (!cur) {
-      out.set(v.id, { ...r, vendor: v, models: [r.model] });
+      out.set(v.id, { ...r, vendor: v, models: [r.model], modelRows: [r] });
       continue;
     }
     cur.requests += r.requests;
@@ -138,6 +107,10 @@ export function byVendor(rows: ModelUsage[]): VendorUsage[] {
     cur.total_tokens += r.total_tokens;
     cur.actual_cost += r.actual_cost;
     cur.models.push(r.model);
+    cur.modelRows.push(r);
   }
-  return [...out.values()].sort((a, b) => b.actual_cost - a.actual_cost);
+  for (const v of out.values()) {
+    v.modelRows.sort((a, b) => b.actual_cost - a.actual_cost || b.total_tokens - a.total_tokens);
+  }
+  return [...out.values()].sort((a, b) => b.actual_cost - a.actual_cost || b.total_tokens - a.total_tokens);
 }

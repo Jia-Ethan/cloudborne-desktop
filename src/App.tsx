@@ -1,41 +1,70 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { api, errorText, isAdmin, type DdzStatus, type LotteryStatus, type Rates, type SavedAccount, type ToolStatus, type User } from './api';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  api,
+  errorText,
+  isAdmin,
+  type DdzStatus,
+  type LotteryStatus,
+  type PublicSettings,
+  type Rates,
+  type SavedAccount,
+  type StationInfo,
+  type ToolId,
+  type ToolStatus,
+  type User,
+  type UserMembershipInfo,
+} from './api';
 import { newestFirst } from './announcements';
 import { About } from './components/About';
-import { AnnouncementDialog } from './components/AnnouncementDialog';
 import { AccountMenu } from './components/AccountMenu';
+import { AgentAccessView } from './components/AgentAccessView';
+import { AnnouncementDialog } from './components/AnnouncementDialog';
 import { DiscountBar } from './components/DiscountBar';
 import { Icon, type IconName } from './components/Icon';
+import { KeysView } from './components/KeysView';
 import { Login } from './components/Login';
 import { Mark } from './components/Mark';
+import { MemberDailyWelcomeBanner } from './components/MemberDailyWelcomeBanner';
+import { MemberSeal } from './components/MemberSeal';
+import { MemberTierUpgradeModal } from './components/MemberTierUpgradeModal';
+import { StationSwitcher } from './components/StationSwitcher';
+import { StatusView } from './components/StatusView';
 import { TaskList } from './components/TaskList';
 import { TaskSearch } from './components/TaskSearch';
 import { TaskView } from './components/TaskView';
 import { ToolCard } from './components/ToolCard';
 import { UpdateButton } from './components/UpdateButton';
-import { UsageView } from './components/UsageView';
-import { KeysView } from './components/KeysView';
-import { AgentAccessView } from './components/AgentAccessView';
-import { StatusView } from './components/StatusView';
-import { LotteryView } from './components/LotteryView';
-import { DdzView } from './components/DdzView';
-import { RedeemView } from './components/RedeemView';
-import { AdminOverview } from './components/AdminOverview';
-import { AdminUsers } from './components/AdminUsers';
-import { AdminLottery } from './components/AdminLottery';
-import { AdminDdz } from './components/AdminDdz';
 import { UsageRecordsView } from './components/UsageRecordsView';
+import { UsageView } from './components/UsageView';
+import type { WalletTab } from './components/WalletView';
+import { dollars } from './format';
 import { useI18n } from './i18n';
+import { formatMembershipDiscount, getEffectiveMemberIdentity, getTierDisplayName, normalizeTierCode, tierRank } from './membership';
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
 import { useDdz } from './useDdz';
 
-const usd = (n: number) => `$${n.toFixed(2)}`;
+// Lazy-loaded heavy secondary views to keep cold startup & main bundle fast.
+const WalletView = lazy(() => import('./components/WalletView').then((m) => ({ default: m.WalletView })));
+const ModelPlazaView = lazy(() => import('./components/ModelPlazaView').then((m) => ({ default: m.ModelPlazaView })));
+const ProfileSettingsView = lazy(() =>
+  import('./components/ProfileSettingsView').then((m) => ({ default: m.ProfileSettingsView })),
+);
+const PartnerView = lazy(() => import('./components/PartnerView').then((m) => ({ default: m.PartnerView })));
+const LotteryView = lazy(() => import('./components/LotteryView').then((m) => ({ default: m.LotteryView })));
+const DdzView = lazy(() => import('./components/DdzView').then((m) => ({ default: m.DdzView })));
+const AdminOverview = lazy(() => import('./components/AdminOverview').then((m) => ({ default: m.AdminOverview })));
+const AdminUsers = lazy(() => import('./components/AdminUsers').then((m) => ({ default: m.AdminUsers })));
+const AdminLottery = lazy(() => import('./components/AdminLottery').then((m) => ({ default: m.AdminLottery })));
+const AdminDdz = lazy(() => import('./components/AdminDdz').then((m) => ({ default: m.AdminDdz })));
 
 const RAIL_KEY = 'cloudborne.sidebar.rail';
 const ADMIN_KEY = 'cloudborne.sidebar.admin';
 const MOD = /Mac/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+// Tools targeting overseas-only upstreams; hidden on CN domestic station.
+const OVERSEAS_ONLY_TOOLS = new Set<ToolId>(['codex', 'claude', 'grok']);
 
 function readFlag(key: string): boolean {
   try {
@@ -51,6 +80,22 @@ function saveFlag(key: string, on: boolean) {
   } catch {
     /* the choice just is not remembered */
   }
+}
+
+function tierSeenKey(stationId: string, userId: number): string {
+  return `cloudborne.tier.seen.${stationId}.${userId}`;
+}
+
+function ViewFallback() {
+  return (
+    <div className="main-scroll">
+      <div className="main-column grid gap-3">
+        <div className="cb-sk-bone h-10 w-60" />
+        <div className="cb-sk-bone h-32 w-full" />
+        <div className="cb-sk-bone h-32 w-full" />
+      </div>
+    </div>
+  );
 }
 
 /** A sidebar entry; in the icon rail its label becomes the tooltip. */
@@ -86,10 +131,35 @@ function NavButton({
   );
 }
 
-type View = 'home' | 'task' | 'usage' | 'lottery' | 'ddz' | 'redeem' | 'keys' | 'agentAccess' | 'status' | 'admin' | 'adminUsers' | 'adminUsage' | 'adminLottery' | 'adminDdz';
+type View =
+  | 'home'
+  | 'task'
+  | 'usage'
+  | 'plaza'
+  | 'wallet'
+  | 'lottery'
+  | 'ddz'
+  | 'keys'
+  | 'agentAccess'
+  | 'partner'
+  | 'status'
+  | 'profile'
+  | 'admin'
+  | 'adminUsers'
+  | 'adminUsage'
+  | 'adminLottery'
+  | 'adminDdz';
 
 export function App() {
   const { t, lang } = useI18n();
+  const isZh = lang.startsWith('zh');
+
+  const [station, setStation] = useState<StationInfo | null>(null);
+  const [switchingStation, setSwitchingStation] = useState(false);
+  const [publicSettings, setPublicSettings] = useState<PublicSettings | null>(null);
+  const [membership, setMembership] = useState<UserMembershipInfo | null>(null);
+  const [celebrateMembership, setCelebrateMembership] = useState<UserMembershipInfo | null>(null);
+
   const [user, setUser] = useState<User | null | undefined>(undefined);
   const [tools, setTools] = useState<ToolStatus[]>([]);
   const [rates, setRates] = useState<Rates | null>(null);
@@ -97,6 +167,9 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [about, setAbout] = useState(false);
   const [view, setView] = useState<View>('home');
+  const [walletInitialTab, setWalletInitialTab] = useState<WalletTab | null>(null);
+  const [keysInitialGroupId, setKeysInitialGroupId] = useState<number | null>(null);
+
   // Shown only once the relay says the chest event is on.
   const [lotteryOn, setLotteryOn] = useState(false);
   const [chests, setChests] = useState(0);
@@ -107,14 +180,20 @@ export function App() {
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [authCapsReachable, setAuthCapsReachable] = useState(true);
+  const [regionBlocked, setRegionBlocked] = useState(false);
+
   // The login page over a signed-in account (adding one, or one that needs its password again).
   const [adding, setAdding] = useState(false);
   const [prefill, setPrefill] = useState('');
   // How the login page opens: straight on the form, on a 2FA code, with a message.
   const [loginOpts, setLoginOpts] = useState<{ form?: boolean; twoFactor?: string; notice?: string }>({});
+
   const updater = useUpdater();
-  const agent = useAgent(lang, user?.id ?? null);
+  const stationKey = station?.id ?? 'global';
+  const accountScopeKey = user ? `${stationKey}:${user.id}` : null;
+  const agent = useAgent(lang, accountScopeKey);
   const { setViewing, select: selectTask } = agent;
+
   const newTask = useCallback(() => {
     selectTask(null);
     setView('task');
@@ -162,17 +241,75 @@ export function App() {
     api.accounts().then(setAccounts, () => {});
   }, []);
 
+  const loadStationAndSettings = useCallback(async () => {
+    const [stRes, psRes] = await Promise.allSettled([api.stationGet(), api.publicSettings()]);
+    if (stRes.status === 'fulfilled') setStation(stRes.value);
+    if (psRes.status === 'fulfilled') {
+      const ps = psRes.value;
+      setPublicSettings(ps);
+      setStation(ps.station);
+      setAuthCapsReachable(ps.reachable);
+      setRegionBlocked(Boolean(ps.region_blocked));
+      if (ps.reachable) setPasskeyEnabled(ps.passkey_enabled === true);
+    }
+  }, []);
+
   const loadAuthCapabilities = useCallback(() => {
     api
-      .authCapabilities()
-      .then((cap) => {
-        setAuthCapsReachable(cap.reachable === true);
-        if (cap.reachable) {
-          setPasskeyEnabled(cap.passkey_enabled === true);
+      .publicSettings()
+      .then((ps) => {
+        setPublicSettings(ps);
+        setStation(ps.station);
+        setAuthCapsReachable(ps.reachable === true);
+        setRegionBlocked(Boolean(ps.region_blocked));
+        if (ps.reachable) {
+          setPasskeyEnabled(ps.passkey_enabled === true);
         }
       })
       .catch(() => {
-        setAuthCapsReachable(false);
+        api
+          .authCapabilities()
+          .then((cap) => {
+            setAuthCapsReachable(cap.reachable === true);
+            setRegionBlocked(Boolean(cap.region_blocked));
+            if (cap.station) setStation(cap.station);
+            if (cap.reachable) setPasskeyEnabled(cap.passkey_enabled === true);
+          })
+          .catch(() => {
+            setAuthCapsReachable(false);
+          });
+      });
+  }, []);
+
+  // Bumped on every account/station change, so a reply for the previous account is dropped.
+  const gen = useRef(0);
+
+  const loadMembership = useCallback((forUserId?: number, forStation?: string) => {
+    const g = gen.current;
+    api
+      .membershipInfo()
+      .then((info) => {
+        if (g !== gen.current) return;
+        setMembership(info);
+        if (forUserId != null && info.enabled && info.eligible && !info.shadow_mode) {
+          const code = normalizeTierCode(info.current_tier.code);
+          const key = tierSeenKey(forStation ?? 'global', forUserId);
+          try {
+            const seen = localStorage.getItem(key);
+            if (!seen) {
+              // Seed current tier on first encounter so existing members aren't spammed on cold upgrade.
+              localStorage.setItem(key, code);
+            } else if (tierRank(code) > tierRank(seen)) {
+              localStorage.setItem(key, code);
+              setCelebrateMembership(info);
+            }
+          } catch {
+            /* ignore storage errors */
+          }
+        }
+      })
+      .catch(() => {
+        if (g === gen.current) setMembership(null);
       });
   }, []);
 
@@ -181,8 +318,7 @@ export function App() {
     setChests(s.enabled ? s.chests : 0);
     if (!s.enabled) setView((v) => (v === 'lottery' ? 'home' : v));
   }, []);
-  // Bumped on every account change, so a reply for the previous account is dropped.
-  const gen = useRef(0);
+
   const checkLottery = useCallback(() => {
     const g = gen.current;
     api.lottery().then(
@@ -190,6 +326,7 @@ export function App() {
       () => g === gen.current && setLotteryOn(false),
     );
   }, [lotteryStatus]);
+
   const checkDdz = useCallback(() => {
     const g = gen.current;
     api.ddzStatus().then(
@@ -208,7 +345,7 @@ export function App() {
 
   /** Shows `u` (or the login page) with nothing left over from the previous account. */
   const enter = useCallback(
-    (u: User | null) => {
+    (u: User | null, overrideStation?: string) => {
       gen.current++;
       setUser(u);
       setView('home');
@@ -218,12 +355,15 @@ export function App() {
       setDdzOn(false);
       setDdzStatus(null);
       setRates(null);
+      setMembership(null);
+      setCelebrateMembership(null);
       setAdding(false);
       setPrefill('');
       setLoginOpts({});
       if (u) {
         loadTools().catch(() => {});
         loadRates();
+        loadMembership(u.id, overrideStation ?? stationKey);
         checkLottery();
         checkDdz();
       } else {
@@ -231,7 +371,28 @@ export function App() {
       }
       loadAccounts();
     },
-    [loadTools, loadRates, loadAccounts, loadAuthCapabilities, checkLottery, checkDdz],
+    [loadTools, loadRates, loadMembership, loadAccounts, loadAuthCapabilities, checkLottery, checkDdz, stationKey],
+  );
+
+  const handleSwitchStation = useCallback(
+    async (target: 'global' | 'cn') => {
+      if (switchingStation) return;
+      setSwitchingStation(true);
+      try {
+        const res = await api.stationSwitch(target);
+        setStation(res.station);
+        setAccounts(res.accounts);
+        setRegionBlocked(false);
+        await loadStationAndSettings();
+        enter(res.user, res.station.id);
+        setToast(t('station.switched', { station: target === 'cn' ? t('station.cn') : t('station.global') }));
+      } catch (e) {
+        setToast(errorText(e, t('common.genericError')));
+      } finally {
+        setSwitchingStation(false);
+      }
+    },
+    [switchingStation, loadStationAndSettings, enter, t],
   );
 
   /** Rejects on network and relay errors; the caller shows them where the user is looking. */
@@ -286,7 +447,7 @@ export function App() {
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [u] = await Promise.all([api.me(), loadTools()]);
+      const [u] = await Promise.all([api.me(), loadTools(), loadStationAndSettings()]);
       if (u?.id !== user?.id) {
         // The session ended (or changed) underneath us.
         enter(u);
@@ -295,6 +456,7 @@ export function App() {
       setUser(u);
       if (u) {
         loadRates();
+        loadMembership(u.id, stationKey);
         checkLottery();
       }
     } catch (e) {
@@ -302,7 +464,7 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadTools, loadRates, checkLottery, enter, user?.id, t]);
+  }, [loadTools, loadStationAndSettings, loadRates, loadMembership, checkLottery, enter, user?.id, stationKey, t]);
 
   useEffect(() => {
     // Once on launch; switching language must not refetch. Right after an
@@ -310,6 +472,25 @@ export function App() {
     // is retried rather than shown as signed out.
     let stop = false;
     (async () => {
+      let currentStationId = 'global';
+      try {
+        const ps = await api.publicSettings();
+        if (!stop) {
+          setPublicSettings(ps);
+          setStation(ps.station);
+          currentStationId = ps.station.id;
+          setAuthCapsReachable(ps.reachable);
+          setRegionBlocked(Boolean(ps.region_blocked));
+          if (ps.reachable) setPasskeyEnabled(ps.passkey_enabled === true);
+        }
+      } catch {
+        const st = await api.stationGet().catch(() => null);
+        if (st && !stop) {
+          setStation(st);
+          currentStationId = st.id;
+        }
+      }
+
       for (let wait = 1000; !stop; wait = Math.min(wait * 2, 15000)) {
         try {
           const u = await api.me();
@@ -325,6 +506,7 @@ export function App() {
           setUser(u);
           if (u) {
             loadRates();
+            loadMembership(u.id, currentStationId);
             checkLottery();
             checkDdz();
           }
@@ -335,7 +517,6 @@ export function App() {
       }
     })();
     loadTools().catch(() => {});
-    loadAuthCapabilities();
     return () => {
       stop = true;
     };
@@ -343,11 +524,17 @@ export function App() {
 
   const uid = user?.id;
 
-  // Opening or buying chests changes the balance; the rest of the app reads it from `user`.
-  const refetchMe = useCallback(() => {
-    api.me().then((u) => u && u.id === uid && setUser(u), () => {});
-  }, [uid]);
-  const ddz = useDdz(uid ?? null, view === 'ddz', setToast, refetchMe);
+  // Opening chests, redeeming, or completing online top-ups updates balance & membership.
+  const refetchMeAndMembership = useCallback(() => {
+    api.me().then((u) => {
+      if (u && u.id === uid) {
+        setUser(u);
+        loadMembership(u.id, stationKey);
+      }
+    }, () => {});
+  }, [uid, loadMembership, stationKey]);
+
+  const ddz = useDdz(uid ?? null, view === 'ddz', setToast, refetchMeAndMembership);
   const ann = useAnnouncements(uid ?? null);
   const [annOpen, setAnnOpen] = useState(false);
   const { load: loadAnnouncements } = ann;
@@ -355,15 +542,27 @@ export function App() {
   useEffect(() => {
     loadAnnouncements();
   }, [view, loadAnnouncements]);
+
   // The sign-in popup waits while a 斗地主 seat is taken: it would cover the table and its turn clock.
   const annPopup = ann.popup.length > 0 && !ddz.table;
   const closeAnnouncements = useCallback(() => {
     if (annPopup) ann.dismissPopup();
     setAnnOpen(false);
   }, [annPopup, ann.dismissPopup]);
+
   const openUser = useCallback((u: { id: number; email: string }) => {
     setUserFocus(u);
     setView('adminUsers');
+  }, []);
+
+  const openWalletRecharge = useCallback(() => {
+    setWalletInitialTab('recharge');
+    setView('wallet');
+  }, []);
+
+  const openCreateKeyForGroup = useCallback((groupId: number) => {
+    setKeysInitialGroupId(groupId);
+    setView('keys');
   }, []);
 
   useEffect(() => {
@@ -382,12 +581,15 @@ export function App() {
     let delay = 3000;
     const retry = () => {
       api
-        .authCapabilities()
-        .then((cap) => {
+        .publicSettings()
+        .then((ps) => {
           if (cancelled) return;
-          if (cap.reachable) {
+          setPublicSettings(ps);
+          setStation(ps.station);
+          setRegionBlocked(Boolean(ps.region_blocked));
+          if (ps.reachable) {
             setAuthCapsReachable(true);
-            setPasskeyEnabled(cap.passkey_enabled === true);
+            setPasskeyEnabled(ps.passkey_enabled === true);
           } else {
             timer = setTimeout(retry, delay);
             delay = Math.min(delay * 2, 15000);
@@ -406,12 +608,25 @@ export function App() {
     };
   }, [user, adding, authCapsReachable]);
 
+  const isCnStation = Boolean(publicSettings?.balance_synced_from_primary || station?.id === 'cn');
+  const visibleTools = useMemo(
+    () => (isCnStation ? tools.filter((tool) => !OVERSEAS_ONLY_TOOLS.has(tool.id)) : tools),
+    [tools, isCnStation],
+  );
+  const canQuickRecharge = Boolean(
+    publicSettings?.payment_enabled && !publicSettings?.payment_balance_disabled && !isCnStation && !user?.managed_by_partner,
+  );
+
   if (user === undefined) return <div className="h-full" data-tauri-drag-region />;
   if (user === null || adding)
     return (
       <Login
-        key={`${prefill}|${loginOpts.twoFactor ?? ''}|${loginOpts.notice ?? ''}|${loginOpts.form ? 1 : 0}`}
+        key={`${stationKey}|${prefill}|${loginOpts.twoFactor ?? ''}|${loginOpts.notice ?? ''}|${loginOpts.form ? 1 : 0}`}
         update={<UpdateButton updater={updater} />}
+        station={station}
+        switchingStation={switchingStation}
+        regionBlocked={regionBlocked}
+        onSwitchStation={handleSwitchStation}
         // While adding, the current account is not offered; it is what 返回 goes back to.
         accounts={accounts.filter((a) => !(user && a.user_id === user.id))}
         prefill={prefill}
@@ -430,9 +645,15 @@ export function App() {
               }
             : undefined
         }
-        onDone={enter}
+        onDone={(u) => enter(u)}
       />
     );
+
+  const memberTierCode = membership?.enabled && membership.eligible ? normalizeTierCode(membership.current_tier.code) : null;
+  const memberDiscount =
+    membership?.enabled && membership.eligible
+      ? formatMembershipDiscount(membership.current_tier.discount_percent, isZh)
+      : '';
 
   return (
     <div className={`workspace ${rail ? 'rail' : ''}`}>
@@ -464,6 +685,13 @@ export function App() {
             <Icon name="sidebar" className="size-[17px]" />
           </button>
         </div>
+
+        {!rail && station?.can_switch && (
+          <div className="px-2.5">
+            <StationSwitcher station={station} busy={switchingStation} variant="sidebar" onSwitch={handleSwitchStation} />
+          </div>
+        )}
+
         {/* Scrolls on its own when a short window cannot fit every entry, so the account stays in view. */}
         <div className="sidebar-scroll">
           <nav className="grid gap-0.5" aria-label={t('nav.main')}>
@@ -471,6 +699,15 @@ export function App() {
             <NavButton icon="search" label={t('nav.search')} hint={`${MOD}K`} rail={rail} selected={searching} onClick={() => setSearching(true)} />
             <NavButton icon="home" label={t('nav.home')} rail={rail} selected={view === 'home'} onClick={() => setView('home')} />
             <NavButton icon="chart" label={t('nav.usage')} rail={rail} selected={view === 'usage'} onClick={() => setView('usage')} />
+            {publicSettings?.model_plaza_enabled !== false && (
+              <NavButton icon="layers" label={t('nav.plaza')} rail={rail} selected={view === 'plaza'} onClick={() => setView('plaza')} />
+            )}
+            <NavButton icon="wallet" label={t('nav.wallet')} rail={rail} selected={view === 'wallet'} onClick={() => setView('wallet')} />
+            <NavButton icon="key" label={t('nav.keys')} rail={rail} selected={view === 'keys'} onClick={() => setView('keys')} />
+            <NavButton icon="plug" label={t('nav.agentAccess')} rail={rail} selected={view === 'agentAccess'} onClick={() => setView('agentAccess')} />
+            {user.is_partner && (
+              <NavButton icon="shield" label={t('nav.partner')} rail={rail} selected={view === 'partner'} onClick={() => setView('partner')} />
+            )}
             {lotteryOn && (
               <NavButton icon="pack" label={t('nav.lottery')} rail={rail} selected={view === 'lottery'} onClick={() => setView('lottery')}>
                 {chests > 0 && (
@@ -485,11 +722,10 @@ export function App() {
                 {ddz.table && view !== 'ddz' && <span className="nav-badge nav-badge-dot" aria-label={t('ddz.inGame')} />}
               </NavButton>
             )}
-            <NavButton icon="ticket" label={t('nav.redeem')} rail={rail} selected={view === 'redeem'} onClick={() => setView('redeem')} />
-            <NavButton icon="key" label={t('nav.keys')} rail={rail} selected={view === 'keys'} onClick={() => setView('keys')} />
-            <NavButton icon="plug" label={t('nav.agentAccess')} rail={rail} selected={view === 'agentAccess'} onClick={() => setView('agentAccess')} />
             <NavButton icon="pulse" label={t('nav.status')} rail={rail} selected={view === 'status'} onClick={() => setView('status')} />
+            <NavButton icon="user" label={t('nav.profile')} rail={rail} selected={view === 'profile'} onClick={() => setView('profile')} />
           </nav>
+
           {isAdmin(user) && (
             <nav className="nav-group" aria-label={t('nav.admin')}>
               <button
@@ -525,6 +761,7 @@ export function App() {
             </nav>
           )}
         </div>
+
         {!rail && (
           <TaskList
             agent={agent}
@@ -536,12 +773,47 @@ export function App() {
             onToast={setToast}
           />
         )}
+
         <div className="sidebar-footer">
+          {!rail && membership?.enabled && (
+            <button
+              type="button"
+              className="sidebar-tier-plaque"
+              data-tier={memberTierCode ?? 'L0'}
+              onClick={() => setView('profile')}
+            >
+              <span className="sidebar-tier-plaque__main">
+                {memberTierCode ? (
+                  <>
+                    <MemberSeal
+                      tier={memberTierCode}
+                      label={getEffectiveMemberIdentity(membership, isZh).sealChar}
+                      size="xs"
+                      variant={memberTierCode === 'L3' ? 'card' : 'paper'}
+                    />
+                    <span className="sidebar-tier-plaque__label">
+                      {getTierDisplayName(membership.current_tier, isZh)}
+                    </span>
+                  </>
+                ) : membership.ineligible_reason === 'high_concurrency_vip' || membership.ineligible_reason === 'locked' ? (
+                  <span className="sidebar-tier-plaque__label">{t('member.vipBadge')}</span>
+                ) : membership.ineligible_reason === 'partner' ? (
+                  <span className="sidebar-tier-plaque__label">{t('member.partnerBadge')}</span>
+                ) : (
+                  <span className="sidebar-tier-plaque__label">{t('nav.profile')}</span>
+                )}
+              </span>
+              {memberDiscount && <span className="sidebar-tier-plaque__sub">{memberDiscount}</span>}
+            </button>
+          )}
+
           <AccountMenu
             user={user}
             accounts={accounts}
             updater={updater}
+            membership={membership}
             passkeyEnabled={passkeyEnabled}
+            onOpenProfile={() => setView('profile')}
             onToast={setToast}
             onAbout={() => setAbout(true)}
             onSwitch={(a) => switchTo(a).catch((e) => setToast(errorText(e, t('common.genericError'))))}
@@ -557,89 +829,159 @@ export function App() {
         </div>
       </aside>
 
-      {/* Keyed by account so every page's state and caches start fresh after a switch. */}
-      <main key={user.id} className={`main-pane ${view === 'ddz' && ddz.table ? 'in-ddz-table' : ''} ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}>
+      {/* Keyed by station + account so every page's state and caches start fresh after a switch. */}
+      <main
+        key={`${stationKey}:${user.id}`}
+        className={`main-pane ${view === 'ddz' && ddz.table ? 'in-ddz-table' : ''} ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
+      >
         <div className="aurora-header" aria-hidden />
-        {view === 'task' ? (
-          <TaskView
-            key={agent.currentId ?? 'new'}
-            agent={agent}
-            onSignIn={() => {
-              // Sign this account in again; it stays in the list.
-              setPrefill(user.email);
-              setLoginOpts({});
-              setAdding(true);
-            }}
-          />
-        ) : view === 'usage' ? (
-          <UsageView />
-        ) : view === 'keys' ? (
-          <KeysView onToast={setToast} />
-        ) : view === 'agentAccess' ? (
-          <AgentAccessView onToast={setToast} />
-        ) : view === 'status' ? (
-          <StatusView />
-        ) : view === 'redeem' ? (
-          <RedeemView balance={user.balance} onRedeemed={refetchMe} onToast={setToast} />
-        ) : view === 'lottery' ? (
-          <LotteryView balance={user.balance} onBalance={refetchMe} onStatus={lotteryStatus} />
-        ) : view === 'ddz' ? (
-          <DdzView userId={user.id} balance={user.balance} table={ddz.table} conn={ddz.conn} send={ddz.send} previewStatus={ddzStatus} onManage={isAdmin(user) ? () => setView('adminDdz') : undefined} />
-        ) : view === 'admin' && isAdmin(user) ? (
-          <AdminOverview onOpenUser={openUser} onOpenLottery={() => setView('adminLottery')} />
-        ) : view === 'adminUsers' && isAdmin(user) ? (
-          <AdminUsers key={userFocus?.id ?? 'all'} focus={userFocus} onToast={setToast} />
-        ) : view === 'adminUsage' && isAdmin(user) ? (
-          <UsageRecordsView admin />
-        ) : view === 'adminLottery' && isAdmin(user) ? (
-          <AdminLottery onOpenUser={openUser} onToast={setToast} />
-        ) : view === 'adminDdz' && isAdmin(user) ? (
-          <AdminDdz onOpenUser={openUser} onToast={setToast} />
-        ) : (
-          <div className="main-scroll">
-            <div className="main-column">
-              <div className="balance-row rise" style={{ '--i': 0 } as CSSProperties}>
-                <div className="wallet">
-                  <span className="wallet-label">{t('home.balance')}</span>
-                  <span className="wallet-amount">{usd(user.balance)}</span>
-                  <button
-                    className="wallet-refresh"
-                    title={t('home.refresh')}
-                    aria-label={t('home.refresh')}
-                    disabled={refreshing}
-                    onClick={refresh}
-                  >
-                    <Icon name="refresh" className={`size-[15px] ${refreshing ? 'animate-spin' : ''}`} />
+        <Suspense fallback={<ViewFallback />}>
+          {view === 'task' ? (
+            <TaskView
+              key={agent.currentId ?? 'new'}
+              agent={agent}
+              onSignIn={() => {
+                // Sign this account in again; it stays in the list.
+                setPrefill(user.email);
+                setLoginOpts({});
+                setAdding(true);
+              }}
+            />
+          ) : view === 'usage' ? (
+            <UsageView
+              membership={membership}
+              publicSettings={publicSettings}
+              onOpenMembership={() => setView('profile')}
+              onToast={setToast}
+            />
+          ) : view === 'plaza' ? (
+            <ModelPlazaView publicSettings={publicSettings} onCreateKeyForGroup={openCreateKeyForGroup} />
+          ) : view === 'keys' ? (
+            <KeysView
+              membership={membership}
+              publicSettings={publicSettings}
+              initialGroupId={keysInitialGroupId}
+              onInitialGroupConsumed={() => setKeysInitialGroupId(null)}
+              onUpgrade={() => setView('profile')}
+              onToast={setToast}
+            />
+          ) : view === 'agentAccess' ? (
+            <AgentAccessView membership={membership} onToast={setToast} />
+          ) : view === 'partner' && user.is_partner ? (
+            <PartnerView onToast={setToast} />
+          ) : view === 'status' ? (
+            <StatusView publicSettings={publicSettings} />
+          ) : view === 'wallet' ? (
+            <WalletView
+              user={user}
+              membership={membership}
+              publicSettings={publicSettings}
+              initialTab={walletInitialTab}
+              onInitialTabConsumed={() => setWalletInitialTab(null)}
+              onBalanceChanged={refetchMeAndMembership}
+              onSwitchToGlobal={station?.can_switch ? () => void handleSwitchStation('global') : undefined}
+              onOpenMembership={() => setView('profile')}
+              onToast={setToast}
+            />
+          ) : view === 'profile' ? (
+            <ProfileSettingsView
+              user={user}
+              membership={membership}
+              station={station}
+              publicSettings={publicSettings}
+              switchingStation={switchingStation}
+              onSwitchStation={(target) => void handleSwitchStation(target)}
+              onRefreshUser={refetchMeAndMembership}
+              onRefreshMembership={() => loadMembership(user.id, stationKey)}
+              onGoRecharge={openWalletRecharge}
+              onUseExclusiveGroup={openCreateKeyForGroup}
+              onToast={setToast}
+            />
+          ) : view === 'lottery' ? (
+            <LotteryView balance={user.balance} onBalance={refetchMeAndMembership} onStatus={lotteryStatus} />
+          ) : view === 'ddz' ? (
+            <DdzView
+              userId={user.id}
+              balance={user.balance}
+              table={ddz.table}
+              conn={ddz.conn}
+              send={ddz.send}
+              previewStatus={ddzStatus}
+              onManage={isAdmin(user) ? () => setView('adminDdz') : undefined}
+            />
+          ) : view === 'admin' && isAdmin(user) ? (
+            <AdminOverview onOpenUser={openUser} onOpenLottery={() => setView('adminLottery')} />
+          ) : view === 'adminUsers' && isAdmin(user) ? (
+            <AdminUsers key={userFocus?.id ?? 'all'} focus={userFocus} onToast={setToast} />
+          ) : view === 'adminUsage' && isAdmin(user) ? (
+            <UsageRecordsView admin />
+          ) : view === 'adminLottery' && isAdmin(user) ? (
+            <AdminLottery onOpenUser={openUser} onToast={setToast} />
+          ) : view === 'adminDdz' && isAdmin(user) ? (
+            <AdminDdz onOpenUser={openUser} onToast={setToast} />
+          ) : (
+            <div className="main-scroll">
+              <div className="main-column">
+                {accountScopeKey && (
+                  <MemberDailyWelcomeBanner
+                    membership={membership}
+                    scopeKey={accountScopeKey}
+                    suppress={Boolean(ddz.table)}
+                    onOpenMembership={() => setView('profile')}
+                  />
+                )}
+
+                <div className="balance-row rise" style={{ '--i': 0 } as CSSProperties}>
+                  <div className="wallet">
+                    <span className="wallet-label">{t('home.balance')}</span>
+                    <span className="wallet-amount">{dollars(user.balance)}</span>
+                    <button
+                      className="wallet-refresh"
+                      title={t('home.refresh')}
+                      aria-label={t('home.refresh')}
+                      disabled={refreshing}
+                      onClick={refresh}
+                    >
+                      <Icon name="refresh" className={`size-[15px] ${refreshing ? 'animate-spin' : ''}`} />
+                    </button>
+                    {canQuickRecharge && (
+                      <button className="btn btn-quiet ml-2 h-8 px-3 text-xs" onClick={openWalletRecharge}>
+                        <Icon name="wallet" className="size-3.5" />
+                        {t('wallet.quickRecharge')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <UpdateButton updater={updater} />
+                    <DiscountBar rates={rates} />
+                  </div>
+                </div>
+
+                <div className="rise mb-2.5 mt-7 flex items-baseline justify-between px-1" style={{ '--i': 1 } as CSSProperties}>
+                  <h2 className="text-[15px] font-semibold">{t('home.connect')}</h2>
+                  <button className="text-[13px] text-ink-3 transition-colors hover:text-ink" onClick={loadTools}>
+                    {t('home.recheck')}
                   </button>
                 </div>
-                <div className="flex items-center gap-3">
-                  <UpdateButton updater={updater} />
-                  <DiscountBar rates={rates} />
+                <div className="grid gap-2.5">
+                  {visibleTools.map((tool, i) => (
+                    <ToolCard
+                      key={tool.id}
+                      index={i + 2}
+                      tool={tool}
+                      membership={membership}
+                      onUpgrade={() => setView('profile')}
+                      onChanged={(msg) => {
+                        setToast(msg);
+                        loadTools();
+                      }}
+                    />
+                  ))}
                 </div>
               </div>
-
-              <div className="rise mb-2.5 mt-7 flex items-baseline justify-between px-1" style={{ '--i': 1 } as CSSProperties}>
-                <h2 className="text-[15px] font-semibold">{t('home.connect')}</h2>
-                <button className="text-[13px] text-ink-3 transition-colors hover:text-ink" onClick={loadTools}>
-                  {t('home.recheck')}
-                </button>
-              </div>
-              <div className="grid gap-2.5">
-                {tools.map((tool, i) => (
-                  <ToolCard
-                    key={tool.id}
-                    index={i + 2}
-                    tool={tool}
-                    onChanged={(msg) => {
-                      setToast(msg);
-                      loadTools();
-                    }}
-                  />
-                ))}
-              </div>
             </div>
-          </div>
-        )}
+          )}
+        </Suspense>
       </main>
 
       {toast && (
@@ -661,7 +1003,15 @@ export function App() {
         />
       )}
 
-      {about && <About version={updater.current} onClose={() => setAbout(false)} />}
+      {about && <About version={updater.current} station={station} publicSettings={publicSettings} onClose={() => setAbout(false)} />}
+
+      {celebrateMembership && (
+        <MemberTierUpgradeModal
+          membership={celebrateMembership}
+          onClose={() => setCelebrateMembership(null)}
+          onViewCard={() => setView('profile')}
+        />
+      )}
 
       <AnnouncementDialog
         open={annOpen || annPopup}

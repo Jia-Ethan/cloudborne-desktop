@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api } from './api';
+import { v1En, v1Zh } from './locales/v1';
 
 export type Lang = 'zh-CN' | 'en';
 
@@ -1044,6 +1045,7 @@ const zh = {
   'agentAccess.clientSnippetLabel': '或直接复制客户端 MCP 配置',
   'agentAccess.auditDialogTitle': '操作记录 · {name}',
   'agentAccess.auditEmpty': '该令牌还没有操作记录。',
+  ...v1Zh,
 };
 
 export type MessageKey = keyof typeof zh;
@@ -2084,6 +2086,7 @@ const en: Record<MessageKey, string> = {
   'agentAccess.clientSnippetLabel': 'Or copy the MCP config directly',
   'agentAccess.auditDialogTitle': 'Audit Logs · {name}',
   'agentAccess.auditEmpty': 'No recorded activity for this token yet.',
+  ...v1En,
 };
 
 const MESSAGES: Record<Lang, Record<MessageKey, string>> = { 'zh-CN': zh, en };
