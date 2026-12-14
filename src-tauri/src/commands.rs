@@ -2,6 +2,7 @@
 //! side; the UI only renders what comes back.
 
 use serde::Serialize;
+use serde_json::Value;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -35,6 +36,243 @@ pub async fn station_switch(
     line: State<'_, ddz::SharedLine>, station: String,
 ) -> Result<StationSwitchResult> {
     s.switch_station(&station, &auth, &line).await
+}
+
+#[tauri::command]
+pub async fn service_status_v2(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.service_status_v2(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn membership_info(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.membership_info(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn membership_update_identity(s: State<'_, Session>, payload: Value) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.membership_update_identity(&a, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_checkout_info(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.payment_checkout_info(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_create_order(s: State<'_, Session>, payload: Value) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.payment_create_order(&a, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_order_get(s: State<'_, Session>, id: i64) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.payment_order_get(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_order_verify(s: State<'_, Session>, out_trade_no: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let out_trade_no = &out_trade_no;
+    s.authed(|a| async move { c.payment_order_verify(&a, out_trade_no).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_order_cancel(s: State<'_, Session>, id: i64) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.payment_order_cancel(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_orders_list(s: State<'_, Session>, page: u32, page_size: u32, status: Option<String>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let status = status.as_deref();
+    s.authed(|a| async move { c.payment_orders_list(&a, page, page_size, status).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_refund_request(s: State<'_, Session>, id: i64, reason: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let reason = &reason;
+    s.authed(|a| async move { c.payment_refund_request(&a, id, reason).await }).await
+}
+
+#[tauri::command]
+pub async fn payment_refund_eligible_providers(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.payment_refund_eligible_providers(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn usage_monthly_statement(s: State<'_, Session>, month: String, timezone: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let month = &month;
+    let timezone = &timezone;
+    s.authed(|a| async move { c.usage_monthly_statement(&a, month, timezone).await }).await
+}
+
+#[tauri::command]
+pub async fn usage_errors(s: State<'_, Session>, query: Vec<(String, String)>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let query = &query;
+    s.authed(|a| async move { c.usage_errors(&a, query).await }).await
+}
+
+#[tauri::command]
+pub async fn usage_error_detail(s: State<'_, Session>, id: i64) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.usage_error_detail(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn profile_update(s: State<'_, Session>, payload: Value) -> Result<User> {
+    let s = &*s.current().await;
+    s.profile_update(&payload).await
+}
+
+#[tauri::command]
+pub async fn password_change(s: State<'_, Session>, old_password: String, new_password: String, revoke_agent_tokens: Option<bool>) -> Result<Value> {
+    let s = &*s.current().await;
+    s.password_change(&old_password, &new_password, revoke_agent_tokens.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn notify_email_send_code(s: State<'_, Session>, email: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let email = &email;
+    s.authed(|a| async move { c.notify_email_send_code(&a, email).await }).await
+}
+
+#[tauri::command]
+pub async fn notify_email_verify(s: State<'_, Session>, email: String, code: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let email = &email;
+    let code = &code;
+    s.authed(|a| async move { c.notify_email_verify(&a, email, code).await }).await
+}
+
+#[tauri::command]
+pub async fn notify_email_toggle(s: State<'_, Session>, email: String, disabled: bool) -> Result<User> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let email = &email;
+    s.authed(|a| async move { c.notify_email_toggle(&a, email, disabled).await }).await
+}
+
+#[tauri::command]
+pub async fn notify_email_remove(s: State<'_, Session>, email: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let email = &email;
+    s.authed(|a| async move { c.notify_email_remove(&a, email).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_webhooks_list(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.alert_webhooks_list(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_webhook_create(s: State<'_, Session>, payload: Value) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.alert_webhook_create(&a, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_webhook_update(s: State<'_, Session>, id: i64, payload: Value) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.alert_webhook_update(&a, id, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_webhook_delete(s: State<'_, Session>, id: i64) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.alert_webhook_delete(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_webhook_test(s: State<'_, Session>, id: i64) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.alert_webhook_test(&a, id).await }).await
+}
+
+#[tauri::command]
+pub async fn alert_settings_update(s: State<'_, Session>, daily_spend_alert_threshold: Option<f64>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.alert_settings_update(&a, daily_spend_alert_threshold).await }).await
+}
+
+#[tauri::command]
+pub async fn model_plaza(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    s.model_plaza().await
+}
+
+#[tauri::command]
+pub async fn partner_overview(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.partner_overview(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn partner_commission_summary(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.partner_commission_summary(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn partner_commission_settlements(s: State<'_, Session>, page: u32, page_size: u32) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.partner_commission_settlements(&a, page, page_size).await }).await
+}
+
+#[tauri::command]
+pub async fn partner_showcase(s: State<'_, Session>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.partner_showcase(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn totp_step_up(s: State<'_, Session>, code: String) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let code = &code;
+    s.authed(|a| async move { c.totp_step_up(&a, code).await }).await
 }
 
 /// Signs in with email and password. `remember` keeps the password (in the

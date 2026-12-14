@@ -1,0 +1,451 @@
+//! User-facing v203 routes. Paths and verbs are fixed here, never supplied by IPC.
+use super::{Client, Error, Result, User};
+use crate::lang::tr;
+use serde_json::{json, Value};
+
+impl Client {
+    pub async fn service_status_v2(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/channel-monitor-v2/public-status"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn membership_info(&self, access: &str) -> Result<Value> {
+        self.send(self.http.get(self.url("/api/v1/user/membership")).bearer_auth(access))
+            .await
+    }
+
+    pub async fn membership_update_identity(&self, access: &str, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http
+                .put(self.url("/api/v1/user/membership/identity"))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn payment_checkout_info(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/payment/checkout-info"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn payment_create_order(&self, access: &str, payload: &Value) -> Result<Value> {
+        let mut body = payload
+            .as_object()
+            .cloned()
+            .ok_or_else(|| Error::Api(tr("订单参数必须为对象", "Order details must be an object.").into()))?;
+        body.entry("is_mobile").or_insert(json!(false));
+        body.entry("return_url")
+            .or_insert_with(|| json!(self.url("/payment/result")));
+        self.send(
+            self.http
+                .post(self.url("/api/v1/payment/orders"))
+                .bearer_auth(access)
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn payment_order_get(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/api/v1/payment/orders/{id}")))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn payment_order_verify(&self, access: &str, out_trade_no: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url("/api/v1/payment/orders/verify"))
+                .bearer_auth(access)
+                .json(&json!({ "out_trade_no": out_trade_no })),
+        )
+        .await
+    }
+
+    pub async fn payment_order_cancel(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/api/v1/payment/orders/{id}/cancel")))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn payment_orders_list(
+        &self,
+        access: &str,
+        page: u32,
+        page_size: u32,
+        status: Option<&str>,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .get(self.url("/api/v1/payment/orders/my"))
+            .query(&[("page", page), ("page_size", page_size)])
+            .bearer_auth(access);
+        if let Some(status) = status {
+            req = req.query(&[("status", status)]);
+        }
+        self.send(req).await
+    }
+
+    pub async fn payment_refund_request(&self, access: &str, id: i64, reason: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/api/v1/payment/orders/{id}/refund-request")))
+                .bearer_auth(access)
+                .json(&json!({ "reason": reason })),
+        )
+        .await
+    }
+
+    pub async fn payment_refund_eligible_providers(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/payment/orders/refund-eligible-providers"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn usage_monthly_statement(&self, access: &str, month: &str, timezone: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/usage/monthly-statement"))
+                .query(&[("month", month), ("format", "json"), ("timezone", timezone)])
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn usage_errors(&self, access: &str, query: &[(String, String)]) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/usage/errors"))
+                .query(query)
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn usage_error_detail(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/api/v1/usage/errors/{id}")))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn profile_update(&self, access: &str, payload: &Value) -> Result<User> {
+        self.send(
+            self.http
+                .put(self.url("/api/v1/user"))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn password_change(
+        &self,
+        access: &str,
+        old_password: &str,
+        new_password: &str,
+        revoke_agent_tokens: bool,
+    ) -> Result<Value> {
+        let body = json!({ "old_password": old_password, "new_password": new_password, "revoke_agent_tokens": revoke_agent_tokens });
+        self.send(
+            self.no_redirect_http
+                .put(self.url("/api/v1/user/password"))
+                .bearer_auth(access)
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn notify_email_send_code(&self, access: &str, email: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url("/api/v1/user/notify-email/send-code"))
+                .bearer_auth(access)
+                .json(&json!({ "email": email })),
+        )
+        .await
+    }
+
+    pub async fn notify_email_verify(&self, access: &str, email: &str, code: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url("/api/v1/user/notify-email/verify"))
+                .bearer_auth(access)
+                .json(&json!({ "email": email, "code": code })),
+        )
+        .await
+    }
+
+    pub async fn notify_email_toggle(&self, access: &str, email: &str, disabled: bool) -> Result<User> {
+        self.send(
+            self.http
+                .put(self.url("/api/v1/user/notify-email/toggle"))
+                .bearer_auth(access)
+                .json(&json!({ "email": email, "disabled": disabled })),
+        )
+        .await
+    }
+
+    pub async fn notify_email_remove(&self, access: &str, email: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .delete(self.url("/api/v1/user/notify-email"))
+                .bearer_auth(access)
+                .json(&json!({ "email": email })),
+        )
+        .await
+    }
+
+    pub async fn alert_webhooks_list(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/user/alert-webhooks"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn alert_webhook_create(&self, access: &str, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url("/api/v1/user/alert-webhooks"))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn alert_webhook_update(&self, access: &str, id: i64, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http
+                .put(self.url(&format!("/api/v1/user/alert-webhooks/{id}")))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn alert_webhook_delete(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http
+                .delete(self.url(&format!("/api/v1/user/alert-webhooks/{id}")))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn alert_webhook_test(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/api/v1/user/alert-webhooks/{id}/test")))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn alert_settings_update(&self, access: &str, daily_spend_alert_threshold: Option<f64>) -> Result<Value> {
+        self.send(
+            self.http
+                .put(self.url("/api/v1/user/alert-settings"))
+                .bearer_auth(access)
+                .json(&json!({ "daily_spend_alert_threshold": daily_spend_alert_threshold })),
+        )
+        .await
+    }
+
+    pub async fn model_plaza(&self, access: Option<&str>) -> Result<Value> {
+        let req = self.http.get(self.url("/api/v1/model-plaza"));
+        match access {
+            Some(token) => self.send(req.bearer_auth(token)).await,
+            None => self.send(req).await,
+        }
+    }
+
+    pub async fn partner_overview(&self, access: &str) -> Result<Value> {
+        self.send(self.http.get(self.url("/api/v1/partner/overview")).bearer_auth(access))
+            .await
+    }
+
+    pub async fn partner_commission_summary(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/partner/commission/summary"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn partner_commission_settlements(&self, access: &str, page: u32, page_size: u32) -> Result<Value> {
+        self.send(
+            self.http
+                .get(self.url("/api/v1/partner/commission/settlements"))
+                .query(&[("page", page), ("page_size", page_size)])
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn partner_showcase(&self, access: &str) -> Result<Value> {
+        self.send(self.http.get(self.url("/api/v1/partner/showcase")).bearer_auth(access))
+            .await
+    }
+
+    pub async fn totp_step_up(&self, access: &str, code: &str) -> Result<Value> {
+        self.send(
+            self.no_redirect_http
+                .post(self.url("/api/v1/user/totp/step-up"))
+                .bearer_auth(access)
+                .json(&json!({ "code": code })),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_relay::{ok, serve};
+
+    fn body(request: &str) -> Value {
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_monitor_v2_keeps_status_slots_without_telemetry_or_viewer_filters() {
+        let status = json!({"overall":"disrupted","updated_at":"2026-12-01T00:00:00Z",
+        "providers":[{"provider":"openai","status":"disrupted","slots":[
+            {"bucket_start":"2026-11-30T23:30:00Z","status":"healthy"}
+        ]}]});
+        let (origin, seen) = serve(vec![ok(status.clone()), ok(json!([]))]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        assert_eq!(c.service_status_v2("mock").await.unwrap(), status);
+        assert_eq!(c.monitors("mock").await.unwrap(), json!([]));
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/channel-monitor-v2/public-status "));
+        assert!(requests[0].contains("authorization: Bearer mock"));
+        assert!(requests[1].starts_with("GET /api/v1/channel-monitors "));
+    }
+
+    #[tokio::test]
+    async fn payment_defaults_use_active_origin_and_preserve_explicit_overrides() {
+        let (origin, seen) = serve(vec![ok(json!({})); 9]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        c.payment_checkout_info("mock").await.unwrap();
+        c.payment_create_order("mock", &json!({"amount":15})).await.unwrap();
+        let custom = json!({"is_mobile":true,"return_url":"https://other.example/result"});
+        c.payment_create_order("mock", &custom).await.unwrap();
+        c.payment_order_get("mock", 11).await.unwrap();
+        c.payment_order_verify("mock", "A-1").await.unwrap();
+        c.payment_order_cancel("mock", 11).await.unwrap();
+        c.payment_orders_list("mock", 2, 25, Some("pending")).await.unwrap();
+        c.payment_refund_request("mock", 11, "duplicate").await.unwrap();
+        c.payment_refund_eligible_providers("mock").await.unwrap();
+        let calls = seen.await.unwrap();
+        let paths = [
+            "GET /api/v1/payment/checkout-info",
+            "POST /api/v1/payment/orders",
+            "POST /api/v1/payment/orders",
+            "GET /api/v1/payment/orders/11",
+            "POST /api/v1/payment/orders/verify",
+            "POST /api/v1/payment/orders/11/cancel",
+            "GET /api/v1/payment/orders/my?page=2&page_size=25&status=pending",
+            "POST /api/v1/payment/orders/11/refund-request",
+            "GET /api/v1/payment/orders/refund-eligible-providers",
+        ];
+        for (call, path) in calls.iter().zip(paths) {
+            assert!(call.starts_with(&format!("{path} HTTP")));
+            assert!(call.contains("authorization: Bearer mock"));
+        }
+        assert_eq!(
+            body(&calls[1]),
+            json!({"amount":15,"is_mobile":false,"return_url":format!("{origin}/payment/result")})
+        );
+        assert_eq!(body(&calls[2]), custom);
+        assert_eq!(body(&calls[4]), json!({"out_trade_no":"A-1"}));
+        assert_eq!(body(&calls[7]), json!({"reason":"duplicate"}));
+    }
+
+    #[tokio::test]
+    async fn member_notifications_alerts_and_step_up_match_relay_verbs_and_bodies() {
+        let paths = [
+            "GET /user/membership",
+            "PUT /user/membership/identity",
+            "POST /user/notify-email/send-code",
+            "POST /user/notify-email/verify",
+            "PUT /user/notify-email/toggle",
+            "DELETE /user/notify-email",
+            "GET /user/alert-webhooks",
+            "POST /user/alert-webhooks",
+            "PUT /user/alert-webhooks/5",
+            "DELETE /user/alert-webhooks/5",
+            "POST /user/alert-webhooks/5/test",
+            "PUT /user/alert-settings",
+            "POST /user/totp/step-up",
+            "GET /partner/overview",
+            "GET /partner/commission/summary",
+            "GET /partner/commission/settlements?page=2&page_size=10",
+            "GET /partner/showcase",
+            "GET /usage/monthly-statement?month=2026-12&format=json&timezone=Asia%2FShanghai",
+            "GET /usage/errors?page=2",
+            "GET /usage/errors/7",
+        ];
+        let (origin, seen) = serve(vec![ok(json!({"id":7,"email":"test@example.org"})); paths.len()]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        let email = "test@example.org";
+        let payload = json!({"name":"test"});
+        c.membership_info("mock").await.unwrap();
+        c.membership_update_identity("mock", &payload).await.unwrap();
+        c.notify_email_send_code("mock", email).await.unwrap();
+        c.notify_email_verify("mock", email, "000123").await.unwrap();
+        assert_eq!(c.notify_email_toggle("mock", email, true).await.unwrap().id, 7);
+        c.notify_email_remove("mock", email).await.unwrap();
+        c.alert_webhooks_list("mock").await.unwrap();
+        c.alert_webhook_create("mock", &payload).await.unwrap();
+        c.alert_webhook_update("mock", 5, &payload).await.unwrap();
+        c.alert_webhook_delete("mock", 5).await.unwrap();
+        c.alert_webhook_test("mock", 5).await.unwrap();
+        c.alert_settings_update("mock", None).await.unwrap();
+        c.totp_step_up("mock", "000123").await.unwrap();
+        c.partner_overview("mock").await.unwrap();
+        c.partner_commission_summary("mock").await.unwrap();
+        c.partner_commission_settlements("mock", 2, 10).await.unwrap();
+        c.partner_showcase("mock").await.unwrap();
+        c.usage_monthly_statement("mock", "2026-12", "Asia/Shanghai")
+            .await
+            .unwrap();
+        c.usage_errors("mock", &[("page".into(), "2".into())]).await.unwrap();
+        c.usage_error_detail("mock", 7).await.unwrap();
+        let calls = seen.await.unwrap();
+        for (call, expected) in calls.iter().zip(paths) {
+            let (verb, path) = expected.split_once(' ').unwrap();
+            assert!(call.starts_with(&format!("{verb} /api/v1{path} HTTP")), "{expected}");
+            assert!(call.contains("authorization: Bearer mock"));
+        }
+        assert_eq!(body(&calls[1]), payload);
+        assert_eq!(body(&calls[3]), json!({"email":email,"code":"000123"}));
+        assert_eq!(body(&calls[4]), json!({"email":email,"disabled":true}));
+        assert_eq!(body(&calls[5]), json!({"email":email}));
+        assert_eq!(body(&calls[8]), payload);
+        assert_eq!(body(&calls[11]), json!({"daily_spend_alert_threshold":null}));
+        assert_eq!(body(&calls[12]), json!({"code":"000123"}));
+    }
+}

@@ -1,6 +1,8 @@
 //! Client for the relay's user API (`/api/v1/...`) and model list (`/v1/models`).
 //! Responses use the envelope `{ code, message, data }`; `code == 0` is success.
 
+mod relay;
+
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;

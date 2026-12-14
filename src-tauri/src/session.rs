@@ -430,6 +430,43 @@ impl StationSession {
         Ok(u)
     }
 
+    pub async fn profile_update(&self, payload: &serde_json::Value) -> Result<User> {
+        let id = self.active().await.ok_or(Error::Unauthorized)?;
+        let c = &self.client;
+        let user = self.authed_as(id, |a| async move { c.profile_update(&a, payload).await }).await?;
+        self.identify(id, &user).await;
+        Ok(user)
+    }
+
+    pub async fn password_change(&self, old: &str, new: &str, revoke: bool) -> Result<serde_json::Value> {
+        let _guard = self.assistant_pat.lock().await;
+        let id = self.active_identified().await?;
+        let c = &self.client;
+        let result = self.authed_as(id, |a| async move { c.password_change(&a, old, new, revoke).await }).await?;
+        let store = self.store.as_ref();
+        let remembered = self.accounts.lock().await.get(id).is_some_and(|account| account.has_password);
+        if remembered {
+            if accounts::save_password(store, id, new).is_err() {
+                self.forget_password(id).await;
+                return Err(Error::Other(crate::lang::tr(
+                    "密码已修改，但本机无法保存新密码", "Password changed, but the new password could not be saved locally.",
+                ).into()));
+            }
+        }
+        if revoke {
+            accounts::delete_agent_pat(store, id)?;
+        }
+        Ok(result)
+    }
+
+    pub async fn model_plaza(&self) -> Result<serde_json::Value> {
+        let c = &self.client;
+        match self.active().await {
+            Some(id) => self.authed_as(id, |a| async move { c.model_plaza(Some(&a)).await }).await,
+            None => c.model_plaza(None).await,
+        }
+    }
+
     /// Makes a saved account active. One whose token the relay turns down is
     /// marked signed out and the previous account stays active.
     pub async fn switch(&self, user_id: i64) -> Result<SwitchOutcome> {
@@ -793,6 +830,47 @@ pub(crate) mod tests {
         }
         let calls = seen.await.unwrap();
         assert!(calls.iter().all(|r| r.starts_with("GET /api/v1/user/agent-tokens?")));
+    }
+
+    #[tokio::test]
+    async fn plaza_uses_optional_bearer_and_profile_changes_update_saved_accounts() {
+        let (origin, seen) = serve(vec![ok(json!([])), ok(json!([])), ok(json!({
+            "id":3, "email":"new@example.org", "username":"New"
+        }))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        s.model_plaza().await.unwrap();
+        sign_in(&s, 3).await;
+        s.model_plaza().await.unwrap();
+        s.profile_update(&json!({"username":"New"})).await.unwrap();
+        assert_eq!(Accounts::load(s.store.as_ref()).get(3).unwrap().username, "New");
+        let calls = seen.await.unwrap();
+        assert!(calls[0].starts_with("GET /api/v1/model-plaza ") && !calls[0].contains("authorization:"));
+        assert!(calls[1].contains("authorization: Bearer dummy-jwt-3"));
+        assert!(calls[2].starts_with("PUT /api/v1/user "));
+    }
+
+    #[tokio::test]
+    async fn password_change_only_updates_remembered_credentials_after_success() {
+        let (origin, seen) = serve(vec![
+            ("403 Forbidden", json!({"code":403,"reason":"PASSWORD_MANAGED_BY_PRIMARY"}).to_string()),
+            ok(json!({})), ok(json!({})),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        let user = serde_json::from_value(json!({"id":3,"email":"test@example.org"})).unwrap();
+        s.add(&user, Tokens { access_token:"test".into(), refresh_token:None }, Some("before")).await.unwrap();
+        assert!(matches!(s.password_change("before","after",false).await, Err(Error::Coded { .. })));
+        assert_eq!(s.saved_login(3).await.unwrap().1, "before");
+        s.password_change("before","after",true).await.unwrap();
+        assert_eq!(s.saved_login(3).await.unwrap().1, "after");
+        sign_in(&s, 4).await;
+        s.password_change("before","after",false).await.unwrap();
+        assert!(s.saved_login(4).await.is_none());
+        let calls = seen.await.unwrap();
+        assert!(calls[1].starts_with("PUT /api/v1/user/password "));
+        let sent: Value = serde_json::from_str(calls[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(sent, json!({"old_password":"before","new_password":"after","revoke_agent_tokens":true}));
     }
 
     fn assistant_token(id: i64) -> Value {
