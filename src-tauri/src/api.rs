@@ -463,6 +463,15 @@ impl Client {
     pub fn with_admin(origin: &str, admin_config: AdminConfig, device_id: &str) -> Result<Self> {
         let ua = user_agent(device_id);
         let http = reqwest::Client::builder()
+            // A 307/308 can replay JSON credentials or a custom API key
+            // header. Only follow redirects within this station's origin.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                } else {
+                    attempt.error("Cross-station redirect refused")
+                }
+            }))
             .user_agent(ua.clone())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -983,6 +992,12 @@ impl Client {
             .send()
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            if let Err(Other(error)) = Self::read_response::<Value>(resp, false).await {
+                return Err(error);
+            }
+            return Err(Error::Api("HTTP 403".into()));
+        }
         if !resp.status().is_success() {
             return Err(Error::Api(tr_fmt!(
                 "获取模型列表失败（HTTP {}）",
@@ -1133,6 +1148,39 @@ mod tests {
                 "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn station_redirects_cannot_forward_a_refresh_body_to_another_origin() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", relay.local_addr().unwrap());
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        let location = format!("http://{}/other", destination.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for target in ["/same-station", &location] {
+                let (mut socket, _) = relay.accept().await.unwrap();
+                let req = test_relay::read_request(&mut socket).await;
+                assert!(req.starts_with("POST "));
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        tokio::select! {
+            result = timeout(Duration::from_secs(5), client.refresh("dummy")) => {
+                assert!(matches!(result.unwrap(), Err(Error::Network(_))));
+            }
+            _ = destination.accept() => panic!("refresh followed a cross-station redirect"),
+        }
+        timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        let (origin, seen) = test_relay::serve(vec![("403 Forbidden", "<html>restricted</html>".into())]).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        assert!(matches!(client.models("test").await, Err(Error::Coded { code, .. }) if code == "IP_BLOCKED"));
+        assert_eq!(seen.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
