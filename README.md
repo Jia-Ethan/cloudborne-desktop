@@ -6,7 +6,19 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v0.9.41 已发布（未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+v1.0.1 已发布（2026-12-15；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+
+- 会员折扣口径修复与侧边栏铭牌同步（v1.0.1）：
+  - 修复 `formatMembershipDiscount` 将中转站应付百分比 `discount_percent` 反向换算的问题（对齐中转站口径：`95 → 95折 / 5% off`、`90 → 9折 / 10% off`、`85 → 85折 / 15% off`、`100 → 原价不显示`），同步修复会员卡、阶梯预览、侧边栏铭牌与升级弹窗中的折扣文案。
+  - 侧边栏会员铭牌补齐 `shadow_mode` 过滤，并同步显示用户自定义称号。
+
+- 大版本更新：双站热切换、宋韵会员体系、V2 服务状态、在线钱包、模型广场与 TOTP Step-Up（v1.0.0）：
+  - **国际站 / 大陆站热切换与数据隔离**：侧边栏顶部与登录页新增双站切换器（国际站 `https://api.cloudborne.cn` ⇄ 大陆站 `https://cn.cloudborne.cn`）；国际站沿用既有存储键（`accounts`、`session.<uid>`、`password.<uid>`、`agent-pat-<uid>`）保证无感升级，大陆站与 `CLOUDBORNE_ORIGIN` 自定义站按站点严格隔离凭据、会话、内置任务助手与历史记录；切换时原子终止进行中的 Passkey/2FA/斗地主连接并隔离 UI 状态；登录页遇 `IP_BLOCKED` 自动提供一键切至大陆站引导。
+  - **服务状态 V2 与数字格式化修复**：接入零数字三态服务状态监控（`GET /api/v1/channel-monitor-v2/public-status`，48×30 分钟状态条），在大陆站（`channel_monitor_mode=v1`）或旧版中转站（HTTP 404）自动回退 V1；修复 Token 紧凑格式化丢零（如 `270M` 误显示为 `27M`）及极小金额（`<$0.0001`）显示问题。
+  - **宋韵四阶会员体系（L0 云白 / L1 烟青 / L2 黛蓝 / L3 墨玉）**：新增 3D 微倾宋器材质会员铭牌卡、自定义私印与称号弹窗（L2 雅号预设 / L3 自定义）、每日问候条、升级祝贺弹窗、侧边栏会员铭牌与 L3 头像光环；工具连接与密钥创建升级为极简分组卡片选择器，兼容 `model_allowlist`、`hide_ccs_import_button`，Codex 默认与模型排序优先 `gpt-6.3-astra`。
+  - **钱包与在线充值**：合并原「兑换」页为「钱包与充值」，国际站支持支付宝电脑网页收银台充值（实时双段会员升级进度条、订单列表与自助退款申请），保留兑换码、限时额度与余额转账入口（大陆站不展示在线充值）。
+  - **用量与账单升级**：支持按会员等级解锁 7 / 30 / 90 天时间范围、厂商行展开查看逐模型明细、缓存命中与首字延迟（TTFT）、异常请求排查子页、CSV 账单导出（L2+）与 Markdown 月度对账单导出（L3，严格限定写入本机下载目录，上限 50 MiB）。
+  - **新页面与能力**：新增「模型广场」、「会员与设置」（资料/改密/通知邮箱/告警 Webhook/L3 异常消费熔断/本地工具备份统计与清理/外观主题切换/备案信息）与「合伙人」轻量总览（8% 毛利返佣结算汇总、邀请/报价链接一键复制）；支持三态外观主题（跟随系统 / 浅色 / 深色）；为 Agent PAT 与内置任务助手补齐 TOTP 二次验证（`POST /api/v1/user/totp/step-up`）。
 
 - 修复 CC Switch Codex 导入丢失 `/v1` 与默认模型（v0.9.41）：
   - Codex 导入链接改为携带 `/v1` 端点并单独传递站点根地址 `usageBaseUrl`（同时在用量脚本内兜底剥离 `/v1` / `/antigravity` 后缀），修复导入 CC Switch 后 Codex 请求 `POST /responses` / `GET /models` 返回 404 的问题。
@@ -63,7 +75,7 @@ v0.9.41 已发布（未做 Apple 公证和 Windows 代码签名；应用内更�
   - 点开是两栏对话框，和网页控制台一致：左边是正文（Markdown，开头的 2:1 封面图按正文宽度缩放），右边按发布日期从新到旧列出全部公告，未读的日期旁有圆点，可「全部已读」。窗口窄于 880 像素时一次只显示一栏，带「返回公告列表」。
   - 登录（含切换账号、启动时恢复登录）3 秒后读一次；有未读的弹窗公告就自动打开在最新那条上，点「我知道了」或关掉即把这一批标为已读。之后切页面或回到窗口时重读，最多每 20 分钟一次。坐在斗地主牌桌上时弹窗等离桌再出，免得挡住出牌倒计时。
   - 公告显示在屏幕上就算已读；窄窗只看列表不算。接口：`GET /api/v1/announcements`、`POST /api/v1/announcements/:id/read`。
-  - CSP 的 `img-src` 只多放开了 `https://api.cloudborne.cn`（公告配图在它的 `/media/announcements/`），加载失败的图片不显示。
+  - CSP 的 `img-src` 放开 `https://api.cloudborne.cn` 与 `https://cn.cloudborne.cn`（公告配图在 `/media/announcements/`），加载失败的图片不显示。
   - 不需要更新 relay。
 - 新任务分组、用户列表排序、赖子场入口（v0.9.30）：
   - 新任务不再停在「你的账号下没有可用的 GPT 分组」：以前固定用账号能用的第一个 OpenAI 分组，能看到视频、图片分组的账号（这两个分组排在最前）拿到的模型列表里没有对话模型。现在先用已有 Agent 密钥的分组，再用账号其他密钥所在的分组，最后才试别的分组；列表里没有 GPT 对话模型的分组跳过，为试探新建的密钥会删掉。
@@ -101,16 +113,15 @@ v0.9.41 已发布（未做 Apple 公证和 Windows 代码签名；应用内更�
 - 登录状态不随网络变化失效：首次启动生成一个随机设备 ID，和令牌存在一起，放进 User-Agent（`CloudborneDesktop/<版本> (<系统>; device=<ID>)`）。中转站的会话绑定对这种 UA 只校验设备 ID，不校验 IP 和版本号；其他客户端仍按 IP + UA 校验。需要中转站 `0.2.8-cloudborne.8-devicebind` 及以上，旧版中转站上换网络仍会被要求重新登录。
 - 更新后不掉登录（v0.7）：刷新令牌是一次性的，中转站用过就作废。两个请求同时遇到 401 时只刷新一次，另一个直接用新令牌；刷新成功但存盘失败时新令牌仍留在内存里；中转站说旧令牌无效时，先看文件里是否已有别的进程存下的新令牌，有就接着用。设备 ID 读不出来时这次运行临时用一个，不覆盖已存的那个，免得会话绑定对不上。启动时检查登录失败（比如更新重启后网络还没好）会自动重试，不再直接显示登录页。
 - 窗口：macOS 用系统侧边栏材质做毛玻璃，标题栏隐藏、红绿灯嵌在侧边栏上；Windows 11 用 Mica；Windows 10 及更早是实心背景。页面从 `window.__CB_GLASS__`（`vibrancy` / `mica` / `none`）得知拿到的是哪种，见 `src-tauri/src/window.rs`。
-- 布局：左侧边栏（新任务、搜索任务、首页、用量、卡包、小丑斗地主、兑换、API 密钥、Agent 接入、服务状态，管理员另有可折叠的「管理」组，再往下是任务列表（置顶、最近、已封存）；v0.9.29 起 ⌘B 可收起成图标栏；底部显示用户名，点开头像菜单：当前账号（点击复制邮箱）、切换账号和添加账号、控制台、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变。
+- 布局：左侧边栏（顶部国际站/大陆站切换器、新任务、搜索任务、首页、用量、钱包与充值、API 密钥、Agent 接入、模型广场、合伙人 [代理账号可见]、卡包、小丑斗地主、服务状态、会员与设置，管理员另有可折叠的「管理」组，再往下是任务列表 [置顶、最近、已封存]；v0.9.29 起 ⌘B 可收起成图标栏；底部显示会员铭牌与当前账号菜单：当前账号 [点击复制邮箱]、切换/添加账号、通行密钥、控制台、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变；外观支持跟随系统 / 浅色 / 深色三态切换。
 - 语言：简体中文和英文，首次按系统语言选择，可在登录页右上角或头像菜单里切换，不用重启。Rust 侧的报错和安装窗口提示通过 `set_language` 跟着切换。
 - 应用内更新：启动 3 秒后和每 6 小时静默检查一次，发现新版本时首页右上角出现「更新到 vX」、头像旁出现小红点，点了下载、安装、重启；头像菜单里的「检查更新」可以手动检查。更新源是本仓库 Latest Release 里的 `latest.json`，安装包用更新密钥签名（minisign，和苹果、微软的代码签名无关），客户端只装签名对得上的包。v0.9.4 起 macOS 上原地替换 `Cloudborne.app` 里的 `Contents`，不再整个换掉应用目录，所以更新后程序坞里不会多出第二个图标（从 v0.9.4 往后的更新生效；装 v0.9.4 本身仍由旧版完成，可能还会出现一次）。
 - 登录页左边是品牌面板（渐变缓慢流动，各工具标签绕图标转），首页各块依次淡入上移，连接时工具图标外圈转动，连上后状态点弹一下。系统开了「减少动态效果」时动画都关掉。
 - 新任务：描述问题，AI 在本机检查、配置、修复 AI 工具，见下一节。
-- 首页显示余额。不做充值。
-- 用量：看整个账号（含网页上建的密钥）在今天、近 7 天的花费、请求、Token 和缓存命中率（v0.9.25 起去掉近 30 天，和网页控制台一致：用户最多看 7 天，查询快；管理员的使用记录和用户列表仍是 30 天），趋势图按缓存读取、输入、缓存写入、输出分层，可切换成看花费；厂商汇总按模型名归到厂商，鼠标停在一行上列出具体模型。右上角可以只看某个工具（按客户端给它建的密钥筛）。数据来自中转站的用户接口 `/api/v1/usage/stats` 和 `/api/v1/usage/dashboard/snapshot-v2`，只在打开页面和点刷新时请求。缓存命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入），因为中转站记录的输入 token 不含缓存部分。花费是实际扣费，不显示「相当于官方价多少」。
-  v0.9.7 起分「概览 / 请求记录」两个标签：请求记录逐条列出时间、模型、类型、输入/输出 Token、费用和耗时，可按今天/近 7 天、模型、请求类型和自己的 API Key 筛选，点一行看详情（`/api/v1/usage`，只返回本人的记录）。
+- 首页显示余额与会员每日问候，点击可进入「钱包与充值」完成国际站支付宝电脑网页端在线充值、查单、自助退款、兑换码与余额转账（大陆站保持余额镜像，不开放线上充值）。
+- 用量：看整个账号（含网页上建的密钥）在今天、近 7 天、近 30 天（L1+）或近 90 天（L3）的花费、请求、Token 和缓存命中率，趋势图按缓存读取、输入、缓存写入、输出分层并可切换成看花费；厂商汇总支持展开查看逐模型明细、缓存命中与首字延迟（TTFT）；支持「概览 / 请求记录 / 异常请求」三标签，以及 CSV 账单导出（L2+）和 Markdown 月度对账单导出（L3，写入本机下载目录）。右上角可按客户端建的工具密钥筛选。数据来自 `/api/v1/usage/stats`、`/api/v1/usage/dashboard/snapshot-v2`、`/api/v1/usage` 及导出接口。缓存命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入），花费只显示实际扣费。
 - API 密钥：列出账号下所有密钥（含网页上建的），每把显示所属分组和倍率（有专属倍率时显示专属的）、今日和近 7 天花费（v0.9.25 起请求带 `days: 7`，中转站 `.66` 之前忽略它、仍返回 30 天）、额度和限额用量、到期日。可以创建、编辑、停用/启用、删除；创建时选名称和分组，「更多设置」里有自定义密钥、有效期、总额度、5 小时/每日/7 天限额、IP 白名单和黑名单，规则和中转站网页一致。「使用方法」给出接口地址、密钥，以及 cURL、Python、Node.js 调用示例（Claude 分组用 Messages API，其余用 Chat Completions，示例模型取这把密钥能用的第一个对话模型），Claude、GPT、Gemini、Grok 分组可以一键导入 CC Switch（`ccswitch://` 链接，和网页控制台一样）。删除客户端给工具建的专用密钥前会提示工具会断开。接口：`GET/POST /api/v1/keys`、`PUT/DELETE /api/v1/keys/:id`、`POST /api/v1/usage/dashboard/api-keys-usage`。
-- 服务状态：中转站的探活结果，每个厂商一行，显示当前状态（正常、较慢、不可用）、最近 60 次探测的色条、7 天可用率和延迟；同一厂商有多个探测时取最差的状态、可用率取平均、延迟取未宕机探测的中位数。页面打开时每分钟刷新。数据来自 `GET /api/v1/channel-monitors`（后台「渠道监控」开启且为 v1 模式时才有数据）。
+- 服务状态：默认接入零数字三态监控（`GET /api/v1/channel-monitor-v2/public-status`，48×30 分钟槽位），不展示百分比、延迟或内部 ID；大陆站（`channel_monitor_mode=v1`）或旧版中转站返回 HTTP 404 时自动降级至 legacy V1（`GET /api/v1/channel-monitors`）。页面打开时每分钟刷新。
 - 卡包（v0.9 起替换 v0.8 每日抽奖，v0.9.33 起由「宝箱」升级为 3D 撕卡包体验）：中转站开了活动时侧边栏才有「卡包」，旁边的数字是未撕开的卡包数。四种来源：低消卡包（当日消费满门槛送，每人每天有上限、全站每天限量，当天 24:00 过期）、满额卡包（每消费 $50 得 1 包，可设每人和全站每日上限；v0.9.2 起有单独开关，关闭时卡片显示「满额卡包暂未开放」）、购买（用余额买，可设每人和全站每日上限，确认框里写明总价）、抽中「再得一包卡包」。除低消卡包外都可以囤，每人最多持有 `hold_cap` 包（满了以后应得的卡包作废）。页面顶部是「我的卡包 N 包」、持有上限、活动时间（北京时间，开始前和进行中各有倒计时）和「撕开 1 包 / 撕开 N 包」，下方暖色画廊舞台支持沿封条横向拖拽手撕（0–55% 可反悔不扣次数）或轻点直接撕开，撕断后进入全窗 5:7 全息收藏卡画廊，连抽中的史诗/传说卡先以发光卡背落地供点击或「全部翻开」揭晓，可在画廊内连续再撕。活动结束后已有的卡包仍可撕开。今日结果标出来源（低消 / 消费 / 购买 / 奖励 / 兑换）。v0.9.3 起顶部和包面还有保底提示：「再撕 N 包必出史诗或传说」（快到时高亮）、「今日首开大奖概率 ×2」（今天还没开过满额或低消卡包时）、「连撕每 5 包必出稀有」；保底、连开保底或首开加成开出的奖带标签。规则由中转站决定（`pity_epic`、`batch_rare`、`first_open_boost`），数据在 `GET /api/v1/lottery` 的 `bonus`，老中转站不发时不显示。v0.9.24 起奖品可以是限时 Token 包（`kind: token_pack`，记录 `detail` 带 `group_name`、`tokens`、`hours`、`pack_id`），卡片显示大小、有效期、对应厂商徽章和该用哪个分组的 Key。接口：`GET /api/v1/lottery`、`POST /api/v1/lottery/open`（`{count}`，1–10）、`POST /api/v1/lottery/buy`（`{count}`）。规则见中转站仓库 `docs/LOTTERY.md`。
 - 小丑斗地主（v0.9.5）：中转站开放后侧边栏才有入口，打到一半切到别的页面时入口旁有小圆点，座位保持在线。只有快速匹配（10 秒凑不齐人由 AI 补位）和 6 位房间号（房主可让 AI 补位）两种。用余额下注，底分 $0.1 / 0.5 / 1 / 2，入座要求余额达到底分乘以入场余额倍数（默认 20，后台可配置 10–100），每局结算、最多输到余额为零，结算记录出现在兑换记录里（「小丑斗地主」）。每局随机三个模型角色（各有一次主动技能）、一张场地牌，叫完地主每人选一张小丑；大厅、房间和牌桌头像都可点开技能详情。真人显示服务端用户名，AI 显示对应模型名；对手的公开出牌按最近操作和出牌记录展示。牌桌在 Rust 侧用 WebSocket 连中转站 `GET /api/v1/ddz/ws`（带登录令牌和设备 User-Agent，断线自动重连、令牌过期自动刷新），页面只收到牌桌快照；规则引擎、AI 和结算都在中转站，见中转站仓库 `docs/DOUDIZHU.md`。赢家服务费默认关闭，后台开启后按本局锁定费率从赢家毛赢额扣除，输家不额外收费。 v0.9.7：牌桌默认走低成本绘制——在 macOS（WebKit）上，当前出牌者头像的阴影加呼吸缩放、技能按钮的光晕和每手牌的飞入动画每帧都要重画，牌桌只有约 14 fps；去掉这些后约 30–36 fps（测量见 `docs/USAGE-CONCURRENCY-DESIGN-2026-10-16.md`）。在 localStorage 设 `cloudborne.ddz.quality=high` 可启用高质量特效；v0.9.12 起两种质量模式都关闭头像呼吸缩放，冲击动画只作用于中央出牌区。 v0.9.8：英雄徽章的 `drop-shadow` 换成圆形 `box-shadow`——在 WebKit 里只要画过一次带这个滤镜的徽章（大厅、技能横幅），之后每次牌桌更新都会多出两帧约 100ms；换掉后 Safari 里超过 50ms 的帧从每 6 秒 18–32 个降到 0。v0.9.9：后台可配置入场余额倍数（10–100，默认 20），服务端在匹配、入座、准备和发牌前重新校验；修复牌与倍率遮挡、Qwen 百变技能调用 Claude 无效，以及最后一手牌直接跳结算的问题。最后一手牌会先展示约 1.8 秒，再进入结算。v0.9.10：场地牌默认只显示名称，点击后查看详情；J、Q、K 使用人头牌面；普通出牌、顺子、连对、飞机、炸弹、王炸和收官采用分级动效，低质量模式仍优先保证流畅度。
 - 管理（v0.8）：账号 `role` 为 `admin` 时显示「总览」（今日全站花费、请求、活跃用户、模型占比、7 天趋势、今日卡包）、「用户」（搜索、今日和近 30 天花费、加减余额、启用停用；v0.9.30 起按并发上限降序排，显示「当前 / 上限」和排队数，v0.9.33 起用户列表每 30 秒重载、实时并发计数保持每 5 秒刷新，点一行打开用户详情：资料、并发、排队数；v0.9.16 起最近请求改为每 5 秒刷新的分组并发，并有「邀请链接」权限开关）、「使用记录」（v0.9.7：全站请求记录，可按用户 ID、模型、类型、API Key ID 和日期筛选）、「斗地主管理」（v0.9.5，v0.9.32 重新排版：开放开关、赢家服务费开关与费率、局数、人数、玩家毛赢额/净到账/服务费、平台在 AI 座位上的盈亏和最近对局）、「卡包管理」（v0.9.3 起分「概况 / 开包记录 / 设置」三个标签。概况：开包（次数、人数、稀有度分布条）、卡包发放（低消、满额、购买、过期未开、满仓未发）、资金（奖池余额、消费卡包发放、购买收入、购买奖池发放）三张卡片，大奖只列最新 5 条，更多的跳到记录页。开包记录：按日期分页，可筛全部 / 大奖 / 各稀有度，每条标出来源和保底。设置：活动时间、持有上限、低消卡包、满额卡包（v0.9.2 起有开关）和奖池预算、购买的价格和上限、奖池垫付、保底与加成（大奖保底次数、连开保底个数、每日首开倍数）、奖品表，以及平均每包成本上限和返奖率；成本上限把保底和连开保底算进去，和中转站一致，开放购买时超过售价不能保存；「使用推荐奖池」把推荐的奖品表、保底和价格载入表单，保存后才生效；切到别的标签不会丢掉没保存的改动）。点一条大奖打开中奖人详情：账号、这次的奖、他的抽奖历史，可跳到「用户」页。管理接口不在公开安装包中硬编码运营域名或访问凭据，而是从本机私有凭据存储（macOS `~/Library/Application Support/cn.cloudborne.desktop/admin.secret` / Windows & Linux 系统凭据库 `admin` 项）或环境变量 `CLOUDBORNE_ADMIN_ORIGIN` + `CLOUDBORNE_CF_ACCESS_CLIENT_ID` / `CLOUDBORNE_CF_ACCESS_CLIENT_SECRET` 读取后请求 `/api/v1/admin/...`（`api.cloudborne.cn` 对管理路径返回 404），令牌和设备 ID 与普通接口相同，写操作带 `Idempotency-Key`，且禁止跟随重定向以防凭据外泄。管理员要先在网页后台确认过合规声明，否则接口返回 423 `ADMIN_COMPLIANCE_ACK_REQUIRED`。
@@ -163,7 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 - `CLOUDBORNE_HOME=<目录>`：所有配置读写都改到这个目录，测试时不碰自己的真实配置。
-- `CLOUDBORNE_ORIGIN=<地址>`：换中转站地址，默认 `https://api.cloudborne.cn`；未单独配置管理端地址时，管理接口也回退到这个地址。公告配图仍只能从 `https://api.cloudborne.cn` 加载（CSP 在 `tauri.conf.json` 里，编译时固定），换了地址时图片不显示、文字照常。
+- `CLOUDBORNE_ORIGIN=<地址>`：换中转站地址，默认 `https://api.cloudborne.cn`（设置后会禁用应用内国际站/大陆站热切换并按域名哈希隔离凭据）；未单独配置管理端地址时，管理接口也回退到这个地址。公告配图按编译期 CSP 允许 `https://api.cloudborne.cn` 与 `https://cn.cloudborne.cn`，其他自定义地址图片不显示、文字照常。
 - `CLOUDBORNE_ADMIN_ORIGIN` / `CLOUDBORNE_CF_ACCESS_CLIENT_ID` / `CLOUDBORNE_CF_ACCESS_CLIENT_SECRET`：覆盖本机管理端地址与 Cloudflare Access Service Token 凭据（优先级高于本机凭据存储中的 `admin` 配置）。
 - `cargo run --example roundtrip`（配合 `CLOUDBORNE_HOME`）：对每个工具各做一次连接和断开。
 - 新任务有两个默认跳过的测试，升级 Codex 后要跑：`drives_turns_against_a_mock_upstream` 用 `CLOUDBORNE_TEST_CODEX`（Codex 可执行文件）和 `CLOUDBORNE_TEST_UPSTREAM`（本地假上游，要求见测试注释）跑完提问、回答和停止；`live_turn_through_the_relay` 另加 `CLOUDBORNE_TEST_KEY`、`CLOUDBORNE_TEST_MODEL`，走真实中转站，会扣费，只用限额的临时密钥。
@@ -172,8 +183,8 @@ CI（`.github/workflows/ci.yml`）在 macOS 和 Windows 上跑测试，并打包
 
 ## 目录
 
-- `src/`：界面（React + Tailwind），其中 `src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
-- `src-tauri/src/`：`api.rs` 中转站接口，`session.rs` 登录、令牌存储和刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录、本机环回监听与 PKCE 校验，`accounts.rs` 已保存账号的列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具的读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带的 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
+- `src/`：界面（React + Tailwind），样式拆分为 `src/styles/{core,membership-tokens,v1-views,lottery,ddz,announcements}.css`；`src/theme.ts` 管三态主题，`src/membership.ts` 管宋韵四阶会员口径，`src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
+- `src-tauri/src/`：`station.rs` 双站切换与存储隔离，`api.rs` / `api/relay.rs` / `api/exports.rs` 中转站接口与流式导出，`exports.rs` 下载目录导出防越界写入，`backups.rs` 本地工具备份统计与清理，`session.rs` 登录、令牌存储、Step-Up 与刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录与 PKCE 校验，`accounts.rs` 已保存账号列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
 - `brand/`：图标和 logo，全部从 `brand/build.mjs` 里的几何参数生成，不手改 SVG。
 - `docs/PLAN.md`：v0.1 的范围、技术栈和接口。
 - `docs/DOUDIZHU-IMPROVEMENT-2026-10-15.md`：斗地主设计、布局修复、发布证据与回滚边界。
@@ -204,6 +215,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v0.9.41`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v0.9.41)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/download/v0.9.41/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v1.0.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
