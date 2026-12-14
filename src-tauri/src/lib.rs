@@ -1,6 +1,7 @@
 mod accounts;
 mod agent;
 mod api;
+mod backups;
 mod commands;
 mod ddz;
 mod desktop_auth;
@@ -57,6 +58,8 @@ pub fn run() {
             commands::mcp_connect_tool,
             commands::mcp_disconnect_tool,
             commands::tools_status,
+            commands::tool_backups_info,
+            commands::tool_backups_prune,
             commands::groups_for,
             commands::connect_tool,
             commands::disconnect_tool,

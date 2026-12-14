@@ -599,6 +599,18 @@ pub struct ToolStatus {
 }
 
 #[tauri::command]
+pub async fn tool_backups_info() -> Result<crate::backups::ToolBackupsInfo> {
+    tauri::async_runtime::spawn_blocking(|| crate::backups::info(&tools::home_dir()))
+        .await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn tool_backups_prune(keep_per_file: Option<usize>) -> Result<crate::backups::ToolBackupsPruneResult> {
+    tauri::async_runtime::spawn_blocking(move || crate::backups::prune(&tools::home_dir(), keep_per_file))
+        .await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+#[tauri::command]
 pub async fn tools_status() -> Result<Vec<ToolStatus>> {
     let home = tools::home_dir();
     Ok(ToolId::ALL

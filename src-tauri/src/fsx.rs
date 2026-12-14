@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
+pub const BACKUP_MARKER: &str = ".cloudborne-backup-";
 pub const BLOCK_BEGIN: &str = "# >>> cloudborne-desktop (managed; edits inside are overwritten)";
 pub const BLOCK_END: &str = "# <<< cloudborne-desktop";
 
@@ -21,7 +22,7 @@ pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
         .file_name()
         .ok_or_else(|| Error::Config(format!("not a file: {}", path.display())))?
         .to_string_lossy();
-    let dest = path.with_file_name(format!("{name}.cloudborne-backup-{stamp}"));
+    let dest = path.with_file_name(format!("{name}{BACKUP_MARKER}{stamp}"));
     fs::copy(path, &dest).map_err(|e| Error::io(&dest, e))?;
     Ok(Some(dest))
 }
