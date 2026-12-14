@@ -14,7 +14,7 @@ use crate::api::{AgentToken, CreateAgentTokenRequest, CreatedAgentToken, UpdateA
 use crate::error::{Error, Result};
 use crate::fsx;
 use crate::lang::tr;
-use crate::session::Session;
+use crate::session::StationSession;
 use crate::state::{self, McpChange, McpExpiry, McpMetadata, McpRestore};
 use crate::tools::{self, detect, ToolId};
 
@@ -642,7 +642,7 @@ fn install(
 }
 
 pub async fn connect_tool(
-    session: &Session,
+    session: &StationSession,
     home: &Path,
     tool: McpTool,
     preset: &str,
@@ -722,7 +722,7 @@ pub async fn connect_tool(
     Ok(McpConnectResult { tool: status, token: created.agent_token, previous_token_revoked, warning })
 }
 
-async fn revoke_token(session: &Session, user_id: i64, id: i64) -> Result<()> {
+async fn revoke_token(session: &StationSession, user_id: i64, id: i64) -> Result<()> {
     let client = &session.client;
     session.authed_as(user_id, |a| async move { client.agent_token_revoke(&a, id).await }).await
 }
@@ -737,7 +737,7 @@ fn revoke_warning(id: i64, error: &Error) -> String {
 }
 
 async fn revoke_previous(
-    session: &Session,
+    session: &StationSession,
     user_id: Option<i64>,
     meta: &McpMetadata,
 ) -> std::result::Result<(), String> {
@@ -752,7 +752,7 @@ async fn revoke_previous(
 }
 
 pub async fn disconnect_tool(
-    session: &Session,
+    session: &StationSession,
     home: &Path,
     tool: McpTool,
     should_revoke: bool,

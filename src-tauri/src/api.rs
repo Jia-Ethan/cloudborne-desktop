@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::lang::tr;
 use crate::tr_fmt;
 
-pub const DEFAULT_ORIGIN: &str = "https://api.cloudborne.cn";
+
 
 /// Local-only admin surface settings. Never hardcoded in public builds so the
 /// operator origin and access credentials stay out of distributed binaries.
@@ -1320,7 +1320,7 @@ mod tests {
         let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let csp = conf["app"]["security"]["csp"].as_str().unwrap();
         let directive = |name: &str| csp.split(';').map(str::trim).find(|d| d.starts_with(name)).unwrap().to_string();
-        assert_eq!(directive("img-src"), format!("img-src 'self' data: {DEFAULT_ORIGIN}"));
+        assert_eq!(directive("img-src"), "img-src 'self' data: https://api.cloudborne.cn https://cn.cloudborne.cn");
         assert_eq!(directive("connect-src"), "connect-src 'self' ipc: http://ipc.localhost");
     }
 

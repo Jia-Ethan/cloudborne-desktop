@@ -20,7 +20,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::api::Client;
 use crate::error::{Error, Result};
-use crate::session::Session;
+use crate::session::{Session, StationSession};
 
 /// What the UI hears on the channel.
 #[derive(Clone, Serialize)]
@@ -42,6 +42,7 @@ pub struct Line {
 struct Handle {
     out: mpsc::UnboundedSender<String>,
     stop: oneshot::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 pub type SharedLine = Arc<Line>;
@@ -56,10 +57,14 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub async fn connect(app: AppHandle, line: &Line, channel: Channel<Event>) {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = oneshot::channel();
-    if let Some(old) = line.cur.lock().await.replace(Handle { out: out_tx, stop: stop_tx }) {
-        let _ = old.stop.send(());
+    let session = app.state::<Session>();
+    let current = session.current().await;
+    let mut slot = line.cur.lock().await;
+    if let Some(old) = slot.take() {
+        old.close().await;
     }
-    tauri::async_runtime::spawn(run(app, out_rx, stop_rx, channel));
+    let task = tauri::async_runtime::spawn(run(current.clone(), out_rx, stop_rx, channel));
+    *slot = Some(Handle { out: out_tx, stop: stop_tx, task });
 }
 
 /// Sends one action (`src/ddz.ts` Action) to the relay.
@@ -73,7 +78,18 @@ pub async fn send(line: &Line, action: &Value) -> Result<()> {
 /// Closes the line.
 pub async fn close(line: &Line) {
     if let Some(h) = line.cur.lock().await.take() {
-        let _ = h.stop.send(());
+        h.close().await;
+    }
+}
+
+impl Handle {
+    async fn close(mut self) {
+        let _ = self.stop.send(());
+        // Wait for the old socket to drop, even during a stalled handshake or send.
+        if tokio::time::timeout(Duration::from_secs(1), &mut self.task).await.is_err() {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
@@ -110,22 +126,25 @@ async fn open(c: &Client, access: &str) -> std::result::Result<Socket, OpenError
     }
 }
 
-async fn run(app: AppHandle, mut out: mpsc::UnboundedReceiver<String>, mut stop: oneshot::Receiver<()>, channel: Channel<Event>) {
-    let session = app.state::<Session>();
+async fn run(session: Arc<StationSession>, mut out: mpsc::UnboundedReceiver<String>, mut stop: oneshot::Receiver<()>, channel: Channel<Event>) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let _ = channel.send(Event::Conn { state: "connecting" });
         let c = &session.client;
         // A 401 handshake refreshes the token once and tries again.
-        let opened = session
+        let opening = session
             .authed(|a| async move {
                 match open(c, &a).await {
                     Ok(ws) => Ok(Ok(ws)),
                     Err(OpenError::Unauthorized) => Err(Error::Unauthorized),
                     Err(e) => Ok(Err(e)),
                 }
-            })
-            .await;
+            });
+        let opened = tokio::select! {
+            biased;
+            _ = &mut stop => return,
+            result = opening => result,
+        };
         let ws = match opened {
             Ok(Ok(ws)) => ws,
             Err(Error::Unauthorized) => {
@@ -151,6 +170,7 @@ async fn run(app: AppHandle, mut out: mpsc::UnboundedReceiver<String>, mut stop:
         let (mut tx, mut rx) = ws.split();
         loop {
             tokio::select! {
+                biased;
                 _ = &mut stop => {
                     let _ = tx.send(Message::Close(None)).await;
                     return;
@@ -183,6 +203,22 @@ async fn run(app: AppHandle, mut out: mpsc::UnboundedReceiver<String>, mut stop:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_waits_for_line_shutdown_and_detaches_sender() {
+        let line = Line::default();
+        let (out, _rx) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let (done, mut finished) = oneshot::channel();
+        let task = tauri::async_runtime::spawn(async move {
+            stopped.await.unwrap();
+            let _ = done.send(());
+        });
+        *line.cur.lock().await = Some(Handle { out, stop, task });
+        close(&line).await;
+        finished.try_recv().unwrap();
+        assert!(send(&line, &Value::Null).await.is_err());
+    }
 
     #[test]
     fn socket_url_follows_the_origin_scheme() {

@@ -10,11 +10,52 @@
 //! first launch as an account whose id is not known yet, and moved to its own
 //! entry once the profile says whose it is.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::api::Tokens;
 use crate::error::{Error, Result};
 use crate::session::Store;
+
+/// All account helpers operate on the same logical keys. Translate at the
+/// store boundary, including legacy adoption, deletion and pending revokes.
+pub struct StationStore {
+    pub base: Arc<dyn Store>,
+    pub namespace: String,
+}
+
+impl StationStore {
+    fn key(&self, name: &str) -> String {
+        let ns = &self.namespace;
+        if ns.is_empty() {
+            return name.to_owned();
+        }
+        if let Some((prefix, uid)) = name.rsplit_once('-') {
+            if matches!(prefix, "agent-pat" | "agent-pat-revokes") {
+                return format!("{prefix}-{ns}-{uid}");
+            }
+        }
+        match name.split_once('.') {
+            Some((prefix, uid)) => format!("{prefix}.{ns}.{uid}"),
+            None => format!("{name}.{ns}"),
+        }
+    }
+}
+
+impl Store for StationStore {
+    fn get(&self, name: &str) -> Result<Option<String>> {
+        self.base.get(&self.key(name))
+    }
+
+    fn set(&self, name: &str, value: &str) -> Result<()> {
+        self.base.set(&self.key(name), value)
+    }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        self.base.delete(&self.key(name))
+    }
+}
 
 pub const INDEX: &str = "accounts";
 pub const LEGACY: &str = "session";

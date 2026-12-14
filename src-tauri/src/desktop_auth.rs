@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::api::{desktop_auth_error, User};
 use crate::error::{Error, Result};
-use crate::session::Session;
+use crate::session::StationSession;
 
 const CALLBACK_PATH: &str = "/callback";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -155,15 +155,16 @@ impl SharedDesktopAuth {
     pub fn cancel(&self) {
         self.attempts.lock().unwrap().active.take();
     }
+}
 
+impl Attempt<'_> {
     pub async fn sign_in(
-        &self,
-        session: &Session,
-        lang: Option<&str>,
+        self,
+        session: &StationSession,
         open_browser: impl FnOnce(Url) -> Result<()>,
     ) -> Result<User> {
         let client = &session.client;
-        let mut attempt = self.begin(lang);
+        let mut attempt = self;
         let language = attempt.language;
         let (code, verifier, redirect_uri) = tokio::select! {
             biased;
@@ -695,7 +696,8 @@ mod tests {
         let (opened, browser) = oneshot::channel();
         let task = tokio::spawn(async move {
             let user = auth
-                .sign_in(&session, Some(lang), |url| {
+                .begin(Some(lang))
+                .sign_in(&session, |url| {
                     opened.send(url).unwrap();
                     Ok(())
                 })

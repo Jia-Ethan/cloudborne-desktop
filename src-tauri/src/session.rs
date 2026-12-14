@@ -10,15 +10,17 @@
 //! - Windows and Linux: the OS credential store, which never prompts.
 
 use std::future::Future;
+use std::sync::Arc;
 #[cfg(any(target_os = "macos", test))]
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 
 use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
-use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User, DEFAULT_ORIGIN};
-use crate::desktop_auth::Attempt;
+use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User};
+use crate::desktop_auth::{Attempt, SharedDesktopAuth};
+use crate::station::{StationInfo, PREFERENCE};
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
 
@@ -171,7 +173,23 @@ enum PasswordUpdate<'a> {
     Keep,
 }
 
+/// A command holds a read guard for its entire operation. Switching takes
+/// the write guard, so no command can combine a client with another store.
 pub struct Session {
+    current: RwLock<Arc<StationSession>>,
+    store: Arc<dyn Store>,
+    device: String,
+}
+
+#[derive(Serialize)]
+pub struct StationSwitchResult {
+    pub station: StationInfo,
+    pub user: Option<User>,
+    pub accounts: Vec<AccountInfo>,
+}
+
+pub struct StationSession {
+    pub station: StationInfo,
     pub client: Client,
     store: Box<dyn Store>,
     accounts: Mutex<Accounts>,
@@ -184,17 +202,77 @@ pub struct Session {
 impl Session {
     pub fn new() -> Result<Self> {
         let custom = std::env::var("CLOUDBORNE_ORIGIN").ok();
-        let origin = custom.clone().unwrap_or_else(|| DEFAULT_ORIGIN.to_string());
-        let store = os_store();
-        let admin = AdminConfig::resolve(
-            load_admin_config(store.as_ref()),
-            std::env::var("CLOUDBORNE_ADMIN_ORIGIN").ok().as_deref(),
-            std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_ID").ok().as_deref(),
-            std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_SECRET").ok().as_deref(),
-            custom.as_deref(),
-        );
+        Self::start(os_store().into(), custom.as_deref())
+    }
+
+    fn start(store: Arc<dyn Store>, custom: Option<&str>) -> Result<Self> {
+        let station = StationInfo::initial(store.as_ref(), custom);
+        let device = device_id(store.as_ref());
+        let current = StationSession::load(station, store.clone(), &device)?;
+        Ok(Self { current: RwLock::new(Arc::new(current)), store, device })
+    }
+
+    pub async fn current(&self) -> RwLockReadGuard<'_, Arc<StationSession>> {
+        self.current.read().await
+    }
+
+    pub async fn switch_station(
+        &self, id: &str, auth: &SharedDesktopAuth, line: &crate::ddz::Line,
+    ) -> Result<StationSwitchResult> {
+        self.switch_to(StationInfo::builtin(id)?, auth, line).await
+    }
+
+    async fn switch_to(
+        &self, station: StationInfo, auth: &SharedDesktopAuth, line: &crate::ddz::Line,
+    ) -> Result<StationSwitchResult> {
+        let mut current = self.current.write().await;
+        if !current.station.can_switch {
+            return Err(Error::Other(crate::lang::tr(
+                "已通过环境变量指定站点，无法切换", "Station switching is disabled by CLOUDBORNE_ORIGIN",
+            ).into()));
+        }
+        // Start and cancel of long-running operations are serialized by
+        // this gate. Their background tasks never wait for it to finish.
+        auth.cancel();
+        crate::ddz::close(line).await;
+        *current.pending_2fa.lock().await = None;
+        if current.station != station {
+            let next = StationSession::load(station.clone(), self.store.clone(), &self.device)?;
+            self.store.set(PREFERENCE, station.id)?;
+            *current = Arc::new(next);
+        }
+        let user = match current.active().await {
+            Some(id) => current.profile(id).await.ok(),
+            None => None,
+        };
+        Ok(StationSwitchResult { station, user, accounts: current.list().await })
+    }
+}
+
+impl StationSession {
+    fn load(station: StationInfo, base: Arc<dyn Store>, device: &str) -> Result<Self> {
+        let store: Box<dyn Store> = Box::new(accounts::StationStore {
+            base: base.clone(), namespace: station.namespace(),
+        });
+        // The original ops endpoint is global. Never forward a CN token
+        // there, or reuse global Access headers with a custom origin.
+        let admin = if station.id == "global" {
+            AdminConfig::resolve(
+                load_admin_config(base.as_ref()),
+                std::env::var("CLOUDBORNE_ADMIN_ORIGIN").ok().as_deref(),
+                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_ID").ok().as_deref(),
+                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_SECRET").ok().as_deref(),
+                None,
+            )
+        } else {
+            AdminConfig::resolve(
+                load_admin_config(store.as_ref()), None, None, None,
+                (station.id == "custom").then_some(station.origin.as_str()),
+            )
+        };
         Ok(Self {
-            client: Client::with_admin(&origin, admin, &device_id(store.as_ref()))?,
+            client: Client::with_admin(&station.origin, admin, device)?,
+            station,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
             assistant_pat: Mutex::new(()),
             store,
@@ -604,8 +682,9 @@ pub(crate) mod tests {
     use std::time::Duration;
     use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
-    pub(crate) fn session(path: &std::path::Path, origin: &str) -> Session {
-        Session {
+    pub(crate) fn session(path: &std::path::Path, origin: &str) -> StationSession {
+        StationSession {
+            station: StationInfo { id: "custom", origin: origin.into(), can_switch: false },
             client: Client::new(origin, origin, "test-device").unwrap(),
             store: Box::new(FileStore::new(path.into())),
             accounts: Mutex::new(Accounts::default()),
@@ -614,10 +693,87 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) async fn sign_in(s: &Session, id: i64) {
+    pub(crate) async fn sign_in(s: &StationSession, id: i64) {
         let user = serde_json::from_value(json!({"id": id, "email": "user@example.com"})).unwrap();
         let tokens = Tokens { access_token: format!("dummy-jwt-{id}"), refresh_token: Some("dummy-refresh".into()) };
         s.add(&user, tokens, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_cancels_passkey_and_2fa_and_restores_station_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
+        let session = Session::start(store.clone(), None).unwrap();
+        let auth = SharedDesktopAuth::default();
+        let mut attempt = auth.begin(Some("en"));
+        let line = crate::ddz::Line::default();
+        let global = session.current().await.clone();
+        assert_eq!(global.client.origin(), crate::station::GLOBAL);
+        *global.pending_2fa.lock().await = Some(Pending2fa { temp_token: "test".into(), remember: None });
+        assert!(session.switch_station("https://other.invalid", &auth, &line).await.is_err());
+        let result = session.switch_station("cn", &auth, &line).await.unwrap();
+        assert_eq!(result.station.origin, crate::station::CN);
+        assert!(result.user.is_none() && result.accounts.is_empty());
+        assert!(global.pending_2fa.lock().await.is_none());
+        timeout(Duration::from_secs(1), attempt.cancelled()).await.unwrap();
+        let restarted = Session::start(store.clone(), None).unwrap();
+        assert_eq!(restarted.current().await.station, result.station);
+        let custom = Session::start(store.clone(), Some("https://test.invalid/")).unwrap();
+        assert!(!custom.current().await.station.can_switch);
+        assert!(custom.switch_station("global", &auth, &line).await.is_err());
+        assert_eq!(store.get(PREFERENCE).unwrap().as_deref(), Some("cn"));
+        assert_ne!(custom.current().await.station.namespace(),
+            StationInfo::initial(store.as_ref(), Some("https://other.invalid")).namespace());
+    }
+
+    #[tokio::test]
+    async fn station_switch_keeps_legacy_and_same_uid_credentials_isolated_even_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
+        let auth = SharedDesktopAuth::default();
+        let line = crate::ddz::Line::default();
+        let (origin, seen) = serve(vec![ok(json!({"id": 7, "email":"sg@example.org"}))]).await;
+        store.set("session", &json!({"access_token":"legacy", "refresh_token":"legacy-refresh"}).to_string()).unwrap();
+        let session = Session::start(store.clone(), None).unwrap();
+        assert_eq!(session.current().await.active().await, Some(accounts::UNKNOWN));
+        let cn = session.switch_station("cn", &auth, &line).await.unwrap();
+        assert!(cn.accounts.is_empty() && cn.user.is_none());
+        let global = StationInfo { origin: origin.clone(), ..StationInfo::builtin("global").unwrap() };
+        let result = session.switch_to(global, &auth, &line).await.unwrap();
+        assert_eq!(result.user.unwrap().id, 7);
+        assert!(seen.await.unwrap()[0].contains("Bearer legacy"));
+        assert!(store.get("session").unwrap().is_none());
+        assert!(store.get("session.7").unwrap().is_some());
+        let save = |s: &StationSession, label: &str| {
+            accounts::save_password(s.store.as_ref(), 7, label).unwrap();
+            let pat = ManagedAgentPat { id: 1, token: label.into(), origin: s.client.origin().into() };
+            accounts::save_agent_pat(s.store.as_ref(), 7, &pat).unwrap();
+            s.record_pending_agent_revoke(7, 2, s.client.origin()).unwrap();
+        };
+        save(&*session.current().await, "sg");
+        session.switch_station("cn", &auth, &line).await.unwrap();
+        {
+            let s = session.current().await;
+            assert!(s.saved_login(7).await.is_none());
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 7).unwrap().is_none());
+            assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 7).unwrap().is_empty());
+            sign_in(&s, 7).await;
+            save(&s, "cn");
+        }
+        for key in ["accounts.cn", "session.cn.7", "password.cn.7", "agent-pat-cn-7", "agent-pat-revokes-cn-7"] {
+            assert!(store.get(key).unwrap().is_some(), "{key}");
+        }
+        assert_eq!(store.get("password.7").unwrap().as_deref(), Some("sg"));
+        assert_eq!(store.get("password.cn.7").unwrap().as_deref(), Some("cn"));
+        assert_eq!(accounts::load_agent_pat(store.as_ref(), 7).unwrap().unwrap().token, "sg");
+        // The loopback listener above has closed. Keep the saved login for a later retry.
+        let offline = StationInfo { origin, ..StationInfo::builtin("global").unwrap() };
+        let result = session.switch_to(offline, &auth, &line).await.unwrap();
+        assert!(result.user.is_none());
+        assert!(result.accounts[0].signed_in && result.accounts[0].has_password);
+        assert_eq!(result.accounts[0].email, "sg@example.org");
+        assert_eq!(session.current().await.access(7).await.unwrap(), "legacy");
+        assert!(!serde_json::to_string(&result).unwrap().contains("legacy"));
     }
 
     fn assistant_token(id: i64) -> Value {

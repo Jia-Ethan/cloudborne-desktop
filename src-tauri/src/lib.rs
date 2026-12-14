@@ -12,6 +12,7 @@ mod mcp;
 mod window;
 mod session;
 mod state;
+mod station;
 mod tools;
 mod update;
 
@@ -32,6 +33,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             update::update_install,
+            commands::station_get,
+            commands::station_switch,
             commands::login,
             commands::login_2fa,
             commands::auth_capabilities,

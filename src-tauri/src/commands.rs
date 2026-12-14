@@ -17,16 +17,29 @@ use crate::install::{self, InstallStarted};
 use crate::lang::tr;
 use crate::mcp::{self, McpConnectResult, McpDisconnectResult, McpTool, McpToolStatus};
 use crate::accounts::AccountInfo;
-use crate::session::{Pending2fa, Session, SwitchOutcome};
+use crate::session::{Pending2fa, Session, StationSession, StationSwitchResult, SwitchOutcome};
 use crate::tools::{self, detect, Connection, ToolId};
 
 fn key_name(tool: ToolId) -> String {
     format!("Cloudborne Desktop · {}", tool.display_name())
 }
 
+#[tauri::command]
+pub async fn station_get(s: State<'_, Session>) -> Result<crate::station::StationInfo> {
+    Ok(s.current().await.station.clone())
+}
+
+#[tauri::command]
+pub async fn station_switch(
+    s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>,
+    line: State<'_, ddz::SharedLine>, station: String,
+) -> Result<StationSwitchResult> {
+    s.switch_station(&station, &auth, &line).await
+}
+
 /// Signs in with email and password. `remember` keeps the password (in the
 /// same store as the tokens) so the account signs back in with one click.
-async fn sign_in(s: &Session, email: &str, password: &str, remember: bool) -> Result<LoginOutcome> {
+async fn sign_in(s: &StationSession, email: &str, password: &str, remember: bool) -> Result<LoginOutcome> {
     let (outcome, tokens) = s.client.login(email.trim(), password).await?;
     let remember = remember.then(|| password.to_string());
     match (&outcome, tokens) {
@@ -41,12 +54,14 @@ async fn sign_in(s: &Session, email: &str, password: &str, remember: bool) -> Re
 
 #[tauri::command]
 pub async fn login(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, email: String, password: String, remember: Option<bool>) -> Result<LoginOutcome> {
+    let s = &*s.current().await;
     auth.cancel();
-    sign_in(&s, &email, &password, remember.unwrap_or(false)).await
+    sign_in(s, &email, &password, remember.unwrap_or(false)).await
 }
 
 #[tauri::command]
 pub async fn login_2fa(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, code: String) -> Result<LoginOutcome> {
+    let s = &*s.current().await;
     auth.cancel();
     let (temp, remember) = {
         let p = s.pending_2fa.lock().await;
@@ -83,6 +98,7 @@ impl AuthCapabilities {
 
 #[tauri::command]
 pub async fn auth_capabilities(s: State<'_, Session>) -> Result<AuthCapabilities> {
+    let s = &*s.current().await;
     Ok(AuthCapabilities::probe(&s.client).await)
 }
 
@@ -93,8 +109,12 @@ pub async fn passkey_login_start(
     auth: State<'_, SharedDesktopAuth>,
     lang: Option<String>,
 ) -> Result<User> {
-    let user = auth
-        .sign_in(&s, lang.as_deref(), |url| {
+    let (session, attempt) = {
+        let current = s.current().await;
+        (current.clone(), auth.begin(lang.as_deref()))
+    };
+    let user = attempt
+        .sign_in(&session, |url| {
             app.opener()
                 .open_url(String::from(url), None::<&str>)
                 .map_err(|_| {
@@ -123,12 +143,18 @@ pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
 /// login page).
 #[tauri::command]
 pub async fn logout(s: State<'_, Session>) -> Result<Option<User>> {
+    let s = &*s.current().await;
     s.logout().await?;
-    me(s).await
+    current_user(s).await
 }
 
 #[tauri::command]
 pub async fn me(s: State<'_, Session>) -> Result<Option<User>> {
+    let s = &*s.current().await;
+    current_user(s).await
+}
+
+async fn current_user(s: &StationSession) -> Result<Option<User>> {
     let Some(id) = s.active().await else { return Ok(None) };
     match s.profile(id).await {
         Ok(u) => Ok(Some(u)),
@@ -141,6 +167,7 @@ pub async fn me(s: State<'_, Session>) -> Result<Option<User>> {
 
 #[tauri::command]
 pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
+    let s = &*s.current().await;
     Ok(s.list().await)
 }
 
@@ -150,12 +177,13 @@ pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
 /// email }`: it needs its password typed again.
 #[tauri::command]
 pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, user_id: i64) -> Result<SwitchOutcome> {
+    let s = &*s.current().await;
     auth.cancel();
     let out = s.switch(user_id).await?;
     let SwitchOutcome::SignedOut { .. } = out else { return Ok(out) };
     let Some((email, password)) = s.saved_login(user_id).await else { return Ok(out) };
     *s.pending_2fa.lock().await = None;
-    match sign_in(&s, &email, &password, true).await {
+    match sign_in(s, &email, &password, true).await {
         Ok(LoginOutcome::Done { user }) => Ok(SwitchOutcome::Done { user }),
         Ok(LoginOutcome::TwoFactor { email_masked, .. }) => Ok(SwitchOutcome::TwoFactor { email_masked }),
         // The password was changed since it was remembered.
@@ -171,6 +199,7 @@ pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktop
 /// stays active until a login finishes. Drops a half-done 2FA step.
 #[tauri::command]
 pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>) -> Result<Vec<AccountInfo>> {
+    let s = &*s.current().await;
     auth.cancel();
     *s.pending_2fa.lock().await = None;
     Ok(s.list().await)
@@ -180,18 +209,21 @@ pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesk
 /// password. Returns the active account afterwards, null when none is signed in.
 #[tauri::command]
 pub async fn account_remove(s: State<'_, Session>, user_id: i64) -> Result<Option<User>> {
+    let s = &*s.current().await;
     s.remove(user_id).await?;
-    me(s).await
+    current_user(s).await
 }
 
 #[tauri::command]
 pub async fn agent_tokens_list(s: State<'_, Session>) -> Result<Vec<AgentToken>> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.agent_tokens_list(&a).await }).await
 }
 
 #[tauri::command]
 pub async fn agent_token_create(s: State<'_, Session>, req: CreateAgentTokenRequest) -> Result<CreatedAgentToken> {
+    let s = &*s.current().await;
     let c = &s.client;
     let req = &req;
     s.authed(|a| async move { c.agent_token_create(&a, req).await }).await
@@ -199,6 +231,7 @@ pub async fn agent_token_create(s: State<'_, Session>, req: CreateAgentTokenRequ
 
 #[tauri::command]
 pub async fn agent_token_update(s: State<'_, Session>, id: i64, req: UpdateAgentTokenRequest) -> Result<AgentToken> {
+    let s = &*s.current().await;
     let c = &s.client;
     let req = &req;
     s.authed(|a| async move { c.agent_token_update(&a, id, req).await }).await
@@ -206,6 +239,7 @@ pub async fn agent_token_update(s: State<'_, Session>, id: i64, req: UpdateAgent
 
 #[tauri::command]
 pub async fn agent_token_revoke(s: State<'_, Session>, id: i64) -> Result<()> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.agent_token_revoke(&a, id).await }).await
 }
@@ -217,6 +251,7 @@ pub async fn agent_token_audit_logs(
     page: Option<i64>,
     page_size: Option<i64>,
 ) -> Result<AgentTokenAuditLogPage> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move {
         c.agent_token_audit_logs(&a, id, page.unwrap_or(1), page_size.unwrap_or(20)).await
@@ -235,14 +270,16 @@ pub async fn mcp_connect_tool(
     preset: String,
     expires_in_days: Option<i32>,
 ) -> Result<McpConnectResult> {
+    let s = &*s.current().await;
     let tool = McpTool::from_id(&tool)?;
-    mcp::connect_tool(&s, &tools::home_dir(), tool, &preset, expires_in_days).await
+    mcp::connect_tool(s, &tools::home_dir(), tool, &preset, expires_in_days).await
 }
 
 #[tauri::command]
 pub async fn mcp_disconnect_tool(s: State<'_, Session>, tool: String, revoke_token: bool) -> Result<McpDisconnectResult> {
+    let s = &*s.current().await;
     let tool = McpTool::from_id(&tool)?;
-    mcp::disconnect_tool(&s, &tools::home_dir(), tool, revoke_token).await
+    mcp::disconnect_tool(s, &tools::home_dir(), tool, revoke_token).await
 }
 
 #[derive(Serialize)]
@@ -316,7 +353,7 @@ fn select_groups_for(
 /// Per-user group multipliers. Falls back to empty only for older relays that
 /// lack `/api/v1/groups/rates` (`Error::Api`), while propagating auth, network,
 /// and 5xx failures so callers do not silently render raw group defaults.
-async fn fetch_own_group_rates(s: &Session) -> Result<std::collections::HashMap<i64, f64>> {
+async fn fetch_own_group_rates(s: &StationSession) -> Result<std::collections::HashMap<i64, f64>> {
     let c = &s.client;
     match s.authed(|a| async move { c.group_rates(&a).await }).await {
         Ok(own) => Ok(own),
@@ -325,7 +362,7 @@ async fn fetch_own_group_rates(s: &Session) -> Result<std::collections::HashMap<
     }
 }
 
-async fn fetch_groups_for(s: &Session, tool: ToolId) -> Result<Vec<GroupChoice>> {
+async fn fetch_groups_for(s: &StationSession, tool: ToolId) -> Result<Vec<GroupChoice>> {
     let c = &s.client;
     let all = s.authed(|a| async move { c.groups(&a).await }).await?;
     let own = fetch_own_group_rates(s).await?;
@@ -336,10 +373,11 @@ async fn fetch_groups_for(s: &Session, tool: ToolId) -> Result<Vec<GroupChoice>>
 /// account's own rate multiplier applied where it has one.
 #[tauri::command]
 pub async fn groups_for(s: State<'_, Session>, tool: ToolId) -> Result<Vec<GroupChoice>> {
-    fetch_groups_for(s.inner(), tool).await
+    let s = &*s.current().await;
+    fetch_groups_for(s, tool).await
 }
 
-async fn ensure_key(s: &Session, tool: ToolId, group_id: i64) -> Result<ApiKey> {
+async fn ensure_key(s: &StationSession, tool: ToolId, group_id: i64) -> Result<ApiKey> {
     let name = key_name(tool);
     let c = &s.client;
     let keys = s.authed(|a| async move { c.keys(&a).await }).await?;
@@ -353,7 +391,7 @@ async fn ensure_key(s: &Session, tool: ToolId, group_id: i64) -> Result<ApiKey> 
     s.authed(|a| async move { c.create_key(&a, name, group_id).await }).await
 }
 
-async fn group_platform(s: &Session, group_id: i64) -> Result<String> {
+async fn group_platform(s: &StationSession, group_id: i64) -> Result<String> {
     let c = &s.client;
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
     groups
@@ -371,13 +409,14 @@ pub struct ConnectResult {
 
 #[tauri::command]
 pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: i64) -> Result<ConnectResult> {
-    let key = ensure_key(s.inner(), tool, group_id).await?;
+    let s = &*s.current().await;
+    let key = ensure_key(s, tool, group_id).await?;
     let models = match tool {
         // Codex and Claude Code choose models themselves.
         ToolId::Codex | ToolId::Claude => vec![],
         ToolId::Zcode | ToolId::Grok | ToolId::Pi | ToolId::Dsh => s.client.models(&key.key).await?,
     };
-    let platform = if tool == ToolId::Pi { group_platform(s.inner(), group_id).await? } else { String::new() };
+    let platform = if tool == ToolId::Pi { group_platform(s, group_id).await? } else { String::new() };
     let conn = Connection { origin: s.client.origin().to_string(), api_key: key.key, models, platform };
     let home = tools::home_dir();
     let backups = tools::connect(tool, &home, &conn)?;
@@ -389,6 +428,7 @@ pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: i64) ->
 
 #[tauri::command]
 pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool) -> Result<Vec<String>> {
+    let s = &*s.current().await;
     let home = tools::home_dir();
     let backups = tools::disconnect(tool, &home)?;
     if delete_key && s.is_logged_in().await {
@@ -437,9 +477,10 @@ pub struct Rates {
 
 #[tauri::command]
 pub async fn rates(s: State<'_, Session>) -> Result<Rates> {
+    let s = &*s.current().await;
     let c = &s.client;
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    let own = fetch_own_group_rates(s.inner()).await?;
+    let own = fetch_own_group_rates(s).await?;
     let cny = s.authed(|a| async move { c.cny_per_usd(&a).await }).await.unwrap_or(0.0);
     Ok(Rates {
         cny_per_usd: if cny > 0.0 { cny } else { DEFAULT_CNY_PER_USD },
@@ -451,6 +492,7 @@ pub async fn rates(s: State<'_, Session>) -> Result<Rates> {
 /// per-model breakdown.
 #[tauri::command]
 pub async fn usage(s: State<'_, Session>, kind: UsageKind, query: Vec<(String, String)>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| {
         let q = query.clone();
@@ -463,6 +505,7 @@ pub async fn usage(s: State<'_, Session>, kind: UsageKind, query: Vec<(String, S
 /// behind each request.
 #[tauri::command]
 pub async fn usage_keys(s: State<'_, Session>) -> Result<Vec<UsageKey>> {
+    let s = &*s.current().await;
     let c = &s.client;
     let keys = s.authed(|a| async move { c.keys(&a).await }).await?;
     Ok(keys.into_iter().map(|k| UsageKey { tool: tool_of_key(&k.name), id: k.id, name: k.name }).collect())
@@ -486,6 +529,7 @@ fn tool_of_key(name: &str) -> Option<ToolId> {
 /// `week_cost` (last 7 days) and `tool` when this client made it for a tool.
 #[tauri::command]
 pub async fn keys_list(s: State<'_, Session>) -> Result<Vec<serde_json::Value>> {
+    let s = &*s.current().await;
     let c = &s.client;
     let keys = s.authed(|a| async move { c.keys_full(&a).await }).await?;
     let ids: Vec<i64> = keys.iter().filter_map(|k| k.get("id")?.as_i64()).collect();
@@ -508,14 +552,16 @@ pub async fn keys_list(s: State<'_, Session>) -> Result<Vec<serde_json::Value>> 
 /// Groups a new key can use, each with this account's own rate where it has one.
 #[tauri::command]
 pub async fn key_groups(s: State<'_, Session>) -> Result<Vec<Group>> {
+    let s = &*s.current().await;
     let c = &s.client;
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    let own = fetch_own_group_rates(s.inner()).await?;
+    let own = fetch_own_group_rates(s).await?;
     Ok(apply_own_rates(groups, &own))
 }
 
 #[tauri::command]
 pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
     s.authed(|a| async move { c.create_key_with(&a, body).await }).await
@@ -523,6 +569,7 @@ pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Resul
 
 #[tauri::command]
 pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
     s.authed(|a| async move { c.update_key(&a, id, body).await }).await
@@ -530,6 +577,7 @@ pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value)
 
 #[tauri::command]
 pub async fn key_delete(s: State<'_, Session>, id: i64) -> Result<()> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.delete_key(&a, id).await }).await
 }
@@ -537,6 +585,7 @@ pub async fn key_delete(s: State<'_, Session>, id: i64) -> Result<()> {
 /// Model ids a key can call, for the usage examples.
 #[tauri::command]
 pub async fn key_models(s: State<'_, Session>, key: String) -> Result<Vec<String>> {
+    let s = &*s.current().await;
     s.client.models(&key).await
 }
 
@@ -555,6 +604,7 @@ pub fn open_ccswitch(url: String) -> Result<()> {
 /// The relay's status probes as it sends them: `{ items: [...] }`.
 #[tauri::command]
 pub async fn service_status(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.monitors(&a).await }).await
 }
@@ -565,6 +615,7 @@ pub async fn service_status(s: State<'_, Session>) -> Result<serde_json::Value> 
 /// progress, buying, prize names, today's results and running perks.
 #[tauri::command]
 pub async fn lottery_status(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.lottery(&a).await }).await
 }
@@ -573,6 +624,7 @@ pub async fn lottery_status(s: State<'_, Session>) -> Result<serde_json::Value> 
 /// returns `{ draws, draw, status }`.
 #[tauri::command]
 pub async fn lottery_open(s: State<'_, Session>, count: Option<u32>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let count = count.unwrap_or(1).clamp(1, 10);
     let c = &s.client;
     s.authed(|a| async move { c.lottery_open(&a, count).await }).await
@@ -581,6 +633,7 @@ pub async fn lottery_open(s: State<'_, Session>, count: Option<u32>) -> Result<s
 /// Buys `count` chests with balance; returns `{ bought, status }`.
 #[tauri::command]
 pub async fn lottery_buy(s: State<'_, Session>, count: u32) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.lottery_buy(&a, count).await }).await
 }
@@ -590,6 +643,7 @@ pub async fn lottery_buy(s: State<'_, Session>, count: u32) -> Result<serde_json
 /// Whether the tables are open and at which stakes.
 #[tauri::command]
 pub async fn ddz_status(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.ddz(&a).await }).await
 }
@@ -597,6 +651,7 @@ pub async fn ddz_status(s: State<'_, Session>) -> Result<serde_json::Value> {
 /// What the player or AI in `seat` has won from me, or lost to me, so far.
 #[tauri::command]
 pub async fn ddz_versus(s: State<'_, Session>, seat: u8) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.ddz_versus(&a, seat).await }).await
 }
@@ -626,6 +681,7 @@ pub async fn ddz_close(line: State<'_, ddz::SharedLine>) -> Result<()> {
 /// relay's record of the code (`type`, `value`, ...).
 #[tauri::command]
 pub async fn redeem(s: State<'_, Session>, code: String) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let code = code.trim().to_string();
     if code.is_empty() {
         return Err(Error::Api(tr("请输入兑换码", "Enter a code").into()));
@@ -638,6 +694,7 @@ pub async fn redeem(s: State<'_, Session>, code: String) -> Result<serde_json::V
 /// This account's redeemed codes and balance changes, newest first.
 #[tauri::command]
 pub async fn redeem_history(s: State<'_, Session>, page: u32, page_size: u32) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.redeem_history(&a, page, page_size).await }).await
 }
@@ -645,6 +702,7 @@ pub async fn redeem_history(s: State<'_, Session>, page: u32, page_size: u32) ->
 /// This account's time-limited token packs (active, used up and expired), newest first.
 #[tauri::command]
 pub async fn token_packs(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.token_packs(&a).await }).await
 }
@@ -655,6 +713,7 @@ pub async fn token_packs(s: State<'_, Session>) -> Result<serde_json::Value> {
 /// `{ amount, balance, recipient }` with the recipient masked.
 #[tauri::command]
 pub async fn transfer(s: State<'_, Session>, recipient: String, amount: f64, password: String) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let recipient = recipient.trim().to_string();
     if recipient.is_empty() {
         return Err(Error::Api(tr("请输入收款人的邮箱或用户名", "Enter the recipient's email or username").into()));
@@ -672,18 +731,21 @@ pub async fn transfer(s: State<'_, Session>, recipient: String, amount: f64, pas
 
 #[tauri::command]
 pub async fn invites(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.invites(&a).await }).await
 }
 
 #[tauri::command]
 pub async fn invite_create(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.invite_create(&a).await }).await
 }
 
 #[tauri::command]
 pub async fn invite_revoke(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.invite_revoke(&a, id).await }).await
 }
@@ -692,12 +754,14 @@ pub async fn invite_revoke(s: State<'_, Session>, id: i64) -> Result<serde_json:
 
 #[tauri::command]
 pub async fn announcements(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.announcements(&a).await }).await
 }
 
 #[tauri::command]
 pub async fn announcement_read(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.announcement_read(&a, id).await }).await
 }
@@ -706,7 +770,7 @@ pub async fn announcement_read(s: State<'_, Session>, id: i64) -> Result<serde_j
 
 type Query = Vec<(String, String)>;
 
-async fn admin_call(s: &Session, method: Method, path: &str, query: Query, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+async fn admin_call(s: &StationSession, method: Method, path: &str, query: Query, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
     let c = &s.client;
     let (query, body) = (&query, body.as_ref());
     s.authed(|a| async move { c.admin(&a, method, path, query, body).await }).await
@@ -720,7 +784,7 @@ fn q(pairs: &[(&str, &str)]) -> Query {
 /// all in `timezone`.
 #[tauri::command]
 pub async fn admin_overview(s: State<'_, Session>, today: String, start: String, timezone: String) -> Result<serde_json::Value> {
-    let s = s.inner();
+    let s = &*s.current().await;
     let trend_q = q(&[("start_date", &start), ("end_date", &today), ("timezone", &timezone), ("granularity", "day")]);
     let models_q = q(&[("start_date", &today), ("end_date", &today), ("timezone", &timezone)]);
     let (stats, trend, models) = tokio::try_join!(
@@ -746,7 +810,7 @@ pub async fn admin_users(
     sort_by: String,
     sort_order: String,
 ) -> Result<serde_json::Value> {
-    let s = s.inner();
+    let s = &*s.current().await;
     let (page, size) = (page.max(1).to_string(), page_size.clamp(1, 100).to_string());
     let query = q(&[
         ("page", &page),
@@ -789,95 +853,111 @@ pub fn merge_user_costs(list: &mut serde_json::Value, usage: &serde_json::Value)
 
 #[tauri::command]
 pub async fn admin_user(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, &format!("/users/{id}"), vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, &format!("/users/{id}"), vec![], None).await
 }
 
 #[tauri::command]
 pub async fn admin_usage(s: State<'_, Session>, query: Query) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/usage", query, None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/usage", query, None).await
 }
 
 #[tauri::command]
 pub async fn admin_user_concurrency(s: State<'_, Session>) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/ops/user-concurrency", vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/ops/user-concurrency", vec![], None).await
 }
 
 /// One user's requests in flight, split by the group of the API key they came through.
 #[tauri::command]
 pub async fn admin_user_groups(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, &format!("/users/{id}/group-concurrency"), vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, &format!("/users/{id}/group-concurrency"), vec![], None).await
 }
 
 #[tauri::command]
 pub async fn admin_user_inviter(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, &format!("/users/{id}/inviter"), vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, &format!("/users/{id}/inviter"), vec![], None).await
 }
 
 /// Lets a user create invite links, or stops it and expires their unused links.
 #[tauri::command]
 pub async fn admin_user_set_inviter(s: State<'_, Session>, id: i64, allowed: bool) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let body = serde_json::json!({ "allowed": allowed });
-    admin_call(s.inner(), Method::Put, &format!("/users/{id}/inviter"), vec![], Some(body)).await
+    admin_call(s, Method::Put, &format!("/users/{id}/inviter"), vec![], Some(body)).await
 }
 
 /// Adds to or takes from a user's balance; `amount` must be above 0.
 #[tauri::command]
 pub async fn admin_user_balance(s: State<'_, Session>, id: i64, amount: f64, add: bool, notes: String) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     if !(amount > 0.0 && amount.is_finite()) {
         return Err(Error::Other(tr("金额需要大于 0", "The amount must be above 0").into()));
     }
     let body = serde_json::json!({ "balance": amount, "operation": if add { "add" } else { "subtract" }, "notes": notes.trim() });
-    admin_call(s.inner(), Method::Post, &format!("/users/{id}/balance"), vec![], Some(body)).await
+    admin_call(s, Method::Post, &format!("/users/{id}/balance"), vec![], Some(body)).await
 }
 
 #[tauri::command]
 pub async fn admin_user_status(s: State<'_, Session>, id: i64, active: bool) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let body = serde_json::json!({ "status": if active { "active" } else { "disabled" } });
-    admin_call(s.inner(), Method::Put, &format!("/users/{id}"), vec![], Some(body)).await
+    admin_call(s, Method::Put, &format!("/users/{id}"), vec![], Some(body)).await
 }
 
 #[tauri::command]
 pub async fn admin_lottery_settings(s: State<'_, Session>) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/lottery/settings", vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/lottery/settings", vec![], None).await
 }
 
 #[tauri::command]
 pub async fn admin_lottery_save(s: State<'_, Session>, settings: serde_json::Value) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Put, "/lottery/settings", vec![], Some(settings)).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Put, "/lottery/settings", vec![], Some(settings)).await
 }
 
 #[tauri::command]
 pub async fn admin_ddz_settings(s: State<'_, Session>) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/ddz/settings", vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/ddz/settings", vec![], None).await
 }
 
 #[tauri::command]
 pub async fn admin_ddz_save(s: State<'_, Session>, settings: serde_json::Value) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Put, "/ddz/settings", vec![], Some(settings)).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Put, "/ddz/settings", vec![], Some(settings)).await
 }
 
 /// 小丑斗地主 games, players and money over the last `days` days.
 #[tauri::command]
 pub async fn admin_ddz_summary(s: State<'_, Session>, days: u32) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/ddz/summary", q(&[("days", &days.to_string())]), None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/ddz/summary", q(&[("days", &days.to_string())]), None).await
 }
 
 /// Active groups, for picking the group a token-pack prize pays for.
 #[tauri::command]
 pub async fn admin_groups(s: State<'_, Session>) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/groups/all", vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/groups/all", vec![], None).await
 }
 
 /// The recommended settings, for the form only; nothing is saved.
 #[tauri::command]
 pub async fn admin_lottery_defaults(s: State<'_, Session>) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/lottery/settings/defaults", vec![], None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/lottery/settings/defaults", vec![], None).await
 }
 
 /// One day's totals and big wins; `date` is `YYYY-MM-DD`, empty for today.
 #[tauri::command]
 pub async fn admin_lottery_summary(s: State<'_, Session>, date: String) -> Result<serde_json::Value> {
-    admin_call(s.inner(), Method::Get, "/lottery/summary", q(&[("date", &date)]), None).await
+    let s = &*s.current().await;
+    admin_call(s, Method::Get, "/lottery/summary", q(&[("date", &date)]), None).await
 }
 
 /// Draw records. Empty filters are left out; `rarity` may be a comma list.
@@ -890,10 +970,11 @@ pub async fn admin_lottery_draws(
     page: u32,
     page_size: u32,
 ) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
     let user = user_id.map(|u| u.to_string()).unwrap_or_default();
     let (page, size) = (page.max(1).to_string(), page_size.clamp(1, 200).to_string());
     let query = q(&[("date", &date), ("rarity", &rarity), ("user_id", &user), ("page", &page), ("page_size", &size)]);
-    admin_call(s.inner(), Method::Get, "/lottery/draws", query, None).await
+    admin_call(s, Method::Get, "/lottery/draws", query, None).await
 }
 
 #[tauri::command]
@@ -902,8 +983,8 @@ pub async fn install_tool(tool: ToolId) -> Result<InstallStarted> {
 }
 
 #[tauri::command]
-pub fn relay_origin(s: State<'_, Session>) -> String {
-    s.client.origin().to_string()
+pub async fn relay_origin(s: State<'_, Session>) -> Result<String> {
+    Ok(s.current().await.client.origin().to_string())
 }
 
 /// The UI's language, for messages produced here.
@@ -946,7 +1027,7 @@ fn agent_candidates(groups: Vec<Group>, keys: &[ApiKey]) -> Vec<AgentCandidate> 
 /// GPT chat models. Video and image groups are OpenAI groups too but list
 /// none, so a group's list is read before the agent settles there; a key made
 /// in a group that turns out to have none is removed again.
-async fn agent_key(s: &Session, user_id: i64) -> Result<(ApiKey, AgentModels)> {
+async fn agent_key(s: &StationSession, user_id: i64) -> Result<(ApiKey, AgentModels)> {
     let c = &s.client;
     let groups = s.authed_as(user_id, |a| async move { c.groups(&a).await }).await?;
     let keys = s.authed_as(user_id, |a| async move { c.keys(&a).await }).await?;
@@ -1013,20 +1094,22 @@ fn version_key(id: &str) -> Vec<u32> {
 
 #[tauri::command]
 pub async fn agent_models(s: State<'_, Session>) -> Result<AgentModels> {
+    let s = &*s.current().await;
     let user_id = s.active().await.ok_or(Error::Unauthorized)?;
-    Ok(agent_key(s.inner(), user_id).await?.1)
+    Ok(agent_key(s, user_id).await?.1)
 }
 
 #[tauri::command]
 pub async fn agent_sessions(s: State<'_, Session>) -> Result<Vec<agent::Summary>> {
+    let s = &*s.current().await;
     if s.active().await.is_none() {
         return Ok(vec![]);
     }
-    let owner = agent_owner(&s).await?;
+    let owner = agent_owner(s).await?;
     Ok(agent::store::list(&agent::root(), &owner))
 }
 
-async fn agent_owner(s: &Session) -> Result<agent::store::Owner> {
+async fn agent_owner(s: &StationSession) -> Result<agent::store::Owner> {
     Ok(agent::store::Owner {
         account_id: s.active_identified().await?,
         origin: s.client.origin().to_owned(),
@@ -1035,7 +1118,8 @@ async fn agent_owner(s: &Session) -> Result<agent::store::Owner> {
 
 #[tauri::command]
 pub async fn agent_session(s: State<'_, Session>, id: String) -> Result<agent::StoredSession> {
-    let owner = agent_owner(&s).await?;
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
     let mut session = agent::store::load_visible(&agent::root(), &id, &owner)?;
     agent::store::settle_interrupted(&mut session);
     Ok(session)
@@ -1044,7 +1128,8 @@ pub async fn agent_session(s: State<'_, Session>, id: String) -> Result<agent::S
 /// Tasks matching a search, read off disk away from the UI thread.
 #[tauri::command]
 pub async fn agent_search(s: State<'_, Session>, query: String) -> Result<Vec<agent::store::Hit>> {
-    let owner = agent_owner(&s).await?;
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
     let search_owner = owner.clone();
     let hits = tauri::async_runtime::spawn_blocking(move || agent::store::search(&agent::root(), &search_owner, &query, 50))
         .await
@@ -1058,13 +1143,15 @@ pub async fn agent_search(s: State<'_, Session>, query: String) -> Result<Vec<ag
 /// Rename, pin or archive a task from the sidebar.
 #[tauri::command]
 pub async fn agent_update_session(s: State<'_, Session>, id: String, patch: agent::store::Patch) -> Result<agent::Summary> {
-    let owner = agent_owner(&s).await?;
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
     agent::store::update(&agent::root(), &id, &owner, patch)
 }
 
 #[tauri::command]
 pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
-    agent::delete(&runs, agent_owner(&s).await?, id).await
+    let s = &*s.current().await;
+    agent::delete(&runs, agent_owner(s).await?, id).await
 }
 
 #[tauri::command]
@@ -1074,11 +1161,12 @@ pub async fn agent_send(
     options: agent::SendOptions,
     channel: Channel<agent::Event>,
 ) -> Result<String> {
+    let s = &*s.current().await;
     let id = options.session.clone();
     let prepared = async {
-        let owner = agent_owner(&s).await?;
+        let owner = agent_owner(s).await?;
         let user_id = owner.account_id;
-        let (key, _) = agent_key(s.inner(), user_id).await?;
+        let (key, _) = agent_key(s, user_id).await?;
         let agent_pat = s.ensure_agent_pat(user_id).await?;
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
@@ -1105,7 +1193,8 @@ pub async fn agent_send(
 
 #[tauri::command]
 pub async fn agent_stop(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
-    agent::stop(&runs, agent_owner(&s).await?, id).await;
+    let s = &*s.current().await;
+    agent::stop(&runs, agent_owner(s).await?, id).await;
     Ok(())
 }
 
@@ -1118,7 +1207,8 @@ pub async fn agent_answer(
     request: String,
     answers: std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<()> {
-    agent::answer(&runs, agent_owner(&s).await?, session, request, answers).await
+    let s = &*s.current().await;
+    agent::answer(&runs, agent_owner(s).await?, session, request, answers).await
 }
 
 #[cfg(test)]
