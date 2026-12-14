@@ -1107,7 +1107,16 @@ pub fn agent_model_list(ids: Vec<String>) -> AgentModels {
         .into_iter()
         .filter(|m| m.starts_with("gpt-") && !m.contains("codex") && !m.contains("image") && !m.contains("audio"))
         .collect();
-    models.sort_by(|a, b| version_key(b).cmp(&version_key(a)).then(a.len().cmp(&b.len())).then(a.cmp(b)));
+    let priority = |id: &str| match id {
+        "gpt-6.3-astra" => 0,
+        "gpt-6.2-sol" => 1,
+        "gpt-6.2-astra" => 2,
+        m if m.contains("mini") || m.contains("nano") => 4,
+        _ => 3,
+    };
+    models.sort_by(|a, b| priority(a).cmp(&priority(b))
+        .then_with(|| version_key(b).cmp(&version_key(a)))
+        .then(a.len().cmp(&b.len())).then(a.cmp(b)));
     models.dedup();
     let default = models.iter().find(|m| !m.contains("mini") && !m.contains("nano")).or(models.first()).cloned();
     AgentModels { models, default }
@@ -1359,7 +1368,7 @@ mod agent_tests {
     use super::*;
 
     fn group(id: i64, platform: &str, rate: f64, status: &str) -> Group {
-        Group { id, name: String::new(), platform: platform.into(), status: status.into(), rate_multiplier: rate }
+        Group { id, name: String::new(), platform: platform.into(), status: status.into(), rate_multiplier: rate, ..Group::default() }
     }
 
     #[test]
@@ -1451,6 +1460,16 @@ mod agent_tests {
             order,
             [(115, Some(3), None), (57, Some(2), None), (102, None, Some(1)), (109, None, None), (114, None, None)]
         );
+    }
+
+    #[test]
+    fn flagship_models_precede_older_and_compact_variants() {
+        let ids = ["gpt-6.3-mini", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-nano",
+            "gpt-6.2", "gpt-6.3-astra", "gpt-5.6-sol"];
+        let result = agent_model_list(ids.into_iter().map(String::from).collect());
+        assert_eq!(&result.models[..3], ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]);
+        assert_eq!(result.default.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(result.models.len(), 7);
     }
 
     #[test]

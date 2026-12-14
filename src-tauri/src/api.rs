@@ -154,9 +154,37 @@ pub struct User {
     /// `admin` or `user`.
     #[serde(default)]
     pub role: String,
+    #[serde(default)]
+    pub frozen_balance: f64,
+    #[serde(default)]
+    pub concurrency: i64,
+    #[serde(default)]
+    pub total_recharged: f64,
+    #[serde(default)]
+    pub rpm_limit: i64,
+    #[serde(default)]
+    pub is_partner: bool,
+    #[serde(default)]
+    pub partner_status: String,
+    #[serde(default)]
+    pub funding_mode: String,
+    #[serde(default)]
+    pub managed_by_partner: bool,
+    #[serde(default)]
+    pub partner_display_name: String,
+    #[serde(default)]
+    pub balance_notify_enabled: bool,
+    #[serde(default)]
+    pub balance_notify_threshold: Option<f64>,
+    #[serde(default, deserialize_with = "nullable_emails")]
+    pub balance_notify_extra_emails: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn nullable_emails<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Value>, D::Error> {
+    Ok(Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Group {
     pub id: i64,
     pub name: String,
@@ -165,6 +193,32 @@ pub struct Group {
     pub status: String,
     #[serde(default)]
     pub rate_multiplier: f64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_exclusive: bool,
+    #[serde(default)]
+    pub min_membership_tier: String,
+    #[serde(default)]
+    pub subscription_type: String,
+    #[serde(default)]
+    pub model_allowlist: Option<Value>,
+    #[serde(default)]
+    pub peak_rate_enabled: bool,
+    #[serde(default)]
+    pub peak_start: String,
+    #[serde(default)]
+    pub peak_end: String,
+    #[serde(default)]
+    pub peak_rate_multiplier: f64,
+    #[serde(default)]
+    pub image_rate_independent: bool,
+    #[serde(default)]
+    pub image_rate_multiplier: f64,
+    #[serde(default)]
+    pub video_rate_independent: bool,
+    #[serde(default)]
+    pub video_rate_multiplier: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,19 +863,38 @@ impl Client {
     }
 
     async fn key_page<T: DeserializeOwned>(&self, access: &str) -> Result<Vec<T>> {
+        const SIZE: usize = 200;
+        const MAX_PAGES: usize = 1000;
         #[derive(Deserialize)]
-        struct Page<T> {
-            items: Vec<T>,
+        struct Page {
+            items: Vec<Value>,
+            total: Option<usize>,
         }
-        let p: Page<T> = self
-            .send(
-                self.http
-                    .get(self.url("/api/v1/keys"))
-                    .query(&[("page", "1"), ("page_size", "1000")])
-                    .bearer_auth(access),
-            )
-            .await?;
-        Ok(p.items)
+        let mut all = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let incomplete = || Error::Api(tr("密钥分页数据不完整，请重试", "Incomplete key list. Please retry.").into());
+        for page in 1..=MAX_PAGES {
+            let p: Page = self.send(self.http.get(self.url("/api/v1/keys"))
+                .query(&[("page", page), ("page_size", SIZE)])
+                .bearer_auth(access)).await?;
+            let count = p.items.len();
+            let before = all.len();
+            for item in p.items {
+                let id = item["id"].as_i64().ok_or_else(incomplete)?;
+                if ids.insert(id) {
+                    all.push(serde_json::from_value(item).map_err(|_| incomplete())?);
+                }
+            }
+            // An older relay may omit total. With a total, even a short
+            // page can be intermediate when the server clamps page_size.
+            if p.total.map_or(count < SIZE, |total| all.len() >= total) {
+                return Ok(all);
+            }
+            if all.len() == before {
+                return Err(incomplete());
+            }
+        }
+        Err(incomplete())
     }
 
     /// Creates a key from the relay's create body (name, group_id, quota, ...).
@@ -1380,6 +1453,60 @@ mod tests {
         let directive = |name: &str| csp.split(';').map(str::trim).find(|d| d.starts_with(name)).unwrap().to_string();
         assert_eq!(directive("img-src"), "img-src 'self' data: https://api.cloudborne.cn https://cn.cloudborne.cn");
         assert_eq!(directive("connect-src"), "connect-src 'self' ipc: http://ipc.localhost");
+    }
+
+    #[test]
+    fn relay_user_and_group_metadata_survive_ipc_and_legacy_defaults() {
+        let user = json!({
+            "id":9, "email":"a@example.org", "role":"user", "username":"a", "balance":2.5, "status":"active",
+            "frozen_balance":0.5, "concurrency":4, "total_recharged":20.0, "rpm_limit":60,
+            "is_partner":true, "partner_status":"active", "funding_mode":"partner",
+            "managed_by_partner":true, "partner_display_name":"studio", "balance_notify_enabled":true,
+            "balance_notify_threshold":2.0, "balance_notify_extra_emails":[{"email":"b@example.org","disabled":false}]
+        });
+        let decoded: User = serde_json::from_value(user.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), user);
+        let legacy: User = serde_json::from_value(json!({"id":1, "email":"user", "balance_notify_extra_emails":null})).unwrap();
+        assert!(legacy.balance_notify_extra_emails.is_empty() && legacy.balance_notify_threshold.is_none());
+        let group = json!({
+            "id":1,"name":"G","description":"Group","platform":"openai","status":"active","rate_multiplier":1.0,
+            "is_exclusive":true,"min_membership_tier":"gold","subscription_type":"standard",
+            "model_allowlist":{"models":["a"]},"peak_rate_enabled":true,"peak_start":"10:00","peak_end":"12:00",
+            "peak_rate_multiplier":2.0,"image_rate_independent":true,"image_rate_multiplier":0.25,
+            "video_rate_independent":true,"video_rate_multiplier":1.5
+        });
+        let decoded: Group = serde_json::from_value(group.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), group);
+    }
+
+    #[tokio::test]
+    async fn keys_paginate_beyond_one_thousand_and_respect_server_page_caps() {
+        let mut pages = Vec::new();
+        for page in 0..6 {
+            let items: Vec<_> = (page*200..((page+1)*200).min(1001)).map(|id| json!({"id":id,"extra":true})).collect();
+            pages.push(test_relay::ok(json!({"total":1001,"items":items})));
+        }
+        for id in [1, 2] {
+            pages.push(test_relay::ok(json!({"total":2,"items":[{"id":id,"name":"n","key":"mock"}]})));
+        }
+        let (origin, seen) = test_relay::serve(pages).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        let full = c.keys_full("test").await.unwrap();
+        assert_eq!(full.len(), 1001);
+        assert_eq!(full[1000]["extra"], true);
+        assert_eq!(c.keys("test").await.unwrap()[1].id, 2);
+        for (req, page) in seen.await.unwrap().iter().zip([1,2,3,4,5,6,1,2]) {
+            assert!(req.starts_with(&format!("GET /api/v1/keys?page={page}&page_size=200 ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_fail_closed_on_non_advancing_pages() {
+        let page = test_relay::ok(json!({"total":2,"items":[{"id":1}]}));
+        let (origin, seen) = test_relay::serve(vec![page.clone(), page]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        assert!(matches!(c.keys_full("test").await, Err(Error::Api(_))));
+        assert_eq!(seen.await.unwrap().len(), 2);
     }
 
     #[test]
