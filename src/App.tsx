@@ -39,7 +39,13 @@ import { UsageView } from './components/UsageView';
 import type { WalletTab } from './components/WalletView';
 import { dollars } from './format';
 import { useI18n } from './i18n';
-import { formatMembershipDiscount, getEffectiveMemberIdentity, getTierDisplayName, normalizeTierCode, tierRank } from './membership';
+import {
+  formatMembershipDiscount,
+  getEffectiveMemberIdentity,
+  isMembershipActive,
+  normalizeTierCode,
+  tierRank,
+} from './membership';
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
@@ -665,11 +671,10 @@ export function App() {
       />
     );
 
-  const memberTierCode = membership?.enabled && membership.eligible ? normalizeTierCode(membership.current_tier.code) : null;
-  const memberDiscount =
-    membership?.enabled && membership.eligible
-      ? formatMembershipDiscount(membership.current_tier.discount_percent, isZh)
-      : '';
+  const memberTierCode = isMembershipActive(membership) ? normalizeTierCode(membership.current_tier.code) : null;
+  const memberDiscount = isMembershipActive(membership)
+    ? formatMembershipDiscount(membership.current_tier.discount_percent, isZh)
+    : '';
 
   return (
     <div className={`workspace ${rail ? 'rail' : ''}`}>
@@ -791,7 +796,7 @@ export function App() {
         )}
 
         <div className="sidebar-footer">
-          {!rail && membership?.enabled && (
+          {!rail && membership?.enabled && !membership.shadow_mode && (
             <button
               type="button"
               className="sidebar-tier-plaque"
@@ -808,7 +813,7 @@ export function App() {
                       variant={memberTierCode === 'L3' ? 'card' : 'paper'}
                     />
                     <span className="sidebar-tier-plaque__label">
-                      {getTierDisplayName(membership.current_tier, isZh)}
+                      {getEffectiveMemberIdentity(membership, isZh).displayName}
                     </span>
                   </>
                 ) : membership.ineligible_reason === 'high_concurrency_vip' || membership.ineligible_reason === 'locked' ? (

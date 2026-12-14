@@ -12,18 +12,18 @@ const baseMembership: UserMembershipInfo = {
   enabled: true,
   shadow_mode: false,
   eligible: true,
-  current_tier: { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 0 },
-  next_tier: { code: 'L1', name: '烟青', name_en: 'Celadon Mist', min_recharge_cny: 500, discount_percent: 5 },
+  current_tier: { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 100 },
+  next_tier: { code: 'L1', name: '烟青', name_en: 'Celadon Mist', min_recharge_cny: 500, discount_percent: 95 },
   qualified_recharge_total: 200,
   concurrency: 10,
   auto_concurrency_granted: 0,
   concurrency_step_cny: 100,
   next_concurrency_remaining_cny: 100,
   tiers: [
-    { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 0 },
-    { code: 'L1', name: '烟青', name_en: 'Celadon Mist', min_recharge_cny: 500, discount_percent: 5, promotion_concurrency_bonus: 2 },
-    { code: 'L2', name: '黛蓝', name_en: 'Indigo Silk', min_recharge_cny: 1500, discount_percent: 10, promotion_concurrency_bonus: 5 },
-    { code: 'L3', name: '墨玉', name_en: 'Obsidian Jade', min_recharge_cny: 5000, discount_percent: 15, promotion_concurrency_bonus: 10 },
+    { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 100 },
+    { code: 'L1', name: '烟青', name_en: 'Celadon Mist', min_recharge_cny: 500, discount_percent: 95, promotion_concurrency_bonus: 2 },
+    { code: 'L2', name: '黛蓝', name_en: 'Indigo Silk', min_recharge_cny: 1500, discount_percent: 90, promotion_concurrency_bonus: 5 },
+    { code: 'L3', name: '墨玉', name_en: 'Obsidian Jade', min_recharge_cny: 5000, discount_percent: 85, promotion_concurrency_bonus: 10 },
   ],
   effective_group_rates: [],
 };
@@ -61,8 +61,23 @@ describe('membership helpers', () => {
 
   it('resolves L2 presets, L3 custom seals, and strict L0 perks defaults', () => {
     expect(getEffectiveUserPerks(baseMembership).usage_history_days).toBe(7);
-    expect(formatMembershipDiscount(15, true)).toBe('8.5折');
-    expect(formatMembershipDiscount(15, false)).toBe('15% off');
+    expect(formatMembershipDiscount(100, true)).toBe('');
+    expect(formatMembershipDiscount(100, false)).toBe('');
+    expect(formatMembershipDiscount(95, true)).toBe('95折');
+    expect(formatMembershipDiscount(90, true)).toBe('9折');
+    expect(formatMembershipDiscount(85, true)).toBe('85折');
+    expect(formatMembershipDiscount(10, true)).toBe('1折');
+    expect(formatMembershipDiscount(5, true)).toBe('0.5折');
+    expect(formatMembershipDiscount(92.5, true)).toBe('9.25折');
+    expect(formatMembershipDiscount(92.25, true)).toBe('9.225折');
+    expect(formatMembershipDiscount(95, false)).toBe('5% off');
+    expect(formatMembershipDiscount(90, false)).toBe('10% off');
+    expect(formatMembershipDiscount(85, false)).toBe('15% off');
+    expect(formatMembershipDiscount(92.25, false)).toBe('7.75% off');
+    expect(formatMembershipDiscount(99.9, false)).toBe('0.1% off');
+    expect(formatMembershipDiscount(5, false)).toBe('95% off');
+    expect(formatMembershipDiscount(0, true)).toBe('');
+    expect(formatMembershipDiscount(101, false)).toBe('');
 
     const l3: UserMembershipInfo = {
       ...baseMembership,

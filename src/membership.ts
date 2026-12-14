@@ -116,13 +116,58 @@ export function getTierSealChar(code?: string | null, zh = true): string {
   return c;
 }
 
+function parseNonNegativeDecimal(value: number): { digits: bigint; scale: number } | null {
+  if (!Number.isFinite(value) || value < 0) return null;
+  if (value === 0) return { digits: 0n, scale: 0 };
+  const [mantissa, expPart] = value.toString().toLowerCase().split('e');
+  const exponent = expPart ? parseInt(expPart, 10) : 0;
+  const [intPart, fracPart = ''] = mantissa.split('.');
+  const rawDigits = `${intPart}${fracPart}`.replace(/^0+/, '') || '0';
+  const scale = fracPart.length - exponent;
+  if (scale >= 0) return { digits: BigInt(rawDigits), scale };
+  return { digits: BigInt(rawDigits) * 10n ** BigInt(-scale), scale: 0 };
+}
+
+function roundDecimalToScale(digits: bigint, scale: number, targetScale: number): number {
+  if (digits === 0n) return 0;
+  if (scale <= targetScale) {
+    const padded = digits * 10n ** BigInt(targetScale - scale);
+    return Number(padded) / 10 ** targetScale;
+  }
+  const drop = scale - targetScale;
+  const divisor = 10n ** BigInt(drop);
+  const quotient = digits / divisor;
+  const remainder = digits % divisor;
+  const rounded = remainder * 2n >= divisor ? quotient + 1n : quotient;
+  return Number(rounded) / 10 ** targetScale;
+}
+
+/**
+ * Formats Relay's payable `discount_percent` (100 = full price / no discount;
+ * e.g. 95 -> "95折" / "5% off", 90 -> "9折" / "10% off", 85 -> "85折" / "15% off",
+ * 5 -> "0.5折" / "95% off", 92.25 -> "9.225折" / "7.75% off").
+ */
 export function formatMembershipDiscount(discountPercent: number, zh: boolean): string {
   if (!Number.isFinite(discountPercent) || discountPercent <= 0 || discountPercent >= 100) return '';
   if (zh) {
-    const zhe = Number(((100 - discountPercent) / 10).toFixed(2));
-    return `${zhe}折`;
+    if (discountPercent >= 10 && discountPercent % 10 === 0) {
+      return `${discountPercent / 10}折`;
+    }
+    if (discountPercent >= 10 && Number.isInteger(discountPercent)) {
+      return `${discountPercent}折`;
+    }
+    const parsed = parseNonNegativeDecimal(discountPercent);
+    if (!parsed) return '';
+    const scaled = roundDecimalToScale(parsed.digits, parsed.scale + 1, 6);
+    return `${Number(scaled.toFixed(6))}折`;
   }
-  return `${Number(discountPercent.toFixed(1))}% off`;
+  const parsed = parseNonNegativeDecimal(discountPercent);
+  if (!parsed) return '';
+  const hundred = 100n * 10n ** BigInt(parsed.scale);
+  const offDigits = hundred - parsed.digits;
+  if (offDigits <= 0n) return '';
+  const off = roundDecimalToScale(offDigits, parsed.scale, 4);
+  return `${Number(off.toFixed(4))}% off`;
 }
 
 export interface EffectiveMemberIdentity {
