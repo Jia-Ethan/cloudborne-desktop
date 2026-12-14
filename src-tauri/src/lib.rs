@@ -38,6 +38,7 @@ pub fn run() {
             commands::login,
             commands::login_2fa,
             commands::auth_capabilities,
+            commands::public_settings,
             commands::passkey_login_start,
             commands::passkey_login_cancel,
             commands::logout,

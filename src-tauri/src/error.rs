@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{ser::SerializeStruct, Serialize};
 
 use crate::tr_fmt;
 
@@ -16,6 +16,8 @@ pub enum Error {
     Config(String),
     #[error("{0}")]
     Api(String),
+    #[error("{message}")]
+    Coded { code: String, message: String },
     #[error("{}", tr_fmt!("中转站请求失败（HTTP {}）", "Relay request failed (HTTP {})", .0))]
     RelayUnavailable(u16),
     #[error("{}", crate::lang::tr("中转站暂不支持 Agent Tokens", "The relay does not support Agent Tokens"))]
@@ -33,15 +35,36 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn coded(code: &str) -> Option<Self> {
+        let (zh, en) = match code {
+            "IP_BLOCKED" => ("当前地区无法访问此站点，请切换站点", "This station is unavailable in your region. Switch stations."),
+            "STEP_UP_REQUIRED" => ("请先输入动态验证码，再重试此操作", "Enter your authenticator code, then retry this action."),
+            "STEP_UP_TOTP_NOT_ENABLED" => ("请先启用动态口令两步验证", "Enable authenticator-based two-step verification first."),
+            "PASSWORD_MANAGED_BY_PRIMARY" => ("密码由主站管理，请前往主站修改", "Change your password on the primary station."),
+            "BALANCE_MANAGED_BY_PRIMARY" => ("余额由主站管理，请前往主站操作", "Manage your balance on the primary station."),
+            "TOO_MANY_PENDING" => ("待支付订单过多，请先支付或取消已有订单", "Too many pending orders. Pay or cancel an existing order first."),
+            "ALIPAY_MOBILE_NOT_SUPPORTED" => ("请使用桌面浏览器完成支付宝付款", "Use a desktop browser to pay with Alipay."),
+            _ => return None,
+        };
+        Some(Self::Coded { code: code.into(), message: crate::lang::tr(zh, en).into() })
+    }
+
     pub fn io(path: &Path, source: std::io::Error) -> Self {
         Error::Io { path: path.display().to_string(), source }
     }
 }
 
-// Commands return errors to the UI as plain strings.
+// Existing errors retain their string IPC representation.
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        if let Self::Coded { code, message } = self {
+            let mut fields = s.serialize_struct("Coded", 2)?;
+            fields.serialize_field("code", code)?;
+            fields.serialize_field("message", message)?;
+            fields.end()
+        } else {
+            s.serialize_str(&self.to_string())
+        }
     }
 }
 

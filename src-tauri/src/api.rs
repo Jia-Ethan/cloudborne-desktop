@@ -107,9 +107,38 @@ pub struct Tokens {
     pub refresh_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PublicAuthSettings {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublicSettings {
+    #[serde(deserialize_with = "strict_bool")]
     pub passkey_enabled: bool,
+    pub totp_enabled: bool,
+    pub registration_enabled: bool,
+    pub promo_code_enabled: bool,
+    pub payment_enabled: bool,
+    pub payment_balance_disabled: bool,
+    pub primary_site_url: String,
+    pub balance_synced_from_primary: bool,
+    pub password_managed_by_primary: bool,
+    pub channel_monitor_enabled: bool,
+    pub channel_monitor_mode: String,
+    pub channel_monitor_default_interval_seconds: u32,
+    pub model_plaza_enabled: bool,
+    pub model_plaza_require_auth: bool,
+    pub balance_low_notify_enabled: bool,
+    pub balance_low_notify_threshold: f64,
+    pub allow_user_view_error_requests: bool,
+    pub hide_ccs_import_button: bool,
+    pub contact_info: String,
+    pub doc_url: String,
+    pub icp_number: String,
+    pub icp_url: String,
+    pub public_security_beian_number: String,
+    pub public_security_beian_url: String,
+}
+
+fn strict_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool().unwrap_or(false))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,23 +348,39 @@ fn friendly(env: &Envelope) -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(from = "WireEnvelope")]
 struct Envelope {
-    // Numeric on success; some middleware errors send a string code instead.
-    #[serde(default, deserialize_with = "code_any")]
     code: i64,
-    #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
     message: String,
-    #[serde(default)]
     data: Option<Value>,
 }
 
-fn code_any<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::Number(n) => n.as_i64().unwrap_or(-1),
-        _ => -1,
-    })
+// Relay handlers send a numeric code and a reason. Middleware (including
+// TOTP step-up) sends the reason directly in the string code field.
+#[derive(Deserialize)]
+struct WireEnvelope {
+    #[serde(default)]
+    code: Option<Value>,
+    reason: Option<String>,
+    #[serde(default)]
+    message: String,
+    data: Option<Value>,
+}
+
+impl From<WireEnvelope> for Envelope {
+    fn from(wire: WireEnvelope) -> Self {
+        let mut reason = wire.reason.filter(|s| !s.is_empty());
+        let code = match wire.code {
+            None => 0,
+            Some(Value::String(s)) => {
+                reason.get_or_insert(s);
+                -1
+            }
+            Some(n) => n.as_i64().unwrap_or(-1),
+        };
+        Self { code, reason, message: wire.message, data: wire.data }
+    }
 }
 
 pub struct Client {
@@ -452,27 +497,26 @@ impl Client {
         if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             return Err(Other(Error::RelayUnavailable(status.as_u16())));
         }
+        let banned = resp.headers().get("x-security-guard").is_some_and(|v| v == "ip_banned");
         let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
         let parsed = serde_json::from_str::<Envelope>(&body);
+        if status == reqwest::StatusCode::FORBIDDEN && (banned || body.contains("ip_banned")) {
+            return Err(Other(Error::Api(tr("当前 IP 已被封禁", "Access from this IP is banned.").into())));
+        }
+        if let Some(error) = parsed.as_ref().ok().and_then(|env| env.reason.as_deref()).and_then(Error::coded) {
+            return Err(Other(error));
+        }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Unauth401(parsed.ok()));
         }
-        let env: Envelope = parsed.map_err(|_| {
-            Other(if status == reqwest::StatusCode::FORBIDDEN {
-                // The relay serves an HTML page to blocked regions.
-                Error::Api(
-                    tr(
-                        "中转站拒绝了这次请求（403），可能是所在地区受限",
-                        "The relay refused this request (403); your region may be restricted",
-                    )
-                    .into(),
-                )
-            } else {
-                Error::Api(tr_fmt!(
-                    "中转站返回了无法识别的响应（HTTP {status}）",
-                    "The relay sent a response we could not read (HTTP {status})"
-                ))
-            })
+        let env = parsed.map_err(|_| {
+            if status == reqwest::StatusCode::FORBIDDEN && serde_json::from_str::<Value>(&body).is_err() {
+                return Other(Error::coded("IP_BLOCKED").unwrap());
+            }
+            Other(Error::Api(tr_fmt!(
+                "中转站返回了无法识别的响应（HTTP {status}）",
+                "The relay sent a response we could not read (HTTP {status})"
+            )))
         })?;
         if env.code != 0 {
             let message = friendly(&env);
@@ -623,11 +667,8 @@ impl Client {
         self.send(self.http.post(self.url(&format!("/api/v1/announcements/{id}/read"))).bearer_auth(access)).await
     }
 
-    pub async fn public_settings(&self) -> Result<PublicAuthSettings> {
-        let data: Value = self.send_public(self.http.get(self.url("/api/v1/settings/public"))).await?;
-        Ok(PublicAuthSettings {
-            passkey_enabled: data["passkey_enabled"].as_bool().unwrap_or_default(),
-        })
+    pub async fn public_settings(&self) -> Result<PublicSettings> {
+        self.send_public(self.http.get(self.url("/api/v1/settings/public"))).await
     }
 
     pub async fn desktop_exchange(&self, code: &str, code_verifier: &str, redirect_uri: &str) -> Result<(User, Tokens)> {
@@ -949,6 +990,23 @@ pub(crate) mod test_relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_recognized_relay_errors_have_a_structured_wire_format() {
+        let codes = ["IP_BLOCKED", "PASSWORD_MANAGED_BY_PRIMARY", "BALANCE_MANAGED_BY_PRIMARY",
+            "TOO_MANY_PENDING", "ALIPAY_MOBILE_NOT_SUPPORTED"];
+        let (origin, seen) = test_relay::serve(codes.iter().map(|reason| {
+            ("400 Bad Request", json!({"code":400, "reason":reason, "message":"raw"}).to_string())
+        }).collect()).await;
+        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        for code in codes {
+            let err = client.public_settings().await.unwrap_err();
+            assert_ne!(err.to_string(), "raw");
+            assert_eq!(serde_json::to_value(&err).unwrap(), json!({"code":code, "message":err.to_string()}));
+        }
+        assert_eq!(seen.await.unwrap().len(), codes.len());
+        assert_eq!(serde_json::to_value(Error::Api("legacy".into())).unwrap(), "legacy");
+    }
 
     #[tokio::test]
     async fn public_settings_accepts_only_a_boolean_passkey_flag() {

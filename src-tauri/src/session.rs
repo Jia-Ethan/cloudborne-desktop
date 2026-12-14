@@ -776,6 +776,25 @@ pub(crate) mod tests {
         assert!(!serde_json::to_string(&result).unwrap().contains("legacy"));
     }
 
+    #[tokio::test]
+    async fn step_up_forbidden_preserves_session_without_refresh() {
+        let (origin, seen) = serve(vec![
+            ("403 Forbidden", json!({"code":"STEP_UP_REQUIRED","message":"verify"}).to_string()),
+            ("403 Forbidden", json!({"code":403,"reason":"STEP_UP_TOTP_NOT_ENABLED"}).to_string()),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 42).await;
+        for expected in ["STEP_UP_REQUIRED", "STEP_UP_TOTP_NOT_ENABLED"] {
+            let error = s.ensure_agent_pat(42).await.unwrap_err();
+            let wire = serde_json::to_value(&error).unwrap();
+            assert_eq!(wire, json!({"code":expected,"message":error.to_string()}));
+            assert_eq!(s.active().await, Some(42));
+        }
+        let calls = seen.await.unwrap();
+        assert!(calls.iter().all(|r| r.starts_with("GET /api/v1/user/agent-tokens?")));
+    }
+
     fn assistant_token(id: i64) -> Value {
         let mut meta = token();
         meta["id"] = json!(id);

@@ -9,7 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::agent;
 use crate::ddz;
 
-use crate::api::{ApiKey, Client, Group, LoginOutcome, Method, UsageKind, User};
+use crate::api::{ApiKey, Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::desktop_auth::SharedDesktopAuth;
 use crate::error::{Error, Result};
@@ -79,27 +79,58 @@ pub async fn login_2fa(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>
 }
 
 #[derive(Serialize)]
+pub struct PublicSettingsResponse {
+    pub reachable: bool,
+    pub region_blocked: bool,
+    pub origin: String,
+    pub station: crate::station::StationInfo,
+    #[serde(flatten)]
+    pub settings: PublicSettings,
+}
+
+impl PublicSettingsResponse {
+    async fn probe(s: &StationSession) -> Self {
+        let settings = s.client.public_settings().await;
+        Self {
+            reachable: settings.is_ok(),
+            region_blocked: matches!(&settings, Err(Error::Coded { code, .. }) if code == "IP_BLOCKED"),
+            origin: s.client.origin().to_owned(),
+            station: s.station.clone(),
+            settings: settings.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct AuthCapabilities {
     pub passkey_enabled: bool,
     pub origin: String,
     pub reachable: bool,
+    pub region_blocked: bool,
+    pub station: crate::station::StationInfo,
 }
 
 impl AuthCapabilities {
-    async fn probe(client: &Client) -> Self {
-        let settings = client.public_settings().await;
+    async fn probe(s: &StationSession) -> Self {
+        let response = PublicSettingsResponse::probe(s).await;
         Self {
-            reachable: settings.is_ok(),
-            passkey_enabled: settings.unwrap_or_default().passkey_enabled,
-            origin: client.origin().to_string(),
+            passkey_enabled: response.settings.passkey_enabled,
+            origin: response.origin,
+            reachable: response.reachable,
+            region_blocked: response.region_blocked,
+            station: response.station,
         }
     }
 }
 
 #[tauri::command]
+pub async fn public_settings(s: State<'_, Session>) -> Result<PublicSettingsResponse> {
+    Ok(PublicSettingsResponse::probe(&*s.current().await).await)
+}
+
+#[tauri::command]
 pub async fn auth_capabilities(s: State<'_, Session>) -> Result<AuthCapabilities> {
-    let s = &*s.current().await;
-    Ok(AuthCapabilities::probe(&s.client).await)
+    Ok(AuthCapabilities::probe(&*s.current().await).await)
 }
 
 #[tauri::command]
@@ -1175,6 +1206,7 @@ pub async fn agent_send(
     }.await;
     let prep = match prepared {
         Ok(prep) => prep,
+        Err(e @ Error::Coded { .. }) => return Err(e),
         Err(e) => {
             let kind = if matches!(e, Error::Unauthorized) { "auth" } else { agent::classify(&e.to_string()) };
             let _ = channel.send(agent::Event::Failed { kind, message: e.to_string() });
@@ -1224,19 +1256,60 @@ mod auth_tests {
             ok(json!({"passkey_enabled": false})),
             ("503 Service Unavailable", String::new()),
         ]).await;
-        let client = Client::new(&origin, &origin, "test-device").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::session::tests::session(dir.path(), &origin);
         for (reachable, passkey_enabled) in [(true, true), (true, false), (false, false)] {
-            let capabilities = AuthCapabilities::probe(&client).await;
+            let capabilities = AuthCapabilities::probe(&s).await;
             assert_eq!(serde_json::to_value(capabilities).unwrap(), json!({
                 "origin": origin,
                 "reachable": reachable,
+                "region_blocked": false,
+                "station": {"id":"custom", "origin":origin, "can_switch":false},
                 "passkey_enabled": passkey_enabled,
             }));
         }
         assert_eq!(seen.await.unwrap().len(), 3);
-        let capabilities = AuthCapabilities::probe(&client).await;
+        let capabilities = AuthCapabilities::probe(&s).await;
         assert!(!capabilities.reachable);
         assert!(!capabilities.passkey_enabled);
+    }
+
+    #[tokio::test]
+    async fn settings_are_flat_and_distinguish_region_blocks_bans_and_outages() {
+        let flags = json!({
+            "passkey_enabled":true, "totp_enabled":true, "registration_enabled":true, "promo_code_enabled":true,
+            "payment_enabled":true, "payment_balance_disabled":true, "primary_site_url":"https://primary.example",
+            "balance_synced_from_primary":true, "password_managed_by_primary":true,
+            "channel_monitor_enabled":true, "channel_monitor_mode":"v2", "channel_monitor_default_interval_seconds":60,
+            "model_plaza_enabled":true, "model_plaza_require_auth":true,
+            "balance_low_notify_enabled":true, "balance_low_notify_threshold":12.3,
+            "allow_user_view_error_requests":true, "hide_ccs_import_button":true,
+            "contact_info":"test", "doc_url":"docs", "icp_number":"123", "icp_url":"registration",
+            "public_security_beian_number":"456", "public_security_beian_url":"public"
+        });
+        let (origin, seen) = serve(vec![
+            ok(flags.clone()),
+            ("403 Forbidden", "<html>restricted</html>".into()),
+            ("403 Forbidden", json!({"reason":"IP_BLOCKED","code":403}).to_string()),
+            ("403 Forbidden", "<p>ip_banned</p>".into()),
+            ("403 Forbidden", json!({"code":403,"reason":"ip_banned"}).to_string()),
+            ("503 Unavailable", String::new()),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::session::tests::session(dir.path(), &origin);
+        let settings = serde_json::to_value(PublicSettingsResponse::probe(&s).await).unwrap();
+        assert_eq!(settings["reachable"], true);
+        assert_eq!(settings["station"]["origin"], origin);
+        for (key, value) in flags.as_object().unwrap() {
+            assert_eq!(&settings[key], value, "{key}");
+        }
+        assert!(AuthCapabilities::probe(&s).await.region_blocked);
+        for blocked in [true, false, false, false] {
+            let response = PublicSettingsResponse::probe(&s).await;
+            assert!(!response.reachable);
+            assert_eq!(response.region_blocked, blocked);
+        }
+        assert_eq!(seen.await.unwrap().len(), 6);
     }
 
     #[tokio::test]

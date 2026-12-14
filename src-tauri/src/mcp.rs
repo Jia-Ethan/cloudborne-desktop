@@ -670,8 +670,10 @@ pub async fn connect_tool(
     if let Some(meta) = same_owner.filter(|meta| connected && can_patch(meta, &req.scopes, expires_in_days)) {
         let id = meta.token_id;
         let patch = &UpdateAgentTokenRequest { name: None, allowed_ips: None, scopes: Some(req.scopes.clone()) };
-        if let Ok(token) = session.authed_as(user_id, |a| async move { client.agent_token_update(&a, id, patch).await }).await {
-            if confirms_patch(&token, id, &req.scopes) {
+        let updated = session.authed_as(user_id, |a| async move { client.agent_token_update(&a, id, patch).await }).await;
+        match updated {
+            Err(error @ Error::Coded { .. }) => return Err(error),
+            Ok(token) if confirms_patch(&token, id, &req.scopes) => {
                 let still_active = session.active().await == Some(user_id);
                 let _guard = state::lock_config()?;
                 let mut state = load(home)?;
@@ -687,6 +689,7 @@ pub async fn connect_tool(
                 }
                 return Ok(McpConnectResult { tool: status, token, previous_token_revoked: None, warning: None });
             }
+            _ => {}
         }
     }
 
