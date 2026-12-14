@@ -14,6 +14,7 @@ use crate::api::{ApiKey, Group, PublicSettings, LoginOutcome, Method, UsageKind,
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::desktop_auth::SharedDesktopAuth;
 use crate::error::{Error, Result};
+use crate::exports::{self, Export, ExportedFile};
 use crate::install::{self, InstallStarted};
 use crate::lang::tr;
 use crate::mcp::{self, McpConnectResult, McpDisconnectResult, McpTool, McpToolStatus};
@@ -118,6 +119,41 @@ pub async fn payment_refund_eligible_providers(s: State<'_, Session>) -> Result<
     let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.payment_refund_eligible_providers(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn usage_export_csv(
+    s: State<'_, Session>, start_date: String, end_date: String, api_key_id: Option<i64>, timezone: String,
+) -> Result<ExportedFile> {
+    let bytes = {
+        let s = s.current().await;
+        let c = &s.client;
+        let (start, end, zone) = (&start_date, &end_date, &timezone);
+        s.authed(|a| async move { c.usage_export_csv(&a, start, end, api_key_id, zone).await }).await?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        exports::save(&exports::downloads()?, Export::Usage(&start_date, &end_date), &bytes)
+    }).await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn usage_monthly_statement_export(s: State<'_, Session>, month: String, timezone: String) -> Result<ExportedFile> {
+    let bytes = {
+        let s = s.current().await;
+        let c = &s.client;
+        let (month, zone) = (&month, &timezone);
+        s.authed(|a| async move { c.usage_monthly_statement_export(&a, month, zone).await }).await?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        exports::save(&exports::downloads()?, Export::Statement(&month), &bytes)
+    }).await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn open_exported_file(app: AppHandle, path: String) -> Result<()> {
+    let target = exports::validate_open(&exports::downloads()?, std::path::Path::new(&path))?;
+    app.opener().open_path(target.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| Error::Other(e.to_string()))
 }
 
 #[tauri::command]

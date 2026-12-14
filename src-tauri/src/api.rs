@@ -1,6 +1,7 @@
 //! Client for the relay's user API (`/api/v1/...`) and model list (`/v1/models`).
 //! Responses use the envelope `{ code, message, data }`; `code == 0` is success.
 
+pub(crate) mod exports;
 mod relay;
 
 use std::time::Duration;
@@ -555,7 +556,13 @@ impl Client {
         }
         let banned = resp.headers().get("x-security-guard").is_some_and(|v| v == "ip_banned");
         let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
-        let parsed = serde_json::from_str::<Envelope>(&body);
+        Self::decode_response(status, banned, &body)
+    }
+
+    fn decode_response<T: DeserializeOwned>(
+        status: reqwest::StatusCode, banned: bool, body: &str,
+    ) -> std::result::Result<T, RawErr> {
+        let parsed = serde_json::from_str::<Envelope>(body);
         if status == reqwest::StatusCode::FORBIDDEN && (banned || body.contains("ip_banned")) {
             return Err(Other(Error::Api(tr("当前 IP 已被封禁", "Access from this IP is banned.").into())));
         }
@@ -566,7 +573,7 @@ impl Client {
             return Err(Unauth401(parsed.ok()));
         }
         let env = parsed.map_err(|_| {
-            if status == reqwest::StatusCode::FORBIDDEN && serde_json::from_str::<Value>(&body).is_err() {
+            if status == reqwest::StatusCode::FORBIDDEN && serde_json::from_str::<Value>(body).is_err() {
                 return Other(Error::coded("IP_BLOCKED").unwrap());
             }
             Other(Error::Api(tr_fmt!(

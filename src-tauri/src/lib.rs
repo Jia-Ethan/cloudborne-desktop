@@ -5,6 +5,7 @@ mod commands;
 mod ddz;
 mod desktop_auth;
 mod error;
+mod exports;
 mod fsx;
 mod install;
 mod lang;
@@ -82,7 +83,10 @@ pub fn run() {
             commands::payment_orders_list,
             commands::payment_refund_request,
             commands::payment_refund_eligible_providers,
+            commands::usage_export_csv,
             commands::usage_monthly_statement,
+            commands::usage_monthly_statement_export,
+            commands::open_exported_file,
             commands::usage_errors,
             commands::usage_error_detail,
             commands::profile_update,
