@@ -125,7 +125,7 @@ export function Login({
   }
 
   async function startPasskey() {
-    if (busy || passkeyBusy || switching !== null) return;
+    if (busy || passkeyBusy || switching !== null || switchingStation) return;
     const run = ++passkeyRunRef.current;
     passkeyActiveRef.current = true;
     setSuggesting(false);
@@ -156,7 +156,7 @@ export function Login({
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (busy || passkeyBusy || switching !== null) return;
+    if (busy || passkeyBusy || switching !== null || switchingStation) return;
     setBusy(true);
     setError('');
     try {
@@ -173,7 +173,7 @@ export function Login({
 
   /** One click for a signed-in account or one with a password; otherwise fill its email in. */
   async function choose(a: SavedAccount) {
-    if (busy || passkeyBusy || switching !== null) return;
+    if (busy || passkeyBusy || switching !== null || switchingStation) return;
     setError('');
     setSuggesting(false);
     if (oneClick(a) && onSwitch) {
@@ -479,7 +479,7 @@ export function Login({
             )}
             {error && <p className="text-sm text-[#c2410c]">{error}</p>}
 
-            <button className="btn btn-primary mt-3 h-11 w-full" disabled={busy || passkeyBusy}>
+            <button className="btn btn-primary mt-3 h-11 w-full" disabled={busy || passkeyBusy || switchingStation}>
               {busy ? t('common.wait') : twoFactor === null ? t('login.submit') : t('login.verify')}
             </button>
 

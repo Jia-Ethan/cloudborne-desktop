@@ -165,11 +165,17 @@ export function getEffectiveMemberIdentity(
   return { displayName: fallbackName, sealChar: fallbackSeal, isCustomized: false };
 }
 
-/** Exact cent-ceiling gap (matches backend decimal semantics without float drift). */
+/** Exact cent-ceiling gap computed purely in 8dp BigInt units (matches Go shopspring/decimal). */
 export function ceilGapCny(targetCny: number, currentCny: number): number {
-  const targetCents = Math.round(targetCny * 100);
-  const currentCents = Math.floor(currentCny * 100 + 1e-6);
-  return Math.max(0, (targetCents - currentCents) / 100);
+  return ceilGapFromMicro8(toMicro8(targetCny), toMicro8(currentCny));
+}
+
+function ceilGapFromMicro8(target8: bigint, current8: bigint): number {
+  if (target8 <= current8) return 0;
+  const diff8 = target8 - current8;
+  // 1 cent = 10^6 micro8 units; exact ceiling division ensures any strictly positive diff >= 0.01 CNY.
+  const diffCents = (diff8 + 999_999n) / 1_000_000n;
+  return Number(diffCents) / 100;
 }
 
 /** Scale to 8 decimal places as BigInt (matching Go shopspring/decimal exact comparison). */
@@ -211,7 +217,7 @@ export function projectMembershipAfterRecharge(
   const willUpgradeTier = tierRank(projectedTier.code) > tierRank(current.code);
   const nextTierAfterRecharge = tiers.find((t) => tierRank(t.code) > tierRank(projectedTier.code)) ?? null;
   const remainingToNextTier = nextTierAfterRecharge
-    ? ceilGapCny(nextTierAfterRecharge.min_recharge_cny, projectedRecharge)
+    ? ceilGapFromMicro8(toMicro8(nextTierAfterRecharge.min_recharge_cny), projected8)
     : null;
 
   // Step concurrency + promotion concurrency bonus across newly crossed tiers

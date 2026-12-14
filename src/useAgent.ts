@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { agentApi, applyEvent, type AgentModels, type Attachment, type Effort, type Session, type SessionPatch, type SessionSummary, type Turn } from './agent';
-import { errorText } from './api';
+import { errorCode, errorText } from './api';
 
 const MODEL_KEY = 'cloudborne.agent.model';
 const NEW_TASK = '';
@@ -29,6 +29,15 @@ export function titleOf(prompt: string): string {
  * user is not looking at it is marked unread until they open it (in memory
  * only, like Claude's sidebar dot).
  */
+export interface PendingAgentStepUp {
+  sessionId: string;
+  prompt: string;
+  images: Attachment[];
+  model: string;
+  effort: Effort;
+  accountKey: string | number | null;
+}
+
 export function useAgent(lang: string, accountKey: string | number | null) {
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
   const [open, setOpen] = useState<Record<string, Session>>({});
@@ -38,12 +47,15 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [model, setModelState] = useState(() => localStorage.getItem(MODEL_KEY) ?? '');
   const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) as Effort) || 'medium');
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [pendingStepUp, setPendingStepUp] = useState<PendingAgentStepUp | null>(null);
   const running = useRef(new Set<string>());
   const [, bump] = useState(0);
   const [unread, setUnread] = useState<ReadonlySet<string>>(new Set());
   const viewing = useRef<string | null>(null);
   const summariesRef = useRef(summaries);
   summariesRef.current = summaries;
+  const accountKeyRef = useRef(accountKey);
+  accountKeyRef.current = accountKey;
 
   const markRead = (id: string) =>
     setUnread((u) => {
@@ -70,6 +82,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setModels(null);
     setModelsError('');
     setDrafts({});
+    setPendingStepUp(null);
     if (accountKey === null) return;
     agentApi
       .sessions()
@@ -138,20 +151,22 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     }
   }, []);
 
-  const send = useCallback(
-    async (prompt: string, images: Attachment[]) => {
-      const id = currentId ?? crypto.randomUUID();
+  const dispatchSend = useCallback(
+    async (id: string, prompt: string, images: Attachment[], useModel: string, useEffort: Effort, existingTurn: boolean) => {
+      const scope = accountKeyRef.current;
       const now = Math.floor(Date.now() / 1000);
-      const turn: Turn = { prompt, images: images.map((a) => a.data), items: [], status: 'running' };
-      setOpen((o) => {
-        const s = o[id] ?? { id, title: titleOf(prompt), updated_at: now, turns: [] };
-        return { ...o, [id]: { ...s, updated_at: now, turns: [...s.turns, turn] } };
-      });
-      setSummaries((list) => {
-        const prev = list.find((x) => x.id === id);
-        return [{ ...prev, id, title: prev?.title ?? titleOf(prompt), updated_at: now }, ...list.filter((x) => x.id !== id)];
-      });
-      setCurrentId(id);
+      if (!existingTurn) {
+        const turn: Turn = { prompt, images: images.map((a) => a.data), items: [], status: 'running' };
+        setOpen((o) => {
+          const s = o[id] ?? { id, title: titleOf(prompt), updated_at: now, turns: [] };
+          return { ...o, [id]: { ...s, updated_at: now, turns: [...s.turns, turn] } };
+        });
+        setSummaries((list) => {
+          const prev = list.find((x) => x.id === id);
+          return [{ ...prev, id, title: prev?.title ?? titleOf(prompt), updated_at: now }, ...list.filter((x) => x.id !== id)];
+        });
+        setCurrentId(id);
+      }
       running.current.add(id);
       bump((n) => n + 1);
       const finish = () => {
@@ -162,17 +177,65 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       // Writing to an archived task brings it back to the list.
       if (summariesRef.current.find((x) => x.id === id)?.archived) await update(id, { archived: false }).catch(() => {});
       try {
-        await agentApi.send({ session: id, prompt, images, model, effort, lang }, (e) => {
+        await agentApi.send({ session: id, prompt, images, model: useModel, effort: useEffort, lang }, (e) => {
+          if (accountKeyRef.current !== scope) return;
           patchLast(id, (t) => applyEvent(t, e));
           if (e.type === 'done' || e.type === 'stopped' || e.type === 'failed') finish();
         });
       } catch (e) {
-        patchLast(id, (t) => applyEvent(t, { type: 'failed', kind: 'other', message: errorText(e, '') }));
+        if (accountKeyRef.current !== scope) {
+          running.current.delete(id);
+          return;
+        }
+        const code = errorCode(e);
+        if (code === 'STEP_UP_REQUIRED') {
+          // Pause without failing or losing the user's prompt so TaskView can open the Step-Up dialog and retry.
+          running.current.delete(id);
+          bump((n) => n + 1);
+          setPendingStepUp({ sessionId: id, prompt, images, model: useModel, effort: useEffort, accountKey: scope });
+          return;
+        }
+        const kind = code === 'STEP_UP_TOTP_NOT_ENABLED' ? 'auth' : 'other';
+        patchLast(id, (t) => applyEvent(t, { type: 'failed', kind, message: errorText(e, '') }));
         finish();
       }
     },
-    [currentId, model, effort, lang, update],
+    [lang, update],
   );
+
+  const send = useCallback(
+    async (prompt: string, images: Attachment[]) => {
+      const id = currentId ?? crypto.randomUUID();
+      await dispatchSend(id, prompt, images, model, effort, false);
+    },
+    [currentId, dispatchSend, model, effort],
+  );
+
+  const retryStepUp = useCallback(async () => {
+    const req = pendingStepUp;
+    setPendingStepUp(null);
+    if (!req || req.accountKey !== accountKeyRef.current) return;
+    await dispatchSend(req.sessionId, req.prompt, req.images, req.model, req.effort, true);
+  }, [pendingStepUp, dispatchSend]);
+
+  const cancelStepUp = useCallback(() => {
+    const req = pendingStepUp;
+    setPendingStepUp(null);
+    if (!req || req.accountKey !== accountKeyRef.current) return;
+    // Restore unsent draft and pop the unsubmitted running turn so nothing is lost.
+    setDrafts((m) => ({ ...m, [req.sessionId]: { text: req.prompt, images: req.images } }));
+    setOpen((o) => {
+      const s = o[req.sessionId];
+      if (!s || s.turns.length === 0) return o;
+      const turns = s.turns.slice(0, -1);
+      if (turns.length === 0) {
+        const next = { ...o };
+        delete next[req.sessionId];
+        return next;
+      }
+      return { ...o, [req.sessionId]: { ...s, turns } };
+    });
+  }, [pendingStepUp]);
 
   const stop = useCallback(() => {
     if (currentId) agentApi.stop(currentId).catch(() => {});
@@ -218,6 +281,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     stop,
     answer,
     remove,
+    pendingStepUp,
+    retryStepUp,
+    cancelStepUp,
   };
 }
 

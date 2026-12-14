@@ -16,13 +16,24 @@ type DdzEvent =
  * mid-deal keeps the seat online. `onSettled` fires once per settled deal, for
  * a balance refetch.
  */
-export function useDdz(uid: number | null, wanted: boolean, onError: (message: string) => void, onSettled: () => void) {
+export function useDdz(
+  accountKey: string | number | null,
+  wanted: boolean,
+  onError: (message: string) => void,
+  onSettled: () => void,
+) {
   const [table, setTable] = useState<Table | null>(null);
   const [conn, setConn] = useState<DdzConn>('idle');
-  const live = !!uid && (wanted || table !== null);
+  const live = accountKey != null && (wanted || table !== null);
   const handlers = useRef({ onError, onSettled });
   handlers.current = { onError, onSettled };
   const settled = useRef('');
+
+  useEffect(() => {
+    settled.current = '';
+    setTable(null);
+    setConn('idle');
+  }, [accountKey]);
 
   useEffect(() => {
     if (!live) return;
@@ -79,7 +90,7 @@ export function useDdz(uid: number | null, wanted: boolean, onError: (message: s
       setConn('idle');
       setTable(null);
     };
-  }, [live, uid]);
+  }, [live, accountKey]);
 
   const send = useCallback((a: Action) => {
     invoke('ddz_send', { action: a }).catch((err) => handlers.current.onError(errorText(err, '')));

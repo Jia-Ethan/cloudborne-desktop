@@ -11,17 +11,17 @@ const FIRST_READ_MS = 3000;
  * moves between pages or comes back to the window. Unread popup ones collect
  * in `popup` once per sign-in; dismissing it marks that batch read.
  */
-export function useAnnouncements(uid: number | null) {
+export function useAnnouncements(accountKey: string | number | null) {
   const [items, setItems] = useState<Announcement[]>([]);
   const [popup, setPopup] = useState<Announcement[]>([]);
-  // One per account; a reply for an earlier account finds it replaced and is dropped.
-  const acct = useRef({ uid, started: false, at: 0, shown: new Set<number>() });
+  // One per station+account; a reply for an earlier account or station finds it replaced and is dropped.
+  const acct = useRef({ accountKey, started: false, at: 0, shown: new Set<number>() });
   const latest = useRef({ items, popup });
   latest.current = { items, popup };
 
   const load = useCallback(async (force = false) => {
     const a = acct.current;
-    if (a.uid == null) return;
+    if (a.accountKey == null) return;
     const now = Date.now();
     if (!force && (!a.started || now - a.at < THROTTLE_MS)) return;
     a.started = true;
@@ -41,10 +41,10 @@ export function useAnnouncements(uid: number | null) {
   }, []);
 
   useEffect(() => {
-    acct.current = { uid, started: false, at: 0, shown: new Set() };
+    acct.current = { accountKey, started: false, at: 0, shown: new Set() };
     setItems([]);
     setPopup([]);
-    if (uid == null) return;
+    if (accountKey == null) return;
     const first = setTimeout(() => load(true), FIRST_READ_MS);
     const again = () => document.visibilityState === 'visible' && load();
     window.addEventListener('focus', again);
@@ -54,7 +54,7 @@ export function useAnnouncements(uid: number | null) {
       window.removeEventListener('focus', again);
       document.removeEventListener('visibilitychange', again);
     };
-  }, [uid, load]);
+  }, [accountKey, load]);
 
   const markRead = useCallback(async (id: number) => {
     const a = acct.current;

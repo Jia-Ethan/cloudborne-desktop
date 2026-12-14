@@ -56,9 +56,25 @@ export function money(n: number): string {
   if (!Number.isFinite(n) || n === 0) return '$0';
   const sign = n < 0 ? '-' : '';
   const abs = Math.abs(n);
+  if (abs < 0.0001) return sign ? '>-$0.0001' : '<$0.0001';
   if (abs < 0.01) return `${sign}$${abs.toFixed(4)}`;
   if (abs < 1) return `${sign}$${abs.toFixed(3)}`;
   return `${sign}$${abs.toFixed(2)}`;
+}
+
+/**
+ * Exact integer-cent ceiling fee calculation so floating-point products like
+ * 14 * 1% or 185 * 0.6% never drift upward by an extra cent.
+ */
+export function computeRechargeFee(amountCny: number, feeRatePercent: number): number {
+  if (!Number.isFinite(amountCny) || !Number.isFinite(feeRatePercent) || amountCny <= 0 || feeRatePercent <= 0) {
+    return 0;
+  }
+  const amountCents = BigInt(Math.round(amountCny * 100));
+  // Scale percentage (e.g. 0.6%, 1.5%, 1%) by 10,000 -> micro-percent; divide by 1,000,000 with exact integer ceiling.
+  const rateMicro = BigInt(Math.round(feeRatePercent * 10_000));
+  const feeCents = (amountCents * rateMicro + 999_999n) / 1_000_000n;
+  return Number(feeCents) / 100;
 }
 
 /** Fixed 2-decimal USD amount with clean negative sign placement. */

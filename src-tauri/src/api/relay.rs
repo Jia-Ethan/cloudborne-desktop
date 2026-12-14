@@ -5,12 +5,24 @@ use serde_json::{json, Value};
 
 impl Client {
     pub async fn service_status_v2(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http
-                .get(self.url("/api/v1/channel-monitor-v2/public-status"))
-                .bearer_auth(access),
-        )
-        .await
+        let resp = self
+            .http
+            .get(self.url("/api/v1/channel-monitor-v2/public-status"))
+            .bearer_auth(access)
+            .send()
+            .await
+            .map_err(|e| Error::Network(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(Error::Coded {
+                code: "NOT_FOUND".into(),
+                message: "HTTP 404 Not Found".into(),
+            });
+        }
+        match Self::read_response(resp, false).await {
+            Err(super::RawErr::Unauth401(_)) => Err(Error::Unauthorized),
+            Err(super::RawErr::Other(e)) => Err(e),
+            Ok(v) => Ok(v),
+        }
     }
 
     pub async fn membership_info(&self, access: &str) -> Result<Value> {
@@ -447,5 +459,23 @@ mod tests {
         assert_eq!(body(&calls[8]), payload);
         assert_eq!(body(&calls[11]), json!({"daily_spend_alert_threshold":null}));
         assert_eq!(body(&calls[12]), json!({"code":"000123"}));
+    }
+
+    #[tokio::test]
+    async fn service_status_v2_marks_only_http_404_as_not_found() {
+        let (origin, _) = serve(vec![
+            ("404 Not Found", r#"{"code":404,"message":"找不到页面"}"#.into()),
+            ("400 Bad Request", r#"{"code":400,"message":"model not found"}"#.into()),
+        ])
+        .await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        match c.service_status_v2("mock").await.unwrap_err() {
+            Error::Coded { code, .. } => assert_eq!(code, "NOT_FOUND"),
+            other => panic!("expected NOT_FOUND coded error, got {other:?}"),
+        }
+        match c.service_status_v2("mock").await.unwrap_err() {
+            Error::Api(msg) => assert!(msg.contains("model not found")),
+            other => panic!("expected Api error for 400, got {other:?}"),
+        }
     }
 }

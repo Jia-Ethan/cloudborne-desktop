@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { UserMembershipInfo } from '../api';
 import { dollars } from '../format';
 import { useI18n } from '../i18n';
@@ -30,7 +30,7 @@ export function MemberDailyWelcomeBanner({
 }) {
   const { t, lang } = useI18n();
   const zh = lang === 'zh-CN';
-  const today = useMemo(() => ymd(new Date()), []);
+  const today = ymd(new Date());
   const storageKey = dismissKey(scopeKey, today);
   const [dismissed, setDismissed] = useState(() => {
     try {
@@ -40,6 +40,26 @@ export function MemberDailyWelcomeBanner({
     }
   });
   const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
+    try {
+      setDismissed(localStorage.getItem(storageKey) === '1');
+    } catch {
+      setDismissed(false);
+    }
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [storageKey]);
 
   if (suppress || dismissed || !isMembershipActive(membership)) return null;
   const code = normalizeTierCode(membership.current_tier.code);
@@ -56,7 +76,10 @@ export function MemberDailyWelcomeBanner({
     } catch {
       /* ignore */
     }
-    setTimeout(() => setDismissed(true), 280);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setDismissed(true);
+    }, 280);
   }
 
   return (

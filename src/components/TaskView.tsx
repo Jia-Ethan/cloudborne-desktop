@@ -4,6 +4,7 @@ import type { Agent } from '../useAgent';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
 import { Icon } from './Icon';
+import { TotpStepUpDialog } from './TotpStepUpDialog';
 
 const CASES: MessageKey[] = ['agent.case1', 'agent.case2', 'agent.case3'];
 
@@ -11,6 +12,10 @@ const CASES: MessageKey[] = ['agent.case1', 'agent.case2', 'agent.case3'];
 export function TaskView({ agent, onSignIn }: { agent: Agent; onSignIn: () => void }) {
   const { t } = useI18n();
   const session = agent.current;
+
+  const stepUpModal = agent.pendingStepUp && (
+    <TotpStepUpDialog onClose={agent.cancelStepUp} onVerified={agent.retryStepUp} />
+  );
 
   if (!session || session.turns.length === 0) {
     return (
@@ -35,6 +40,7 @@ export function TaskView({ agent, onSignIn }: { agent: Agent; onSignIn: () => vo
             )}
           </div>
         </div>
+        {stepUpModal}
       </div>
     );
   }
@@ -45,6 +51,7 @@ export function TaskView({ agent, onSignIn }: { agent: Agent; onSignIn: () => vo
       <div className="composer-dock">
         <Composer agent={agent} continuing />
       </div>
+      {stepUpModal}
     </div>
   );
 }

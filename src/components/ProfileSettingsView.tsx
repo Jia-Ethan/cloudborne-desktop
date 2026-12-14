@@ -89,6 +89,7 @@ export function ProfileSettingsView({
   const [whEditing, setWhEditing] = useState<UserAlertWebhook | 'new' | null>(null);
   const [surgeInput, setSurgeInput] = useState('');
   const [surgeBusy, setSurgeBusy] = useState(false);
+  const [surgeError, setSurgeError] = useState('');
 
   // Tool config backups
   const [backups, setBackups] = useState<ToolBackupsInfo | null>(null);
@@ -199,15 +200,28 @@ export function ProfileSettingsView({
   }
 
   async function saveSurgeThreshold() {
+    const trimmed = surgeInput.trim();
+    let parsed: number | null = null;
+    if (trimmed !== '') {
+      if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
+        setSurgeError(t('common.genericError'));
+        return;
+      }
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) {
+        setSurgeError(t('common.genericError'));
+        return;
+      }
+      parsed = n;
+    }
+    setSurgeError('');
     setSurgeBusy(true);
     try {
-      const trimmed = surgeInput.trim();
-      const val = trimmed ? Number(trimmed) : null;
-      await api.alertSettingsUpdate(val !== null && Number.isFinite(val) && val > 0 ? val : null);
+      await api.alertSettingsUpdate(parsed);
       await loadAlerts();
       onToast(t('profile.surgeSaved'));
     } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
+      setSurgeError(errorText(e, t('common.genericError')));
     } finally {
       setSurgeBusy(false);
     }
@@ -507,20 +521,26 @@ export function ProfileSettingsView({
           )}
 
           {(perks.daily_spend_alert_enabled || whState?.daily_spend_alert_enabled) && (
-            <div className="flex flex-wrap items-end gap-2 border-t border-line pt-3">
-              <label className="form-row w-56">
-                <span>{t('profile.surgeTitle')}</span>
-                <input
-                  className="field tabular-nums"
-                  inputMode="decimal"
-                  value={surgeInput}
-                  placeholder={t('profile.surgePlaceholder')}
-                  onChange={(e) => setSurgeInput(e.target.value.replace(/[^\d.]/g, ''))}
-                />
-              </label>
-              <button className="btn btn-quiet h-9" disabled={surgeBusy} onClick={saveSurgeThreshold}>
-                {surgeBusy ? t('common.wait') : t('keys.save')}
-              </button>
+            <div className="space-y-1.5 border-t border-line pt-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="form-row w-56">
+                  <span>{t('profile.surgeTitle')}</span>
+                  <input
+                    className="field tabular-nums"
+                    inputMode="decimal"
+                    value={surgeInput}
+                    placeholder={t('profile.surgePlaceholder')}
+                    onChange={(e) => {
+                      setSurgeInput(e.target.value.replace(/[^\d.]/g, ''));
+                      setSurgeError('');
+                    }}
+                  />
+                </label>
+                <button className="btn btn-quiet h-9" disabled={surgeBusy} onClick={saveSurgeThreshold}>
+                  {surgeBusy ? t('common.wait') : t('keys.save')}
+                </button>
+              </div>
+              {surgeError && <p className="text-xs text-[#c2410c]">{surgeError}</p>}
             </div>
           )}
         </section>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   api,
+  errorCode,
   errorText,
   type Monitor,
   type PublicSettings,
@@ -74,9 +75,9 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
           setV1Items(null);
           setError('');
         } catch (err) {
-          // Graceful fallback to legacy V1 on older custom relays where V2 returns 404.
-          const msg = errorText(err, '');
-          if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+          // Only fall back to legacy V1 when the relay explicitly returned HTTP 404 (NOT_FOUND)
+          // and is NOT configured as a V2-privacy station. Never match arbitrary error text.
+          if (errorCode(err) === 'NOT_FOUND' && publicSettings?.channel_monitor_mode !== 'v2') {
             const r = await api.serviceStatus();
             if (!alive.current) return;
             setMode('v1');
@@ -93,7 +94,7 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
     } finally {
       if (alive.current) setBusy(false);
     }
-  }, [preferV1, t]);
+  }, [preferV1, publicSettings?.channel_monitor_mode, t]);
 
   useEffect(() => {
     alive.current = true;

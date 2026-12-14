@@ -1443,11 +1443,17 @@ async fn agent_owner(s: &StationSession) -> Result<agent::store::Owner> {
 }
 
 #[tauri::command]
-pub async fn agent_session(s: State<'_, Session>, id: String) -> Result<agent::StoredSession> {
+pub async fn agent_session(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    id: String,
+) -> Result<agent::StoredSession> {
     let s = &*s.current().await;
     let owner = agent_owner(s).await?;
     let mut session = agent::store::load_visible(&agent::root(), &id, &owner)?;
-    agent::store::settle_interrupted(&mut session);
+    if !agent::is_running(&runs, &owner, &id).await {
+        agent::store::settle_interrupted(&mut session);
+    }
     Ok(session)
 }
 

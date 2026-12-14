@@ -26,10 +26,15 @@ export function KeyForm({
   onSaved: (k: ApiKey) => void;
 }) {
   const { t } = useI18n();
+  const requestedGroupMissing =
+    !editing && initialGroupId != null && !groups.some((g) => g.id === initialGroupId);
   const [f, setF] = useState<Form>(() => {
     if (editing) return formOf(editing);
-    const preferred = initialGroupId && groups.some((g) => g.id === initialGroupId) ? initialGroupId : groups[0]?.id ?? null;
-    return { ...emptyForm(), groupId: preferred };
+    if (initialGroupId != null) {
+      const matched = groups.some((g) => g.id === initialGroupId);
+      return { ...emptyForm(), groupId: matched ? initialGroupId : null };
+    }
+    return { ...emptyForm(), groupId: groups[0]?.id ?? null };
   });
   const [more, setMore] = useState(() => !!editing && (editing.quota > 0 || editing.rate_limit_5h + editing.rate_limit_1d + editing.rate_limit_7d > 0 || !!editing.ip_whitelist?.length || !!editing.ip_blacklist?.length));
   const [busy, setBusy] = useState(false);
@@ -83,6 +88,9 @@ export function KeyForm({
 
         <div className="form-row">
           <span>{t('keys.group')}</span>
+          {requestedGroupMissing && f.groupId === null && (
+            <p className="text-[12.5px] text-warn">{t('tool.pickGroup')}</p>
+          )}
           {groups.length === 0 ? (
             <p className="text-[13px] text-ink-3">{t('keys.noGroups')}</p>
           ) : (

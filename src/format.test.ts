@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cny, compact, dollars, money, percent, signedDollars } from './format';
+import { cny, compact, computeRechargeFee, dollars, money, percent, signedDollars } from './format';
 
 describe('format', () => {
   it('preserves trailing integer zeros in compact()', () => {
@@ -30,6 +30,8 @@ describe('format', () => {
 
   it('formats positive and negative USD amounts cleanly', () => {
     expect(money(0)).toBe('$0');
+    expect(money(0.00001)).toBe('<$0.0001');
+    expect(money(-0.00001)).toBe('>-$0.0001');
     expect(money(0.00042)).toBe('$0.0004');
     expect(money(0.5)).toBe('$0.500');
     expect(money(12.3456)).toBe('$12.35');
@@ -45,5 +47,14 @@ describe('format', () => {
     expect(cny(12.5, true)).toBe('¥12.5');
     expect(percent(0.948)).toBe('94.8%');
     expect(percent(null)).toBe('—');
+  });
+
+  it('computes recharge fees in exact integer cents without float ceiling drift', () => {
+    expect(computeRechargeFee(14, 1)).toBe(0.14);
+    expect(computeRechargeFee(185, 0.6)).toBe(1.11);
+    expect(computeRechargeFee(74, 1.5)).toBe(1.11);
+    expect(computeRechargeFee(100, 0)).toBe(0);
+    expect(computeRechargeFee(100, 0.33)).toBe(0.33);
+    expect(computeRechargeFee(1, 0.6)).toBe(0.01);
   });
 });

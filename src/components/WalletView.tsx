@@ -10,9 +10,14 @@ import {
   type User,
   type UserMembershipInfo,
 } from '../api';
-import { cny, dollars } from '../format';
+import { cny, computeRechargeFee, dollars } from '../format';
 import { useI18n } from '../i18n';
-import { getEffectiveMemberIdentity, getTierDisplayName, normalizeTierCode, projectMembershipAfterRecharge } from '../membership';
+import {
+  getEffectiveMemberIdentity,
+  getTierDisplayName,
+  normalizeTierCode,
+  projectMembershipAfterRecharge,
+} from '../membership';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 import { MemberSeal } from './MemberSeal';
@@ -24,6 +29,8 @@ export type WalletTab = 'recharge' | 'redeem' | 'orders';
 const PRESET_AMOUNTS = [100, 500, 1000, 2000, 5000, 10000];
 const PREFERRED_DEFAULT_AMOUNT = 500;
 const ORDERS_PAGE_SIZE = 15;
+const REFUND_SCAN_PAGE_SIZE = 100;
+const REFUND_SCAN_MAX_PAGES = 10;
 
 const REFUND_FILTER_STATUSES = new Set([
   'REFUND_REQUESTED',
@@ -50,7 +57,7 @@ export function WalletView({
   publicSettings: PublicSettings | null;
   initialTab?: WalletTab | null;
   onInitialTabConsumed?: () => void;
-  onBalanceChanged: () => void;
+  onBalanceChanged: () => Promise<void> | void;
   onSwitchToGlobal?: () => void;
   onOpenMembership: () => void;
   onToast: (msg: string) => void;
@@ -106,9 +113,7 @@ export function WalletView({
             isZh={isZh}
             onSwitchToGlobal={onSwitchToGlobal}
             onOpenMembership={onOpenMembership}
-            onPaid={() => {
-              onBalanceChanged();
-            }}
+            onPaid={onBalanceChanged}
             onViewOrders={() => setTab('orders')}
             onToast={onToast}
           />
@@ -119,7 +124,7 @@ export function WalletView({
             balance={user.balance}
             embedded
             hideTransfer={isCnMirror || isPartnerManaged}
-            onRedeemed={onBalanceChanged}
+            onRedeemed={() => void onBalanceChanged()}
             onToast={onToast}
           />
         )}
@@ -156,7 +161,7 @@ function RechargePane({
   isZh: boolean;
   onSwitchToGlobal?: () => void;
   onOpenMembership: () => void;
-  onPaid: () => void;
+  onPaid: () => Promise<void> | void;
   onViewOrders: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -168,11 +173,15 @@ function RechargePane({
   const [selectedMethod, setSelectedMethod] = useState('alipay');
   const [submitting, setSubmitting] = useState(false);
 
-  // Active pending order flow
+  // Active pending order flow with generation & in-flight guards (prevents stale responses clobbering newer orders)
   const [pendingOrder, setPendingOrder] = useState<CreateOrderResult | null>(null);
+  const [pendingStatus, setPendingStatus] = useState<string>('PENDING');
   const [orderDone, setOrderDone] = useState<{ amount: number; credited: number } | null>(null);
   const [verifying, setVerifying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const orderGenRef = useRef(0);
+  const verifyInFlightRef = useRef(false);
   const pulseKeyRef = useRef(0);
   const prevUpgradeTierRef = useRef('');
 
@@ -231,7 +240,7 @@ function RechargePane({
 
   const multiplier = checkout?.balance_recharge_multiplier && checkout.balance_recharge_multiplier > 0 ? checkout.balance_recharge_multiplier : 1;
   const feeRate = selectedLimit?.fee_rate ?? checkout?.recharge_fee_rate ?? 0;
-  const feeAmount = feeRate > 0 && parsedAmount > 0 ? Math.ceil(((parsedAmount * feeRate) / 100) * 100) / 100 : 0;
+  const feeAmount = computeRechargeFee(parsedAmount, feeRate);
   const totalPay = parsedAmount > 0 ? Math.round((parsedAmount + feeAmount) * 100) / 100 : 0;
   const creditedUsd = Math.round(parsedAmount * multiplier * 100) / 100;
   const projectedBalance = Math.round((user.balance + creditedUsd) * 100) / 100;
@@ -297,25 +306,41 @@ function RechargePane({
 
   const verifyActiveOrder = useCallback(
     async (silent = false) => {
-      if (!pendingOrder) return;
+      if (!pendingOrder || verifyInFlightRef.current) return;
+      const myGen = orderGenRef.current;
+      const targetOrder = pendingOrder;
+      verifyInFlightRef.current = true;
       if (!silent) setVerifying(true);
       try {
-        const order = pendingOrder.out_trade_no
-          ? await api.paymentOrderVerify(pendingOrder.out_trade_no)
-          : await api.paymentOrderGet(pendingOrder.order_id);
-        if (order.status === 'COMPLETED' || order.status === 'PAID') {
-          setOrderDone({ amount: pendingOrder.pay_amount, credited: Math.round(pendingOrder.amount * multiplier * 100) / 100 });
+        const order = targetOrder.out_trade_no
+          ? await api.paymentOrderVerify(targetOrder.out_trade_no)
+          : await api.paymentOrderGet(targetOrder.order_id);
+        if (orderGenRef.current !== myGen) return;
+
+        if (order.status === 'COMPLETED') {
+          orderGenRef.current += 1;
+          await onPaid();
+          const finalPay = order.pay_amount > 0 ? order.pay_amount : targetOrder.pay_amount;
+          const finalCredit =
+            order.amount > 0 ? Math.round(order.amount * multiplier * 100) / 100 : Math.round(targetOrder.amount * multiplier * 100) / 100;
+          setOrderDone({ amount: finalPay, credited: finalCredit });
           setPendingOrder(null);
-          onPaid();
+          setPendingStatus('PENDING');
           onToast(t('pay.completedTitle'));
+        } else if (order.status === 'PAID' || order.status === 'RECHARGING') {
+          // Paid at Alipay but balance credit is still settling; keep polling until COMPLETED.
+          setPendingStatus(order.status);
         } else if (order.status === 'CANCELLED' || order.status === 'EXPIRED' || order.status === 'FAILED') {
+          orderGenRef.current += 1;
           setPendingOrder(null);
+          setPendingStatus('PENDING');
           onToast(t(`orders.status.${order.status}` as Parameters<typeof t>[0]));
         }
       } catch (e) {
-        if (!silent) onToast(errorText(e, t('common.genericError')));
+        if (orderGenRef.current === myGen && !silent) onToast(errorText(e, t('common.genericError')));
       } finally {
-        if (!silent) setVerifying(false);
+        verifyInFlightRef.current = false;
+        if (orderGenRef.current === myGen && !silent) setVerifying(false);
       }
     },
     [pendingOrder, multiplier, onPaid, onToast, t],
@@ -326,9 +351,9 @@ function RechargePane({
     if (!pendingOrder) return;
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
     const poll = setInterval(() => {
-      verifyActiveOrder(true);
+      void verifyActiveOrder(true);
     }, 3000);
-    const onFocus = () => verifyActiveOrder(true);
+    const onFocus = () => void verifyActiveOrder(true);
     window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(tick);
@@ -350,7 +375,10 @@ function RechargePane({
         return_url: origin ? `${origin.replace(/\/+$/, '')}/payment/result` : '',
         is_mobile: false,
       });
+      orderGenRef.current += 1;
+      verifyInFlightRef.current = false;
       setPendingOrder(result);
+      setPendingStatus('PENDING');
       setOrderDone(null);
       if (result.pay_url) {
         await openUrl(result.pay_url).catch(() => {});
@@ -363,13 +391,21 @@ function RechargePane({
   }
 
   async function cancelPending() {
-    if (!pendingOrder) return;
+    if (!pendingOrder || cancelling) return;
+    const myGen = orderGenRef.current;
+    const targetId = pendingOrder.order_id;
+    setCancelling(true);
     try {
-      await api.paymentOrderCancel(pendingOrder.order_id);
+      await api.paymentOrderCancel(targetId);
+      if (orderGenRef.current !== myGen) return;
+      orderGenRef.current += 1;
       setPendingOrder(null);
+      setPendingStatus('PENDING');
       onToast(t('orders.cancelled'));
     } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
+      if (orderGenRef.current === myGen) onToast(errorText(e, t('common.genericError')));
+    } finally {
+      setCancelling(false);
     }
   }
 
@@ -424,16 +460,25 @@ function RechargePane({
     const remainSec = Math.max(0, Math.floor((Date.parse(pendingOrder.expires_at) - nowMs) / 1000));
     const mm = String(Math.floor(remainSec / 60)).padStart(2, '0');
     const ss = String(remainSec % 60).padStart(2, '0');
+    const crediting = pendingStatus === 'PAID' || pendingStatus === 'RECHARGING';
     return (
       <section className="card settings-section rise mx-auto max-w-xl" style={{ '--i': 1 } as CSSProperties}>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-[17px] font-semibold">{t('pay.waitingTitle')}</h2>
+            <h2 className="text-[17px] font-semibold">
+              {crediting ? t('orders.status.RECHARGING') : t('pay.waitingTitle')}
+            </h2>
             <p className="mt-1 text-[13px] text-ink-2">{t('pay.waitingDesc')}</p>
           </div>
-          <span className="rounded-full bg-warn/15 px-2.5 py-1 text-xs font-semibold tabular-nums text-warn">
-            {t('pay.expiresIn', { time: `${mm}:${ss}` })}
-          </span>
+          {crediting ? (
+            <span className="rounded-full bg-ok/15 px-2.5 py-1 text-xs font-semibold text-ok">
+              {t(`orders.status.${pendingStatus}` as Parameters<typeof t>[0])}
+            </span>
+          ) : (
+            <span className="rounded-full bg-warn/15 px-2.5 py-1 text-xs font-semibold tabular-nums text-warn">
+              {t('pay.expiresIn', { time: `${mm}:${ss}` })}
+            </span>
+          )}
         </div>
 
         <div className="grid gap-2 rounded-xl border border-line bg-field p-3.5 text-[13px] tabular-nums">
@@ -450,18 +495,20 @@ function RechargePane({
         </div>
 
         <div className="flex flex-wrap gap-2">
-          {pendingOrder.pay_url && (
+          {!crediting && pendingOrder.pay_url && (
             <button className="btn btn-primary" onClick={() => openUrl(pendingOrder.pay_url!).catch(() => {})}>
               <Icon name="externalLink" className="size-4" />
               {t('pay.reopenBrowser')}
             </button>
           )}
-          <button className="btn btn-quiet" disabled={verifying} onClick={() => verifyActiveOrder(false)}>
+          <button className="btn btn-quiet" disabled={verifying} onClick={() => void verifyActiveOrder(false)}>
             {verifying ? t('common.wait') : t('pay.verifyNow')}
           </button>
-          <button className="btn text-ink-3 ml-auto" onClick={cancelPending}>
-            {t('pay.cancelOrder')}
-          </button>
+          {!crediting && (
+            <button className="btn text-ink-3 ml-auto" disabled={cancelling} onClick={() => void cancelPending()}>
+              {cancelling ? t('common.wait') : t('pay.cancelOrder')}
+            </button>
+          )}
         </div>
       </section>
     );
@@ -640,10 +687,17 @@ function RechargePane({
   );
 }
 
-function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => void; onToast: (msg: string) => void }) {
+function OrdersPane({
+  onBalanceChanged,
+  onToast,
+}: {
+  onBalanceChanged: () => Promise<void> | void;
+  onToast: (msg: string) => void;
+}) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<'all' | 'completed' | 'pending' | 'refund'>('all');
   const [orders, setOrders] = useState<PaymentOrder[] | null>(null);
+  const [refundAll, setRefundAll] = useState<PaymentOrder[] | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -652,30 +706,70 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
   const [refundTarget, setRefundTarget] = useState<PaymentOrder | null>(null);
   const [refundReason, setRefundReason] = useState('');
   const [refundBusy, setRefundBusy] = useState(false);
+  const listGenRef = useRef(0);
 
   const load = useCallback(
     async (p: number) => {
+      const g = ++listGenRef.current;
       setLoading(true);
       try {
-        const statusParam = filter === 'completed' ? 'COMPLETED' : filter === 'pending' ? 'PENDING' : undefined;
-        const res = await api.paymentOrdersList(p, ORDERS_PAGE_SIZE, statusParam);
-        const filtered = filter === 'refund' ? res.items.filter((x) => REFUND_FILTER_STATUSES.has(x.status)) : res.items;
-        setOrders(filtered);
-        setTotal(filter === 'refund' ? filtered.length : res.total);
-        setPage(p);
-        setError('');
+        if (filter === 'refund') {
+          // Relay accepts only a single status query; walk all pages (up to 1,000 orders)
+          // so refund orders beyond the first page are never dropped.
+          const collected: PaymentOrder[] = [];
+          const seen = new Set<number>();
+          for (let scanPage = 1; scanPage <= REFUND_SCAN_MAX_PAGES; scanPage++) {
+            const res = await api.paymentOrdersList(scanPage, REFUND_SCAN_PAGE_SIZE);
+            if (g !== listGenRef.current) return;
+            for (const item of res.items ?? []) {
+              if (!seen.has(item.id) && REFUND_FILTER_STATUSES.has(item.status)) {
+                seen.add(item.id);
+                collected.push(item);
+              }
+            }
+            if (!res.items || res.items.length < REFUND_SCAN_PAGE_SIZE || scanPage * REFUND_SCAN_PAGE_SIZE >= res.total) {
+              break;
+            }
+          }
+          if (g !== listGenRef.current) return;
+          setRefundAll(collected);
+          const start = (p - 1) * ORDERS_PAGE_SIZE;
+          setOrders(collected.slice(start, start + ORDERS_PAGE_SIZE));
+          setTotal(collected.length);
+          setPage(p);
+          setError('');
+        } else {
+          setRefundAll(null);
+          const statusParam = filter === 'completed' ? 'COMPLETED' : filter === 'pending' ? 'PENDING' : undefined;
+          const res = await api.paymentOrdersList(p, ORDERS_PAGE_SIZE, statusParam);
+          if (g !== listGenRef.current) return;
+          setOrders(res.items ?? []);
+          setTotal(res.total);
+          setPage(p);
+          setError('');
+        }
       } catch (e) {
-        setError(errorText(e, t('common.genericError')));
+        if (g === listGenRef.current) setError(errorText(e, t('common.genericError')));
       } finally {
-        setLoading(false);
+        if (g === listGenRef.current) setLoading(false);
       }
     },
     [filter, t],
   );
 
   useEffect(() => {
-    load(1);
+    void load(1);
   }, [load]);
+
+  function goPage(nextPage: number) {
+    if (filter === 'refund' && refundAll) {
+      const start = (nextPage - 1) * ORDERS_PAGE_SIZE;
+      setOrders(refundAll.slice(start, start + ORDERS_PAGE_SIZE));
+      setPage(nextPage);
+      return;
+    }
+    void load(nextPage);
+  }
 
   useEffect(() => {
     api
@@ -688,7 +782,7 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
     try {
       await api.paymentOrderCancel(id);
       onToast(t('orders.cancelled'));
-      load(page);
+      void load(page);
     } catch (e) {
       onToast(errorText(e, t('common.genericError')));
     }
@@ -697,11 +791,13 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
   async function verifyOrder(o: PaymentOrder) {
     try {
       const updated = o.out_trade_no ? await api.paymentOrderVerify(o.out_trade_no) : await api.paymentOrderGet(o.id);
-      if (updated.status === 'COMPLETED' || updated.status === 'PAID') {
-        onBalanceChanged();
+      if (updated.status === 'COMPLETED') {
+        await onBalanceChanged();
         onToast(t('pay.completedTitle'));
+      } else if (updated.status === 'PAID' || updated.status === 'RECHARGING') {
+        onToast(t('orders.status.RECHARGING'));
       }
-      load(page);
+      void load(page);
     } catch (e) {
       onToast(errorText(e, t('common.genericError')));
     }
@@ -715,7 +811,7 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
       onToast(t('orders.refundSubmitted'));
       setRefundTarget(null);
       setRefundReason('');
-      load(page);
+      void load(page);
     } catch (e) {
       onToast(errorText(e, t('common.genericError')));
     } finally {
@@ -739,7 +835,7 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
             </button>
           ))}
         </div>
-        <button className="usage-refresh" disabled={loading} onClick={() => load(page)} aria-label={t('usage.refresh')}>
+        <button className="usage-refresh" disabled={loading} onClick={() => void load(page)} aria-label={t('usage.refresh')}>
           <Icon name="refresh" className={`size-[15px] ${loading ? 'animate-spin' : ''}`} />
         </button>
       </div>
@@ -774,14 +870,16 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
                     <b>{cny(o.pay_amount)}</b>
                     <span className="text-[11px] text-ink-3">{dollars(o.amount)}</span>
                   </div>
-                  {o.status === 'PENDING' && (
+                  {(o.status === 'PENDING' || o.status === 'PAID' || o.status === 'RECHARGING') && (
                     <>
-                      <button className="btn btn-quiet h-7 px-2 text-xs" onClick={() => verifyOrder(o)}>
+                      <button className="btn btn-quiet h-7 px-2 text-xs" onClick={() => void verifyOrder(o)}>
                         {t('pay.verifyNow')}
                       </button>
-                      <button className="btn text-ink-3 h-7 px-2 text-xs" onClick={() => cancelOrder(o.id)}>
-                        {t('pay.cancelOrder')}
-                      </button>
+                      {o.status === 'PENDING' && (
+                        <button className="btn text-ink-3 h-7 px-2 text-xs" onClick={() => void cancelOrder(o.id)}>
+                          {t('pay.cancelOrder')}
+                        </button>
+                      )}
                     </>
                   )}
                   {canRefund && (
@@ -804,7 +902,7 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
 
       {total > ORDERS_PAGE_SIZE && (
         <div className="mt-3 flex items-center justify-end gap-2">
-          <button className="btn btn-quiet h-8 px-3 text-xs" disabled={page <= 1 || loading} onClick={() => load(page - 1)}>
+          <button className="btn btn-quiet h-8 px-3 text-xs" disabled={page <= 1 || loading} onClick={() => goPage(page - 1)}>
             ←
           </button>
           <span className="text-xs text-ink-3 tabular-nums">
@@ -813,7 +911,7 @@ function OrdersPane({ onBalanceChanged, onToast }: { onBalanceChanged: () => voi
           <button
             className="btn btn-quiet h-8 px-3 text-xs"
             disabled={page * ORDERS_PAGE_SIZE >= total || loading}
-            onClick={() => load(page + 1)}
+            onClick={() => goPage(page + 1)}
           >
             →
           </button>

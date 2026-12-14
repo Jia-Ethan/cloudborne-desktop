@@ -50,6 +50,13 @@ describe('membership helpers', () => {
     const p = projectMembershipAfterRecharge(nearly, 0);
     expect(p.basePercent).toBe(99);
     expect(p.willUpgradeTier).toBe(false);
+
+    // 8dp micro-shortfall must remain non-zero (0.01 CNY) whenever willUpgradeTier is false.
+    const subCent = { ...baseMembership, qualified_recharge_total: 499.99999999 };
+    const pSub = projectMembershipAfterRecharge(subCent, 0);
+    expect(pSub.willUpgradeTier).toBe(false);
+    expect(pSub.remainingToNextTier).toBe(0.01);
+    expect(pSub.basePercent).toBe(99);
   });
 
   it('resolves L2 presets, L3 custom seals, and strict L0 perks defaults', () => {

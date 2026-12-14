@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText, type ExportedFile, type UsageMonthlyStatement } from '../api';
 import { compact, money } from '../format';
 import { useI18n } from '../i18n';
@@ -32,23 +32,34 @@ export function MonthlyStatementModal({
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const [month, setMonth] = useState(currentYearMonth);
   const [data, setData] = useState<UsageMonthlyStatement | null>(null);
+  const [loadedMonth, setLoadedMonth] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exported, setExported] = useState<ExportedFile | null>(null);
+  const loadGenRef = useRef(0);
+  const exportGenRef = useRef(0);
 
   const load = useCallback(async () => {
+    const g = ++loadGenRef.current;
+    const reqMonth = month;
     setLoading(true);
     setError('');
     setExported(null);
+    setData(null);
+    setLoadedMonth('');
     try {
-      const res = await api.usageMonthlyStatement(month, tz);
+      const res = await api.usageMonthlyStatement(reqMonth, tz);
+      if (g !== loadGenRef.current) return;
       setData(res);
+      setLoadedMonth(reqMonth);
     } catch (e) {
+      if (g !== loadGenRef.current) return;
       setError(errorText(e, t('common.genericError')));
       setData(null);
+      setLoadedMonth('');
     } finally {
-      setLoading(false);
+      if (g === loadGenRef.current) setLoading(false);
     }
   }, [month, tz, t]);
 
@@ -57,15 +68,19 @@ export function MonthlyStatementModal({
   }, [load]);
 
   async function handleExport() {
+    if (loading || !data || loadedMonth !== month) return;
+    const reqMonth = month;
+    const g = ++exportGenRef.current;
     setExporting(true);
     try {
-      const file = await api.usageMonthlyStatementExport(month, tz);
+      const file = await api.usageMonthlyStatementExport(reqMonth, tz);
+      if (g !== exportGenRef.current || reqMonth !== month) return;
       setExported(file);
       onToast?.(t('usage.statementSaved', { name: file.filename }));
     } catch (e) {
-      onToast?.(errorText(e, t('common.genericError')));
+      if (g === exportGenRef.current) onToast?.(errorText(e, t('common.genericError')));
     } finally {
-      setExporting(false);
+      if (g === exportGenRef.current) setExporting(false);
     }
   }
 
@@ -88,7 +103,7 @@ export function MonthlyStatementModal({
           <button className="btn btn-quiet" onClick={onClose}>
             {t('common.close')}
           </button>
-          <button className="btn btn-primary" disabled={exporting || loading || !data} onClick={handleExport}>
+          <button className="btn btn-primary" disabled={exporting || loading || !data || loadedMonth !== month} onClick={handleExport}>
             <Icon name="download" className="size-4" />
             {exporting ? t('common.wait') : t('usage.statementExportMd')}
           </button>

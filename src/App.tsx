@@ -377,14 +377,25 @@ export function App() {
   const handleSwitchStation = useCallback(
     async (target: 'global' | 'cn') => {
       if (switchingStation) return;
+      // Immediately bump generation & freeze/unmount active business views so no
+      // form from the previous station can submit while Rust swaps stations.
+      gen.current++;
       setSwitchingStation(true);
       try {
         const res = await api.stationSwitch(target);
-        setStation(res.station);
+        const ps = await api.publicSettings().catch(() => null);
+        // Commit station, settings, accounts, and active user together atomically.
+        setStation(ps?.station ?? res.station);
+        if (ps) {
+          setPublicSettings(ps);
+          setAuthCapsReachable(ps.reachable);
+          setRegionBlocked(Boolean(ps.region_blocked));
+          if (ps.reachable) setPasskeyEnabled(ps.passkey_enabled === true);
+        } else {
+          setRegionBlocked(false);
+        }
         setAccounts(res.accounts);
-        setRegionBlocked(false);
-        await loadStationAndSettings();
-        enter(res.user, res.station.id);
+        enter(res.user, (ps?.station ?? res.station).id);
         setToast(t('station.switched', { station: target === 'cn' ? t('station.cn') : t('station.global') }));
       } catch (e) {
         setToast(errorText(e, t('common.genericError')));
@@ -392,7 +403,7 @@ export function App() {
         setSwitchingStation(false);
       }
     },
-    [switchingStation, loadStationAndSettings, enter, t],
+    [switchingStation, enter, t],
   );
 
   /** Rejects on network and relay errors; the caller shows them where the user is looking. */
@@ -525,17 +536,22 @@ export function App() {
   const uid = user?.id;
 
   // Opening chests, redeeming, or completing online top-ups updates balance & membership.
-  const refetchMeAndMembership = useCallback(() => {
-    api.me().then((u) => {
+  const refetchMeAndMembership = useCallback(async () => {
+    const g = gen.current;
+    try {
+      const u = await api.me();
+      if (g !== gen.current) return;
       if (u && u.id === uid) {
         setUser(u);
         loadMembership(u.id, stationKey);
       }
-    }, () => {});
+    } catch {
+      /* ignore transient refresh failure */
+    }
   }, [uid, loadMembership, stationKey]);
 
-  const ddz = useDdz(uid ?? null, view === 'ddz', setToast, refetchMeAndMembership);
-  const ann = useAnnouncements(uid ?? null);
+  const ddz = useDdz(switchingStation ? null : accountScopeKey, view === 'ddz', setToast, refetchMeAndMembership);
+  const ann = useAnnouncements(switchingStation ? null : accountScopeKey);
   const [annOpen, setAnnOpen] = useState(false);
   const { load: loadAnnouncements } = ann;
   // Moving between pages re-reads them, at most every 20 minutes.
@@ -835,6 +851,14 @@ export function App() {
         className={`main-pane ${view === 'ddz' && ddz.table ? 'in-ddz-table' : ''} ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
       >
         <div className="aurora-header" aria-hidden />
+        {switchingStation ? (
+          <div className="main-scroll">
+            <div className="main-column grid gap-3 py-12 text-center">
+              <Icon name="refresh" className="mx-auto size-5 animate-spin text-ink-3" />
+              <p className="text-sm text-ink-2">{t('station.switching')}</p>
+            </div>
+          </div>
+        ) : (
         <Suspense fallback={<ViewFallback />}>
           {view === 'task' ? (
             <TaskView
@@ -924,6 +948,7 @@ export function App() {
               <div className="main-column">
                 {accountScopeKey && (
                   <MemberDailyWelcomeBanner
+                    key={accountScopeKey}
                     membership={membership}
                     scopeKey={accountScopeKey}
                     suppress={Boolean(ddz.table)}
@@ -982,6 +1007,7 @@ export function App() {
             </div>
           )}
         </Suspense>
+        )}
       </main>
 
       {toast && (

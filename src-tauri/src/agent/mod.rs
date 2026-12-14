@@ -79,6 +79,11 @@ pub struct Runs {
 
 pub type SharedRuns = Arc<Runs>;
 
+/// Whether the given owner's session currently has an active turn in flight.
+pub async fn is_running(runs: &Runs, owner: &store::Owner, id: &str) -> bool {
+    runs.turns.lock().await.contains_key(&(owner.clone(), id.to_owned()))
+}
+
 /// `<app data>/agent`, holding the runtime, Codex's home and our sessions.
 pub fn root() -> PathBuf {
     let base = dirs::data_dir().unwrap_or_else(|| tools::home_dir().join(".cloudborne-desktop"));
