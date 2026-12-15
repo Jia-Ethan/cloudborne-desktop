@@ -15,6 +15,7 @@ import {
 } from '../api';
 import { LANGS, useI18n, type Lang } from '../i18n';
 import { getEffectiveUserPerks } from '../membership';
+import { canUseOnlineTopup } from '../paymentAccess';
 import { useTheme, type ThemeMode } from '../theme';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
@@ -251,12 +252,7 @@ export function ProfileSettingsView({
           <div className="rise" style={{ '--i': 0 } as CSSProperties}>
             <MembershipCard
               membership={membership}
-              canRecharge={Boolean(
-                publicSettings?.payment_enabled &&
-                  !publicSettings?.payment_balance_disabled &&
-                  !publicSettings?.balance_synced_from_primary &&
-                  !user.managed_by_partner,
-              )}
+              canRecharge={canUseOnlineTopup(publicSettings, user)}
               onRecharge={onGoRecharge}
               onCreateKeyForGroup={onUseExclusiveGroup}
               onIdentityUpdated={() => {

@@ -39,6 +39,7 @@ import { UsageView } from './components/UsageView';
 import type { WalletTab } from './components/WalletView';
 import { dollars } from './format';
 import { useI18n } from './i18n';
+import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
 import {
   formatMembershipDiscount,
   getEffectiveMemberIdentity,
@@ -247,8 +248,15 @@ export function App() {
     api.accounts().then(setAccounts, () => {});
   }, []);
 
+  // Bumped on every account/station change, so a reply for the previous account is dropped.
+  const gen = useRef(0);
+  // Monotonic sequence for `/auth/me` balance refreshes so slower earlier responses never clobber newer balances.
+  const meFetchGuard = useRef(new LatestSeqGuard());
+
   const loadStationAndSettings = useCallback(async () => {
+    const g = gen.current;
     const [stRes, psRes] = await Promise.allSettled([api.stationGet(), api.publicSettings()]);
+    if (g !== gen.current) return;
     if (stRes.status === 'fulfilled') setStation(stRes.value);
     if (psRes.status === 'fulfilled') {
       const ps = psRes.value;
@@ -261,9 +269,11 @@ export function App() {
   }, []);
 
   const loadAuthCapabilities = useCallback(() => {
+    const g = gen.current;
     api
       .publicSettings()
       .then((ps) => {
+        if (g !== gen.current) return;
         setPublicSettings(ps);
         setStation(ps.station);
         setAuthCapsReachable(ps.reachable === true);
@@ -273,22 +283,22 @@ export function App() {
         }
       })
       .catch(() => {
+        if (g !== gen.current) return;
         api
           .authCapabilities()
           .then((cap) => {
+            if (g !== gen.current) return;
             setAuthCapsReachable(cap.reachable === true);
             setRegionBlocked(Boolean(cap.region_blocked));
             if (cap.station) setStation(cap.station);
             if (cap.reachable) setPasskeyEnabled(cap.passkey_enabled === true);
           })
           .catch(() => {
+            if (g !== gen.current) return;
             setAuthCapsReachable(false);
           });
       });
   }, []);
-
-  // Bumped on every account/station change, so a reply for the previous account is dropped.
-  const gen = useRef(0);
 
   const loadMembership = useCallback((forUserId?: number, forStation?: string) => {
     const g = gen.current;
@@ -353,6 +363,7 @@ export function App() {
   const enter = useCallback(
     (u: User | null, overrideStation?: string) => {
       gen.current++;
+      meFetchGuard.current.invalidate();
       setUser(u);
       setView('home');
       setUserFocus(null);
@@ -398,6 +409,8 @@ export function App() {
           setRegionBlocked(Boolean(ps.region_blocked));
           if (ps.reachable) setPasskeyEnabled(ps.passkey_enabled === true);
         } else {
+          setPublicSettings(null);
+          setAuthCapsReachable(false);
           setRegionBlocked(false);
         }
         setAccounts(res.accounts);
@@ -462,9 +475,12 @@ export function App() {
   }, [loadAuthCapabilities]);
 
   const refresh = useCallback(async () => {
+    const g = gen.current;
+    const seq = meFetchGuard.current.next();
     setRefreshing(true);
     try {
       const [u] = await Promise.all([api.me(), loadTools(), loadStationAndSettings()]);
+      if (g !== gen.current || !meFetchGuard.current.isLatest(seq)) return;
       if (u?.id !== user?.id) {
         // The session ended (or changed) underneath us.
         enter(u);
@@ -477,7 +493,7 @@ export function App() {
         checkLottery();
       }
     } catch (e) {
-      setToast(errorText(e, t('common.genericError')));
+      if (g === gen.current) setToast(errorText(e, t('common.genericError')));
     } finally {
       setRefreshing(false);
     }
@@ -540,21 +556,33 @@ export function App() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const uid = user?.id;
+  const activeScopeRef = useRef<string | null>(accountScopeKey);
+  activeScopeRef.current = accountScopeKey;
+  const sessionGen = gen.current;
 
   // Opening chests, redeeming, or completing online top-ups updates balance & membership.
+  // Freezes the session generation & scope at render time so a late callback from a prior
+  // account or sign-in cannot bump `meFetchGuard` and invalidate the active account's refresh.
   const refetchMeAndMembership = useCallback(async () => {
-    const g = gen.current;
     try {
-      const u = await api.me();
-      if (g !== gen.current) return;
-      if (u && u.id === uid) {
-        setUser(u);
-        loadMembership(u.id, stationKey);
-      }
+      await runScopedLatestRefresh({
+        capturedGen: sessionGen,
+        capturedScope: accountScopeKey,
+        getCurrentGen: () => gen.current,
+        getCurrentScope: () => activeScopeRef.current,
+        guard: meFetchGuard.current,
+        fetcher: () => api.me(),
+        onCommit: (u) => {
+          if (u && u.id === uid) {
+            setUser(u);
+            loadMembership(u.id, stationKey);
+          }
+        },
+      });
     } catch {
       /* ignore transient refresh failure */
     }
-  }, [uid, loadMembership, stationKey]);
+  }, [uid, sessionGen, accountScopeKey, loadMembership, stationKey]);
 
   const ddz = useDdz(switchingStation ? null : accountScopeKey, view === 'ddz', setToast, refetchMeAndMembership);
   const ann = useAnnouncements(switchingStation ? null : accountScopeKey);
@@ -635,9 +663,7 @@ export function App() {
     () => (isCnStation ? tools.filter((tool) => !OVERSEAS_ONLY_TOOLS.has(tool.id)) : tools),
     [tools, isCnStation],
   );
-  const canQuickRecharge = Boolean(
-    publicSettings?.payment_enabled && !publicSettings?.payment_balance_disabled && !isCnStation && !user?.managed_by_partner,
-  );
+  const canQuickRecharge = canUseOnlineTopup(publicSettings, user);
 
   if (user === undefined) return <div className="h-full" data-tauri-drag-region />;
   if (user === null || adding)
@@ -902,6 +928,7 @@ export function App() {
             <StatusView publicSettings={publicSettings} />
           ) : view === 'wallet' ? (
             <WalletView
+              scopeKey={accountScopeKey ?? `${stationKey}:${user.id}`}
               user={user}
               membership={membership}
               publicSettings={publicSettings}

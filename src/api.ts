@@ -883,9 +883,12 @@ export interface CreateOrderResult {
   out_trade_no?: string;
   currency?: string;
   payment_type?: string;
+  order_type?: string;
+  resume_token?: string;
 }
 
 export interface PaymentOrder {
+  can_resume?: boolean;
   id: number;
   amount: number;
   pay_amount: number;
@@ -1270,9 +1273,11 @@ export const api = {
   // v1.0 Online Payment & Orders
   paymentCheckoutInfo: () => invoke<PaymentCheckoutInfo>('payment_checkout_info'),
   paymentCreateOrder: (payload: Record<string, unknown>) => invoke<CreateOrderResult>('payment_create_order', { payload }),
+  paymentOrderResume: (id: number, payload?: { return_url?: string; is_mobile?: boolean }) =>
+    invoke<CreateOrderResult>('payment_order_resume', { id, payload: payload ?? null }),
   paymentOrderGet: (id: number) => invoke<PaymentOrder>('payment_order_get', { id }),
   paymentOrderVerify: (outTradeNo: string) => invoke<PaymentOrder>('payment_order_verify', { outTradeNo }),
-  paymentOrderCancel: (id: number) => invoke<unknown>('payment_order_cancel', { id }),
+  paymentOrderCancel: (id: number) => invoke<{ message?: string }>('payment_order_cancel', { id }),
   paymentOrdersList: (page: number, pageSize: number, status?: string) =>
     invoke<Page<PaymentOrder>>('payment_orders_list', { page, pageSize, status: status || null }),
   paymentRefundRequest: (id: number, reason: string) => invoke<unknown>('payment_refund_request', { id, reason }),
