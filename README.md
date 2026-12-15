@@ -6,9 +6,9 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v1.0.1 已发布（2026-12-15；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）；`main` 已合入大陆站直连充值与待支付续付（待发布 v1.0.2）。已完成：
+v1.0.2 已发布（2026-12-15；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
 
-- 大陆站直连充值、待支付订单续付与支付并发加固（`main`，待发布 v1.0.2）：
+- 大陆站直连充值、待支付订单续付与支付并发加固（v1.0.2）：
   - **大陆站直连在线充值与订单历史（对齐 Relay `.206`）**：遵循中转站 `payment_enabled` / `payment_balance_disabled` / `balance_synced_from_primary` 开关，当大陆站开启直连支付代理时，已同步零售用户与同步管理员可直接在大陆站使用首页快捷充值、会员卡充值、「钱包与充值」支付宝电脑网页收银台下单及「我的订单」查单/退款；继续拦截合伙人代管账号及大陆站本地豁免账号（`admin@cn.cloudborne.cn`、`operator`），当大陆站关闭直连代理或连接旧版中转站时自动回退国际站切换引导，余额转账保持仅国际站可用。
   - **待支付续付、取消 `already_paid` 核验与结构化错误码（对齐 Relay `.204`/`.206`）**：Rust 侧新增 `payment_order_resume`（`POST /api/v1/payment/orders/:id/resume`），对下单与续付统一归一化缺失/空白 `return_url`（默认当前站点 `/payment/result`）与 `is_mobile=false`，并补齐 8 项支付错误码双语映射（5xx/408 优先识别 `PAYMENT_PROXY_UNAVAILABLE` 等结构化错误）；订单页对未过期可续付的待支付余额订单新增「去支付」按钮并接管等待轮询（非余额或纯二维码订单提示前往网页控制台），取消返回 `already_paid` 时先核验权威订单状态再串行刷新余额（仅 `COMPLETED` 宣告到账），并经按 `<station>:<userId>` 隔离的共享订单锁与单调余额刷新序号消除跨标签/跨账号竞态。
 
@@ -20,7 +20,7 @@ v1.0.1 已发布（2026-12-15；未做 Apple 公证和 Windows 代码签名；�
   - **国际站 / 大陆站热切换与数据隔离**：侧边栏顶部与登录页新增双站切换器（国际站 `https://api.cloudborne.cn` ⇄ 大陆站 `https://cn.cloudborne.cn`）；国际站沿用既有存储键（`accounts`、`session.<uid>`、`password.<uid>`、`agent-pat-<uid>`）保证无感升级，大陆站与 `CLOUDBORNE_ORIGIN` 自定义站按站点严格隔离凭据、会话、内置任务助手与历史记录；切换时原子终止进行中的 Passkey/2FA/斗地主连接并隔离 UI 状态；登录页遇 `IP_BLOCKED` 自动提供一键切至大陆站引导。
   - **服务状态 V2 与数字格式化修复**：接入零数字三态服务状态监控（`GET /api/v1/channel-monitor-v2/public-status`，48×30 分钟状态条），在大陆站（`channel_monitor_mode=v1`）或旧版中转站（HTTP 404）自动回退 V1；修复 Token 紧凑格式化丢零（如 `270M` 误显示为 `27M`）及极小金额（`<$0.0001`）显示问题。
   - **宋韵四阶会员体系（L0 云白 / L1 烟青 / L2 黛蓝 / L3 墨玉）**：新增 3D 微倾宋器材质会员铭牌卡、自定义私印与称号弹窗（L2 雅号预设 / L3 自定义）、每日问候条、升级祝贺弹窗、侧边栏会员铭牌与 L3 头像光环；工具连接与密钥创建升级为极简分组卡片选择器，兼容 `model_allowlist`、`hide_ccs_import_button`，Codex 默认与模型排序优先 `gpt-6.3-astra`。
-  - **钱包与在线充值**：合并原「兑换」页为「钱包与充值」，国际站支持支付宝电脑网页收银台充值（实时双段会员升级进度条、订单列表与自助退款申请），保留兑换码、限时额度与余额转账入口（v1.0.0 时大陆站暂不展示在线充值，后续已在 `main` 对齐 Relay `.206` 开放大陆站直连余额充值与订单历史）。
+  - **钱包与在线充值**：合并原「兑换」页为「钱包与充值」，国际站支持支付宝电脑网页收银台充值（实时双段会员升级进度条、订单列表与自助退款申请），保留兑换码、限时额度与余额转账入口（v1.0.0 时大陆站暂不展示在线充值，v1.0.2 起已对齐 Relay `.206` 开放大陆站直连余额充值与订单历史）。
   - **用量与账单升级**：支持按会员等级解锁 7 / 30 / 90 天时间范围、厂商行展开查看逐模型明细、缓存命中与首字延迟（TTFT）、异常请求排查子页、CSV 账单导出（L2+）与 Markdown 月度对账单导出（L3，严格限定写入本机下载目录，上限 50 MiB）。
   - **新页面与能力**：新增「模型广场」、「会员与设置」（资料/改密/通知邮箱/告警 Webhook/L3 异常消费熔断/本地工具备份统计与清理/外观主题切换/备案信息）与「合伙人」轻量总览（8% 毛利返佣结算汇总、邀请/报价链接一键复制）；支持三态外观主题（跟随系统 / 浅色 / 深色）；为 Agent PAT 与内置任务助手补齐 TOTP 二次验证（`POST /api/v1/user/totp/step-up`）。
 
@@ -219,6 +219,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v1.0.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v1.0.2`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.2)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
