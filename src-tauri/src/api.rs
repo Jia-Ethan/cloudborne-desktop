@@ -558,12 +558,16 @@ impl Client {
                 .into(),
             )));
         }
-        if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
-            return Err(Other(Error::RelayUnavailable(status.as_u16())));
-        }
         let banned = resp.headers().get("x-security-guard").is_some_and(|v| v == "ip_banned");
-        let body = resp.text().await.map_err(|e| Other(Error::Network(e.to_string())))?;
+        let body = resp.text().await.map_err(|e| {
+            Other(Self::relay_unavailable(status).unwrap_or_else(|| Error::Network(e.to_string())))
+        })?;
         Self::decode_response(status, banned, &body)
+    }
+
+    fn relay_unavailable(status: reqwest::StatusCode) -> Option<Error> {
+        (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+            .then(|| Error::RelayUnavailable(status.as_u16()))
     }
 
     fn decode_response<T: DeserializeOwned>(
@@ -574,6 +578,9 @@ impl Client {
             return Err(Other(Error::Api(tr("当前 IP 已被封禁", "Access from this IP is banned.").into())));
         }
         if let Some(error) = parsed.as_ref().ok().and_then(|env| env.reason.as_deref()).and_then(Error::coded) {
+            return Err(Other(error));
+        }
+        if let Some(error) = Self::relay_unavailable(status) {
             return Err(Other(error));
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -1085,6 +1092,60 @@ pub(crate) mod test_relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn payment_resume_surfaces_recognized_relay_errors_including_503_and_408() {
+        let cases = [
+            ("503 Service Unavailable", 503, "PAYMENT_PROXY_UNAVAILABLE"),
+            ("408 Request Timeout", 408, "ORDER_EXPIRED"),
+            ("403 Forbidden", 403, "PAYMENT_ACCOUNT_INELIGIBLE"),
+            ("403 Forbidden", 403, "PAYMENT_DISABLED"),
+            ("403 Forbidden", 403, "BALANCE_PAYMENT_DISABLED"),
+            ("400 Bad Request", 400, "ORDER_NOT_PENDING"),
+            ("400 Bad Request", 400, "ORDER_EXPIRED"),
+            ("400 Bad Request", 400, "ORDER_RESUME_UNAVAILABLE"),
+            ("400 Bad Request", 400, "INVALID_ORDER_TYPE"),
+        ];
+        let replies = cases.iter().map(|&(status, code, reason)| {
+            (status, json!({"code":code, "reason":reason, "message":"raw"}).to_string())
+        }).collect();
+        let (origin, seen) = test_relay::serve(replies).await;
+        let client = Client::new(&origin, &origin, "d").unwrap();
+        for (_, _, reason) in cases {
+            let err = client.payment_order_resume("mock", 42, None).await.unwrap_err();
+            assert!(matches!(err, Error::Coded { code, message }
+                if code == reason && message == Error::coded(reason).unwrap().to_string()), "{reason}");
+        }
+        assert_eq!(seen.await.unwrap().len(), cases.len());
+    }
+
+    #[tokio::test]
+    async fn relay_unavailable_preserves_status_for_unrecognized_5xx_and_408_bodies() {
+        let statuses = [
+            ("503 Service Unavailable", 503),
+            ("502 Bad Gateway", 502),
+            ("408 Request Timeout", 408),
+        ];
+        let bodies = [
+            "",
+            "<html>unavailable</html>",
+            r#"{"reason":"UNKNOWN","message":"PAYMENT_PROXY_UNAVAILABLE"}"#,
+            r#"{"code":0,"data":{}}"#,
+        ];
+        let replies = statuses.iter().flat_map(|&(status, _)| {
+            bodies.iter().map(move |body| (status, body.to_string()))
+        }).collect();
+        let (origin, seen) = test_relay::serve(replies).await;
+        let client = Client::new(&origin, &origin, "d").unwrap();
+        for (_, expected) in statuses {
+            for body in bodies {
+                let err = client.payment_order_resume("mock", 42, None).await.unwrap_err();
+                assert!(matches!(err, Error::RelayUnavailable(status) if status == expected),
+                    "HTTP {expected}, body {body:?}: {err:?}");
+            }
+        }
+        assert_eq!(seen.await.unwrap().len(), statuses.len() * bodies.len());
+    }
 
     #[tokio::test]
     async fn only_recognized_relay_errors_have_a_structured_wire_format() {
