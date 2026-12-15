@@ -36,7 +36,12 @@ pub enum Error {
 
 impl Error {
     pub fn coded(code: &str) -> Option<Self> {
-        let (zh, en) = match code {
+        let (zh, en) = Self::coded_messages(code)?;
+        Some(Self::Coded { code: code.into(), message: crate::lang::tr(zh, en).into() })
+    }
+
+    fn coded_messages(code: &str) -> Option<(&'static str, &'static str)> {
+        Some(match code {
             "IP_BLOCKED" => ("当前地区无法访问此站点，请切换站点", "This station is unavailable in your region. Switch stations."),
             "STEP_UP_REQUIRED" => ("请先输入动态验证码，再重试此操作", "Enter your authenticator code, then retry this action."),
             "STEP_UP_TOTP_NOT_ENABLED" => ("请先启用动态口令两步验证", "Enable authenticator-based two-step verification first."),
@@ -44,9 +49,16 @@ impl Error {
             "BALANCE_MANAGED_BY_PRIMARY" => ("余额由主站管理，请前往主站操作", "Manage your balance on the primary station."),
             "TOO_MANY_PENDING" => ("待支付订单过多，请先支付或取消已有订单", "Too many pending orders. Pay or cancel an existing order first."),
             "ALIPAY_MOBILE_NOT_SUPPORTED" => ("请使用桌面浏览器完成支付宝付款", "Use a desktop browser to pay with Alipay."),
+            "PAYMENT_ACCOUNT_INELIGIBLE" => ("当前账号不符合支付条件", "This account is not eligible to make payments."),
+            "PAYMENT_PROXY_UNAVAILABLE" => ("支付代理暂不可用，请稍后重试", "The payment proxy is temporarily unavailable. Try again later."),
+            "ORDER_NOT_PENDING" => ("此订单已不在待支付状态", "This order is no longer pending payment."),
+            "ORDER_EXPIRED" => ("订单已过期，请重新下单", "This order has expired. Place a new order."),
+            "ORDER_RESUME_UNAVAILABLE" => ("此订单无法继续支付", "Payment cannot be resumed for this order."),
+            "PAYMENT_DISABLED" => ("当前站点未开启支付功能", "Payments are disabled on this station."),
+            "BALANCE_PAYMENT_DISABLED" => ("当前站点未开启余额充值", "Balance top-ups are disabled on this station."),
+            "INVALID_ORDER_TYPE" => ("订单类型无效", "Invalid order type."),
             _ => return None,
-        };
-        Some(Self::Coded { code: code.into(), message: crate::lang::tr(zh, en).into() })
+        })
     }
 
     pub fn io(path: &Path, source: std::io::Error) -> Self {
@@ -69,3 +81,32 @@ impl Serialize for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payment_errors_have_bilingual_messages_and_structured_ipc_codes() {
+        for reason in [
+            "PAYMENT_ACCOUNT_INELIGIBLE",
+            "PAYMENT_PROXY_UNAVAILABLE",
+            "ORDER_NOT_PENDING",
+            "ORDER_EXPIRED",
+            "ORDER_RESUME_UNAVAILABLE",
+            "PAYMENT_DISABLED",
+            "BALANCE_PAYMENT_DISABLED",
+            "INVALID_ORDER_TYPE",
+        ] {
+            let (zh, en) = Error::coded_messages(reason).unwrap();
+            assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{reason}");
+            assert!(en.is_ascii() && en.contains(' '), "{reason}");
+            let error = Error::coded(reason).unwrap();
+            assert_eq!(
+                serde_json::to_value(error).unwrap(),
+                serde_json::json!({"code":reason, "message":crate::lang::tr(zh, en)})
+            );
+        }
+        assert!(Error::coded("UNKNOWN_PAYMENT_ERROR").is_none());
+    }
+}
