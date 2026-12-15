@@ -49,14 +49,22 @@ impl Client {
         .await
     }
 
+    fn payment_order_body(&self, payload: &Value) -> Result<Value> {
+        if !payload.is_object() {
+            return Err(Error::Api(tr("订单参数必须为对象", "Order details must be an object.").into()));
+        }
+        let mut body = payload.clone();
+        if body["is_mobile"].is_null() {
+            body["is_mobile"] = json!(false);
+        }
+        if body["return_url"].is_null() || body["return_url"].as_str().is_some_and(|url| url.trim().is_empty()) {
+            body["return_url"] = json!(self.url("/payment/result"));
+        }
+        Ok(body)
+    }
+
     pub async fn payment_create_order(&self, access: &str, payload: &Value) -> Result<Value> {
-        let mut body = payload
-            .as_object()
-            .cloned()
-            .ok_or_else(|| Error::Api(tr("订单参数必须为对象", "Order details must be an object.").into()))?;
-        body.entry("is_mobile").or_insert(json!(false));
-        body.entry("return_url")
-            .or_insert_with(|| json!(self.url("/payment/result")));
+        let body = self.payment_order_body(payload)?;
         self.send(
             self.http
                 .post(self.url("/api/v1/payment/orders"))
@@ -394,6 +402,29 @@ mod tests {
         assert_eq!(body(&calls[2]), custom);
         assert_eq!(body(&calls[4]), json!({"out_trade_no":"A-1"}));
         assert_eq!(body(&calls[7]), json!({"reason":"duplicate"}));
+    }
+
+    #[tokio::test]
+    async fn payment_create_defaults_null_and_blank_fields_independently() {
+        let (origin, seen) = serve(vec![ok(json!({})); 4]).await;
+        let c = Client::new(&origin, "https://admin.example", "d").unwrap();
+        let result_url = format!("{origin}/payment/result");
+        for (url, mobile) in [
+            (Value::Null, Value::Null),
+            (json!(""), json!(false)),
+            (json!(" \t\n　"), json!(true)),
+            (json!("https://other.example/result"), Value::Null),
+        ] {
+            let payload = json!({"amount":15, "return_url":url, "is_mobile":mobile});
+            c.payment_create_order("mock", &payload).await.unwrap();
+        }
+        let calls = seen.await.unwrap();
+        for call in &calls[..2] {
+            assert_eq!(body(call), json!({"amount":15, "is_mobile":false, "return_url":result_url}));
+        }
+        assert_eq!(body(&calls[2]), json!({"amount":15, "is_mobile":true, "return_url":result_url}));
+        assert_eq!(body(&calls[3]), json!({"amount":15, "is_mobile":false, "return_url":"https://other.example/result"}));
+        assert!(matches!(c.payment_create_order("mock", &Value::Null).await, Err(Error::Api(_))));
     }
 
     #[tokio::test]
