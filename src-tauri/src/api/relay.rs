@@ -1,4 +1,4 @@
-//! User-facing v203 routes. Paths and verbs are fixed here, never supplied by IPC.
+//! User-facing relay routes. Paths and verbs are fixed here, never supplied by IPC.
 use super::{Client, Error, Result, User};
 use crate::lang::tr;
 use serde_json::{json, Value};
@@ -89,6 +89,20 @@ impl Client {
                 .post(self.url("/api/v1/payment/orders/verify"))
                 .bearer_auth(access)
                 .json(&json!({ "out_trade_no": out_trade_no })),
+        )
+        .await
+    }
+
+    pub async fn payment_order_resume(&self, access: &str, id: i64, payload: Option<&Value>) -> Result<Value> {
+        let body = match payload {
+            None | Some(Value::Null) => self.payment_order_body(&json!({}))?,
+            Some(payload) => self.payment_order_body(payload)?,
+        };
+        self.send(
+            self.http
+                .post(self.url(&format!("/api/v1/payment/orders/{id}/resume")))
+                .bearer_auth(access)
+                .json(&body),
         )
         .await
     }
@@ -425,6 +439,45 @@ mod tests {
         assert_eq!(body(&calls[2]), json!({"amount":15, "is_mobile":true, "return_url":result_url}));
         assert_eq!(body(&calls[3]), json!({"amount":15, "is_mobile":false, "return_url":"https://other.example/result"}));
         assert!(matches!(c.payment_create_order("mock", &Value::Null).await, Err(Error::Api(_))));
+    }
+
+    #[tokio::test]
+    async fn payment_order_resume_posts_defaults_and_overrides_and_returns_order() {
+        let custom = json!({"return_url":"https://other.example/result", "is_mobile":true});
+        let payloads = [
+            None,
+            Some(Value::Null),
+            Some(json!({})),
+            Some(json!({"return_url":null, "is_mobile":null})),
+            Some(json!({"return_url":""})),
+            Some(json!({"return_url":" \n\t "})),
+            Some(custom.clone()),
+        ];
+        let order = json!({"order_id":42, "pay_url":"https://pay.example/checkout"});
+        let (origin, seen) = serve(vec![ok(order.clone()); payloads.len()]).await;
+        let c = Client::new(&origin, "https://admin.example", "d").unwrap();
+        for payload in &payloads {
+            assert_eq!(c.payment_order_resume("mock", 42, payload.as_ref()).await.unwrap(), order);
+        }
+        let calls = seen.await.unwrap();
+        let defaults = json!({"return_url":format!("{origin}/payment/result"), "is_mobile":false});
+        for call in &calls {
+            assert!(call.starts_with("POST /api/v1/payment/orders/42/resume HTTP"));
+            assert!(call.contains("authorization: Bearer mock"));
+        }
+        let (last, rest) = calls.split_last().unwrap();
+        for call in rest {
+            assert_eq!(body(call), defaults);
+        }
+        assert_eq!(body(last), custom);
+    }
+
+    #[tokio::test]
+    async fn payment_order_resume_rejects_non_object_non_null_payloads() {
+        let c = Client::new("http://127.0.0.1:0", "https://admin.example", "d").unwrap();
+        for payload in [json!([]), json!(""), json!(false), json!(42)] {
+            assert!(matches!(c.payment_order_resume("mock", 42, Some(&payload)).await, Err(Error::Api(_))));
+        }
     }
 
     #[tokio::test]

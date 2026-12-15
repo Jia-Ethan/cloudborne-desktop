@@ -92,6 +92,14 @@ pub async fn payment_order_verify(s: State<'_, Session>, out_trade_no: String) -
 }
 
 #[tauri::command]
+pub async fn payment_order_resume(s: State<'_, Session>, id: i64, payload: Option<Value>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = payload.as_ref();
+    s.authed(|a| async move { c.payment_order_resume(&a, id, payload).await }).await
+}
+
+#[tauri::command]
 pub async fn payment_order_cancel(s: State<'_, Session>, id: i64) -> Result<Value> {
     let s = &*s.current().await;
     let c = &s.client;

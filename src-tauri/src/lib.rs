@@ -82,6 +82,7 @@ pub fn run() {
             commands::payment_create_order,
             commands::payment_order_get,
             commands::payment_order_verify,
+            commands::payment_order_resume,
             commands::payment_order_cancel,
             commands::payment_orders_list,
             commands::payment_refund_request,
