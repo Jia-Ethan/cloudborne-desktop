@@ -6,7 +6,11 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v1.0.2 已发布（2026-12-15；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+v1.0.3 已发布（2026-12-16；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+
+- 卡包「今日首开 2 倍」口径清晰化与开包状态同步加固（v1.0.3）：
+  - **精确区分消费奖池与购包池首开加成（对齐 Relay `.212`）**：接入中转站 `bonus.{earn_chests,first_earn_pos,next_open_boosted}`（旧版中转站自动安全降级），仅当当前单开/连撕队列将开到消费奖池卡包时才在包面贴「首开 ×2」并高亮页头提示；仅持有购包或 0 包但今日仍可领低消/满额包时改为静默灰底提示，今日无可领或首开已用时隐藏；页头文案明确标注「今日消费/低消等首开大奖权重 ×{x}（不含购包）」，购包奖池中出的「再开一包」（`source='bonus' && pool='buy'`）统一标为「购包奖励 / Buy bonus」。
+  - **开包状态同步与交互边界加固**：通过共享 `LatestSeqGuard` 与账号隔离的 App 级对账防止迟到 `GET /api/v1/lottery` 覆盖最新开包/购买结果；首次加载完成前锁定开包、开包与购包互斥并锁定 `×1/×N` 切换；画廊续开请求中禁用 Esc/关闭，失败时统一释放锁、同步刷新余额与卡包并保留错误提示；按响应到达时刻测算服务器时钟偏移并在上海午夜/活动边界自动锁定过期续开与退避刷新。
 
 - 大陆站直连充值、待支付订单续付与支付并发加固（v1.0.2）：
   - **大陆站直连在线充值与订单历史（对齐 Relay `.206`）**：遵循中转站 `payment_enabled` / `payment_balance_disabled` / `balance_synced_from_primary` 开关，当大陆站开启直连支付代理时，已同步零售用户与同步管理员可直接在大陆站使用首页快捷充值、会员卡充值、「钱包与充值」支付宝电脑网页收银台下单及「我的订单」查单/退款；继续拦截合伙人代管账号及大陆站本地豁免账号（`admin@cn.cloudborne.cn`、`operator`），当大陆站关闭直连代理或连接旧版中转站时自动回退国际站切换引导，余额转账保持仅国际站可用。
@@ -219,6 +223,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v1.0.2`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.2)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v1.0.3`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.3)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
