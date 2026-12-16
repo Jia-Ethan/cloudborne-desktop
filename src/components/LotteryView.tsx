@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { api, errorText, type ChestSource, type LotteryBonus, type LotteryStatus, type Perk } from '../api';
+import { api, errorText, type ChestSource, type LotteryStatus, type Perk } from '../api';
 import { useI18n, type T } from '../i18n';
 import {
   RARITIES,
@@ -8,6 +8,8 @@ import {
   dailyState,
   dollars,
   earnProgress,
+  firstOpenBadgeMode,
+  nextBoundaryDelayMs,
   quotaLeft,
   shanghaiShort,
   zhe,
@@ -16,6 +18,7 @@ import {
 } from '../lottery';
 import { lotterySfx, setLotterySoundOn, useLotterySoundOn, warmLotterySound } from '../lottery/lotterySound';
 import { getGlitterDataUrl } from '../lottery/tearGeometry';
+import { LatestSeqGuard } from '../paymentAccess';
 import { Dialog } from './Dialog';
 import { FoilPack, type FoilPackHandle, type PackHandoff, type PackIdleState, type PackOpenResult } from './FoilPack';
 import { Icon } from './Icon';
@@ -32,10 +35,16 @@ export function LotteryView({
   balance,
   onBalance,
   onStatus,
+  onReconcile,
+  statusGuard,
+  reconciledStatus,
 }: {
   balance: number;
   onBalance: () => void;
   onStatus: (s: LotteryStatus) => void;
+  onReconcile: () => void;
+  statusGuard?: LatestSeqGuard;
+  reconciledStatus?: { seq: number; status: LotteryStatus } | null;
 }) {
   const { t } = useI18n();
   const soundOn = useLotterySoundOn();
@@ -46,33 +55,96 @@ export function LotteryView({
   const [selectedCount, setSelectedCount] = useState<number>(1);
   const [portalHandoff, setPortalHandoff] = useState<PackHandoff | null>(null);
   const [lastSkinId, setLastSkinId] = useState<string | undefined>(undefined);
+  const [opening, setOpening] = useState(false);
+  const [buying, setBuying] = useState(false);
+  const [recovering, setRecovering] = useState(false);
+  const [boundaryRetry, setBoundaryRetry] = useState(0);
   const packRef = useRef<FoilPackHandle>(null);
   const alive = useRef(true);
+  // Shared monotonic guard with App's checkLottery/reconcileLottery so older GETs never clobber newer state across mounts.
+  const fallbackGuardRef = useRef(new LatestSeqGuard());
+  const guard = statusGuard ?? fallbackGuardRef.current;
+  const seenReconcileSeqRef = useRef(reconciledStatus?.seq ?? 0);
+  // Tracks whether an open committed in this instance has not yet been accepted into UI state.
+  const pendingOpenRef = useRef(false);
+  const onReconcileRef = useRef(onReconcile);
+  onReconcileRef.current = onReconcile;
 
-  const setStatus = useCallback(
-    (s: LotteryStatus) => {
+  const reconcileOnUnmount = useCallback(() => {
+    pendingOpenRef.current = false;
+    onReconcileRef.current();
+  }, []);
+
+  const applyStatus = useCallback(
+    (s: LotteryStatus, updateSkew = true) => {
       setStatusState(s);
-      const at = Date.parse(s.now);
-      if (Number.isFinite(at)) setSkew(at - Date.now());
+      if (updateSkew) {
+        const at = Date.parse(s.now);
+        if (Number.isFinite(at)) setSkew(at - Date.now());
+      }
       onStatus(s);
     },
     [onStatus],
   );
 
-  const load = useCallback(async () => {
-    try {
-      const s = await api.lottery();
-      if (!alive.current) return;
-      setStatus(s);
-      setError('');
-    } catch (e) {
-      if (alive.current) setError(errorText(e, t('common.genericError')));
-    }
-  }, [setStatus, t]);
+  const commitStatus = useCallback(
+    (s: LotteryStatus, updateSkew = true) => {
+      guard.next();
+      applyStatus(s, updateSkew);
+    },
+    [guard, applyStatus],
+  );
+
+  const load = useCallback(
+    async (opts?: { keepError?: boolean }): Promise<LotteryStatus | null> => {
+      const seq = guard.next();
+      try {
+        const s = await api.lottery();
+        if (!alive.current || !guard.isLatest(seq)) return null;
+        applyStatus(s, true);
+        setBoundaryRetry(0);
+        if (!opts?.keepError) setError('');
+        return s;
+      } catch (e) {
+        if (alive.current && guard.isLatest(seq)) {
+          setBoundaryRetry((n) => n + 1);
+          if (!opts?.keepError) setError(errorText(e, t('common.genericError')));
+        }
+        return null;
+      }
+    },
+    [guard, applyStatus, t],
+  );
+
+  // Sync authoritative App-level reconciliation from a previously unmounted instance into the live view.
+  useEffect(() => {
+    if (!reconciledStatus || reconciledStatus.seq <= seenReconcileSeqRef.current) return;
+    seenReconcileSeqRef.current = reconciledStatus.seq;
+    setStatusState(reconciledStatus.status);
+    const at = Date.parse(reconciledStatus.status.now);
+    if (Number.isFinite(at)) setSkew(at - Date.now());
+    setBoundaryRetry(0);
+  }, [reconciledStatus]);
+
+  const recoverStatus = useCallback(
+    (opts?: { keepError?: boolean }): Promise<LotteryStatus | null> => {
+      if (!alive.current) {
+        reconcileOnUnmount();
+        return Promise.resolve(null);
+      }
+      setRecovering(true);
+      return load(opts).finally(() => {
+        if (alive.current) setRecovering(false);
+      });
+    },
+    [load, reconcileOnUnmount],
+  );
+
+  const handlePortalRefresh = useCallback(() => recoverStatus({ keepError: true }), [recoverStatus]);
 
   useEffect(() => {
     alive.current = true;
-    load();
+    void load();
     // Pre-bake the 160x160 glitter PNG sprite and procedural audio engine off the critical path
     // so the first pack click and PackPortal open have zero synchronous cold-start stall.
     const warmId = setTimeout(() => {
@@ -82,24 +154,29 @@ export function LotteryView({
     return () => {
       alive.current = false;
       clearTimeout(warmId);
+      if (pendingOpenRef.current) {
+        reconcileOnUnmount();
+      }
     };
-  }, [load]);
+  }, [load, reconcileOnUnmount]);
 
   const s = status;
   const win: ActivityPhase =
     !s || s.active ? 'running' : s.starts_at && Date.now() + skew < Date.parse(s.starts_at) ? 'upcoming' : 'ended';
 
-  // Reload when the window opens or closes or midnight passes.
+  const portalOpen = portalHandoff !== null;
+
+  // Reload when the window opens or closes or Shanghai midnight passes (deferred while PackPortal is open).
   useEffect(() => {
-    if (!s?.enabled) return;
-    const at = Date.now() + skew;
-    const next = [s.starts_at, s.ends_at, s.daily?.expires_at ?? null]
-      .map((x) => (x ? Date.parse(x) - at : NaN))
-      .filter((d) => d > 0);
-    if (next.length === 0) return;
-    const id = setTimeout(load, Math.min(...next, 2 ** 31 - 1) + 1000);
+    if (!s?.enabled || portalOpen) return;
+    const delay = nextBoundaryDelayMs(s, Date.now() + skew);
+    if (delay === null) return;
+    const waitMs = delay > 0 ? delay + 1000 : Math.min(30_000, 1000 * 2 ** Math.min(boundaryRetry, 5));
+    const id = setTimeout(() => {
+      void load();
+    }, waitMs);
     return () => clearTimeout(id);
-  }, [s, skew, load]);
+  }, [s, skew, portalOpen, boundaryRetry, load]);
 
   const many = s ? batchSize(s.chests) : null;
 
@@ -113,21 +190,51 @@ export function LotteryView({
     }
   }, [s, many, selectedCount]);
 
-  const packState: PackIdleState = !s || s.chests > 0 ? 'ready' : win === 'running' ? 'locked' : 'empty';
+  const packState: PackIdleState = !s
+    ? 'locked'
+    : s.enabled && s.chests > 0
+      ? 'ready'
+      : win === 'running'
+        ? 'locked'
+        : 'empty';
   const earn = s && s.earn.enabled !== false ? earnProgress(s.earn) : null;
   const ratio = earn && win === 'running' ? earn.ratio : 0;
-  const canOpen = !!s && s.enabled && s.chests > 0 && portalHandoff === null;
+  const busy = opening || buying || recovering;
+  const canOpen = !!s && s.enabled && s.chests > 0 && !portalOpen && !busy;
   const cap = s?.hold_cap ?? 0;
 
   /** Called by FoilPack only once the tear crosses the commit point (>55% / click). */
   const handleCommitOpen = useCallback(async (count: number): Promise<PackOpenResult> => {
     setError('');
-    const res = await api.lotteryOpen(count);
-    const draws = res.draws?.length ? res.draws : [res.draw];
-    return { draws, status: res.status };
-  }, []);
+    setOpening(true);
+    guard.next();
+    try {
+      const res = await api.lotteryOpen(count);
+      guard.next();
+      if (!alive.current) {
+        // Reconcile via authoritative App-level guarded fetch so a stale instance never overwrites newer state.
+        reconcileOnUnmount();
+      } else {
+        // Measure clock skew at response receipt time rather than after reveal animations or tab sleep.
+        const at = Date.parse(res.status.now);
+        if (Number.isFinite(at)) setSkew(at - Date.now());
+        pendingOpenRef.current = true;
+      }
+      const draws = res.draws?.length ? res.draws : [res.draw];
+      return { draws, status: res.status };
+    } catch (err) {
+      if (!alive.current) {
+        reconcileOnUnmount();
+      } else {
+        // Reset parent opening lock even when the failed open was initiated from PackPortal next-pack mode.
+        setOpening(false);
+      }
+      throw err;
+    }
+  }, [guard, reconcileOnUnmount]);
 
   const handleOpened = useCallback((handoff: PackHandoff) => {
+    setOpening(false);
     setLastSkinId(handoff.skin.id);
     setPortalHandoff(handoff);
   }, []);
@@ -135,19 +242,27 @@ export function LotteryView({
   const handleOpenError = useCallback(
     (e: unknown) => {
       if (!alive.current) return;
+      setOpening(false);
       setError(errorText(e, t('common.genericError')));
-      load();
+      onBalance();
+      void recoverStatus({ keepError: true });
     },
-    [t, load],
+    [t, onBalance, recoverStatus],
   );
 
   const handleResultAccepted = useCallback(
     (nextStatus: LotteryStatus) => {
-      if (!alive.current) return;
-      setStatus(nextStatus);
+      if (!alive.current) {
+        if (pendingOpenRef.current) reconcileOnUnmount();
+        return;
+      }
+      pendingOpenRef.current = false;
+      setOpening(false);
+      // Do not overwrite clock skew measured when the open response arrived.
+      commitStatus(nextStatus, false);
       onBalance();
     },
-    [setStatus, onBalance],
+    [commitStatus, reconcileOnUnmount, onBalance],
   );
 
   const triggerOpen = (count: number) => {
@@ -155,8 +270,6 @@ export function LotteryView({
     setSelectedCount(count);
     packRef.current?.triggerTear(count, false);
   };
-
-  const portalOpen = portalHandoff !== null;
 
   return (
     <div className="main-scroll">
@@ -168,7 +281,7 @@ export function LotteryView({
               {cap > 0 && <em className={s?.full ? 'full' : ''}>{t('lottery.held', { n: s?.chests ?? 0, cap })}</em>}
             </h1>
             {s && <ActivityLine status={s} phase={win} skew={skew} paused={portalOpen} />}
-            {s?.bonus && <BonusLine bonus={s.bonus} />}
+            {s?.bonus && <BonusLine status={s} packCount={selectedCount} />}
             {s?.full && <p className="lot-full">{t('lottery.full')}</p>}
           </div>
           <div className="lot-open">
@@ -190,11 +303,13 @@ export function LotteryView({
         <section className={`pk-stage rise state-${packState}`} style={{ '--i': 0 } as CSSProperties}>
           <div className="pk-stage-top">
             <span className="pk-stage-hint">
-              {packState === 'ready'
-                ? t('lottery.dragHint')
-                : packState === 'locked'
-                  ? t('lottery.lockedHint')
-                  : t('lottery.ended')}
+              {!s
+                ? t('common.wait')
+                : packState === 'ready'
+                  ? t('lottery.dragHint')
+                  : packState === 'locked'
+                    ? t('lottery.lockedHint')
+                    : t('lottery.ended')}
             </span>
             <button
               type="button"
@@ -215,6 +330,7 @@ export function LotteryView({
               packState={packState}
               packCount={selectedCount}
               suspended={portalHandoff !== null}
+              commitDisabled={!canOpen}
               excludeSkinId={lastSkinId}
               bonus={s?.bonus}
               dailyUnopened={s?.daily?.unopened ?? 0}
@@ -239,9 +355,10 @@ export function LotteryView({
               <div className="pk-stack-switch" role="group" aria-label={t('lottery.count')}>
                 <button
                   type="button"
+                  disabled={!canOpen}
                   className={selectedCount === 1 ? 'on' : ''}
                   onClick={() => {
-                    if (selectedCount !== 1) {
+                    if (canOpen && selectedCount !== 1) {
                       lotterySfx.tick();
                       setSelectedCount(1);
                     }
@@ -251,9 +368,10 @@ export function LotteryView({
                 </button>
                 <button
                   type="button"
+                  disabled={!canOpen}
                   className={selectedCount === many ? 'on' : ''}
                   onClick={() => {
-                    if (selectedCount !== many) {
+                    if (canOpen && selectedCount !== many) {
                       lotterySfx.tick();
                       setSelectedCount(many);
                     }
@@ -280,8 +398,14 @@ export function LotteryView({
               phase={win}
               balance={balance}
               index={3}
+              disabled={opening || recovering || portalOpen}
+              onBusyChange={setBuying}
               onBought={(next) => {
-                setStatus(next);
+                if (!alive.current) {
+                  reconcileOnUnmount();
+                  return;
+                }
+                commitStatus(next, true);
                 onBalance();
               }}
             />
@@ -327,7 +451,7 @@ export function LotteryView({
                     <span className="truncate">
                       {d.name} <GuaranteeTag draw={d} />
                     </span>
-                    <SourceTag source={d.source} />
+                    <SourceTag source={d.source} pool={d.pool} />
                     <b>
                       <PrizeText draw={d} />
                     </b>
@@ -340,12 +464,15 @@ export function LotteryView({
         </div>
       </div>
 
-      {portalHandoff && s && (
+      {portalHandoff && (
         <PackPortal
           initialHandoff={portalHandoff}
-          status={s}
+          status={s ?? portalHandoff.status}
+          skew={skew}
           onCommitOpen={handleCommitOpen}
           onResultAccepted={handleResultAccepted}
+          onRefresh={handlePortalRefresh}
+          onBalance={onBalance}
           onClose={() => setPortalHandoff(null)}
         />
       )}
@@ -404,11 +531,16 @@ function PerkCard({ perk, index, paused }: { perk: Perk; index: number; paused?:
 }
 
 /** What the guarantees promise this user right now. */
-function BonusLine({ bonus: b }: { bonus: LotteryBonus }) {
+function BonusLine({ status: s, packCount }: { status: LotteryStatus; packCount: number }) {
   const { t } = useI18n();
+  const b = s.bonus;
+  if (!b) return null;
   const items: { key: string; text: string; hot?: boolean }[] = [];
   if (b.pity_epic >= 2) items.push({ key: 'pity', text: t('lottery.bonus.pity', { n: b.pity_left }), hot: b.pity_left <= 3 });
-  if (b.first_open_boost > 1 && b.first_open_ready) items.push({ key: 'first', text: t('lottery.bonus.first', { x: b.first_open_boost }), hot: true });
+  const firstMode = firstOpenBadgeMode(s, packCount);
+  if (firstMode !== 'hidden') {
+    items.push({ key: 'first', text: t('lottery.bonus.first', { x: b.first_open_boost }), hot: firstMode === 'hot' });
+  }
   if (b.batch_rare >= 2) items.push({ key: 'batch', text: t('lottery.bonus.batch', { n: b.batch_rare }) });
   if (items.length === 0) return null;
   return (
@@ -495,12 +627,16 @@ function BuyCard({
   phase,
   balance,
   index,
+  disabled,
+  onBusyChange,
   onBought,
 }: {
   status: LotteryStatus;
   phase: ActivityPhase;
   balance: number;
   index: number;
+  disabled: boolean;
+  onBusyChange: (busy: boolean) => void;
   onBought: (s: LotteryStatus) => void;
 }) {
   const { t } = useI18n();
@@ -510,27 +646,43 @@ function BuyCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    onBusyChange(asking || busy);
+  }, [asking, busy, onBusyChange]);
+  useEffect(() => {
+    if (disabled && !busy) setAsking(false);
+  }, [disabled, busy]);
   const max = Math.max(1, b.left_today);
   const n = Math.min(Math.max(1, count), max);
   const total = Math.round(b.price * n * 100) / 100;
   const sold = quotaLeft(b.sold_left);
   const short = balance < b.price;
   const over = total > balance + 1e-9;
-  const can = b.enabled && b.left_today > 0 && !short;
+  const can = !disabled && b.enabled && b.left_today > 0 && !short;
 
   async function buy() {
+    if (disabled || busy) return;
     setBusy(true);
     setError('');
     try {
       const r = await api.lotteryBuy(n);
-      setAsking(false);
-      setCount(1);
-      setDone(t('lottery.bought', { n: r.bought }));
       onBought(r.status);
+      if (mountedRef.current) {
+        setAsking(false);
+        setCount(1);
+        setDone(t('lottery.bought', { n: r.bought }));
+      }
     } catch (e) {
-      setError(errorText(e, t('common.genericError')));
+      if (mountedRef.current) setError(errorText(e, t('common.genericError')));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }
 
@@ -675,8 +827,9 @@ function DailyExpiry({ n, at, skew, paused }: { n: number; at: string; skew: num
   );
 }
 
-function SourceTag({ source }: { source?: ChestSource }) {
+function SourceTag({ source, pool }: { source?: ChestSource; pool?: 'earn' | 'buy' }) {
   const { t } = useI18n();
   if (!source) return <span />;
-  return <em className={`lot-source s-${source}`}>{t(`lottery.source.${source}`)}</em>;
+  const label = source === 'bonus' && pool === 'buy' ? t('lottery.source.bonusBuy') : t(`lottery.source.${source}`);
+  return <em className={`lot-source s-${source}`}>{label}</em>;
 }

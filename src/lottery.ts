@@ -1,4 +1,4 @@
-import type { Draw, LotterySettings, Prize, PrizeKind, Rarity } from './api';
+import type { Draw, LotteryBonus, LotterySettings, LotteryStatus, Prize, PrizeKind, Rarity } from './api';
 import { tokenCount } from './tokenPacks';
 
 export const RARITIES: Rarity[] = ['common', 'rare', 'epic', 'legendary'];
@@ -485,4 +485,109 @@ export function countdown(ms: number): { days: number; clock: string } {
 export function easeOut(t: number): number {
   const x = Math.min(1, Math.max(0, t));
   return 1 - (1 - x) ** 3;
+}
+
+/**
+ * Whether tearing `packCount` held packs right now will include an earn-pool
+ * pack that receives today's first-open boost.
+ *
+ * Relays that report `first_earn_pos` (1-based index of the first held
+ * earn-pool pack in open order, 0 when none) give an exact answer for both
+ * single and batch tears. Older relays fall back to `next_open_boosted` or
+ * `dailyUnopened > 0`, never stamping bought packs with the boost sticker.
+ */
+export function packHasFirstOpenBoost(
+  bonus: LotteryBonus | undefined,
+  packCount: number,
+  dailyUnopened = 0,
+): boolean {
+  if (!bonus || !(bonus.first_open_boost > 1) || !bonus.first_open_ready) return false;
+  const n = Math.max(1, packCount);
+  if (typeof bonus.first_earn_pos === 'number') {
+    return bonus.first_earn_pos >= 1 && bonus.first_earn_pos <= n;
+  }
+  if (typeof bonus.next_open_boosted === 'boolean') {
+    return bonus.next_open_boosted;
+  }
+  return dailyUnopened > 0;
+}
+
+/** Whether the user can still earn a spend or low-spend (earn-pool) pack today. */
+export function canEarnPackToday(s: Pick<LotteryStatus, 'active' | 'earn' | 'daily'>): boolean {
+  if (!s.active) return false;
+  const ds = s.daily ? dailyState(s.daily, s.earn.today_spend) : null;
+  // Exclude daily caps already exhausted by spend (e.g. forfeited at hold_cap so mine_today stayed 0).
+  const dailyCan =
+    ds?.kind === 'progress' &&
+    s.earn.today_spend + 1e-9 < (s.daily?.per_user ?? 0) * (s.daily?.threshold ?? 0);
+  const earnState = s.earn.enabled !== false && s.earn.spend_per_chest > 0 ? earnProgress(s.earn) : null;
+  const earnForfeitedCap =
+    s.earn.daily_cap > 0 &&
+    s.earn.spend_per_chest > 0 &&
+    Math.floor((s.earn.today_spend + 1e-9) / s.earn.spend_per_chest) >= s.earn.daily_cap;
+  const earnCan = !!earnState && !earnState.capped && !earnForfeitedCap;
+  return dailyCan || earnCan;
+}
+
+/**
+ * Milliseconds until the next activity boundary (`starts_at`, `ends_at`,
+ * `daily.expires_at`, or next Shanghai midnight) that lies after `s.now`.
+ * Returns `0` when already crossed, or `null` when `s.now` is invalid.
+ */
+export function nextBoundaryDelayMs(
+  s: Pick<LotteryStatus, 'now' | 'starts_at' | 'ends_at' | 'daily'>,
+  nowMs: number,
+): number | null {
+  const snapAt = Date.parse(s.now);
+  if (!Number.isFinite(snapAt) || !Number.isFinite(nowMs)) return null;
+  const snapDay = shanghaiToday(new Date(snapAt));
+  // Asia/Shanghai is fixed UTC+08:00 with no DST.
+  const nextMidnight = Date.parse(`${snapDay}T00:00:00+08:00`) + 86_400_000;
+  const boundaries = [s.starts_at, s.ends_at, s.daily?.expires_at ?? null]
+    .map((x) => (x ? Date.parse(x) : NaN))
+    .concat(nextMidnight)
+    .filter((t) => Number.isFinite(t) && t > snapAt);
+  if (boundaries.length === 0) return null;
+  return Math.min(...boundaries.map((t) => Math.max(0, t - nowMs)), 2 ** 31 - 1);
+}
+
+/** Whether `nowMs` (server-aligned ms) has crossed any activity or Shanghai-day boundary since `s.now`. */
+export function statusCrossedBoundary(
+  s: Pick<LotteryStatus, 'now' | 'starts_at' | 'ends_at' | 'daily'>,
+  nowMs: number,
+): boolean {
+  const delay = nextBoundaryDelayMs(s, nowMs);
+  return delay !== null && delay <= 0;
+}
+
+export type FirstOpenBadgeMode = 'hot' | 'muted' | 'hidden';
+
+/**
+ * Presentation state for the header's first-open boost pill:
+ * - `'hot'` when tearing `packCount` packs right now actually triggers the boost;
+ * - `'muted'` when the boost is still live for an earn-pool pack queued behind
+ *   bought packs or still earnable today (avoiding an active highlight at 0 packs);
+ * - `'hidden'` when the boost is off, already used, or no earn-pool pack is held
+ *   or earnable today.
+ */
+export function firstOpenBadgeMode(
+  s: Pick<LotteryStatus, 'active' | 'chests' | 'earn' | 'buy' | 'daily' | 'bonus'>,
+  packCount = 1,
+): FirstOpenBadgeMode {
+  const b = s.bonus;
+  if (!b || !(b.first_open_boost > 1) || !b.first_open_ready) return 'hidden';
+  const dailyUnopened = s.daily?.unopened ?? 0;
+  const hasPoolMetadata =
+    typeof b.earn_chests === 'number' ||
+    typeof b.first_earn_pos === 'number' ||
+    typeof b.next_open_boosted === 'boolean';
+  if (hasPoolMetadata) {
+    if (s.chests > 0 && packHasFirstOpenBoost(b, packCount, dailyUnopened)) return 'hot';
+    if ((b.earn_chests ?? 0) > 0 || (b.first_earn_pos ?? 0) > 0) return 'muted';
+    return canEarnPackToday(s) ? 'muted' : 'hidden';
+  }
+  if (s.chests > 0 && dailyUnopened > 0) return 'hot';
+  if (canEarnPackToday(s)) return 'muted';
+  if (s.chests > 0 && !s.buy.enabled) return 'muted';
+  return 'hidden';
 }

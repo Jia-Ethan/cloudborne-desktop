@@ -65,7 +65,11 @@ export const PrizeCard = memo(function PrizeCard({
   const h = headline(draw);
   const isNone = draw.kind === 'none';
   const isLegendary = draw.rarity === 'legendary';
-  const sourceLabel = draw.source ? t(`lottery.source.${draw.source}`) : '';
+  const sourceLabel = draw.source
+    ? draw.source === 'bonus' && draw.pool === 'buy'
+      ? t('lottery.source.bonusBuy')
+      : t(`lottery.source.${draw.source}`)
+    : '';
   const vendor = h.kind === 'pack' ? matchVendorLogo(h.group) : null;
 
   return (

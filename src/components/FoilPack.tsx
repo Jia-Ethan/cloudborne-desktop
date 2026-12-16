@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, use
 import markPath from '../../brand/dist/mark-path.json';
 import type { Draw, LotteryBonus, LotteryStatus, Rarity } from '../api';
 import { useI18n } from '../i18n';
+import { packHasFirstOpenBoost } from '../lottery';
 import { lotterySfx } from '../lottery/lotterySound';
 import { AURORA_BANDS, PACK_SKINS, RARITY_BANDS, bestRarity, type PackSkin } from '../lottery/packThemes';
 import { Spring, clamp, createPose, rand, stepSprings } from '../lottery/spring';
@@ -52,6 +53,8 @@ interface FoilPackProps {
   packCount: number;
   /** Whether this pack is hidden (e.g. while Portal took over from embedded). */
   suspended?: boolean;
+  /** Disables starting a new tear without altering visuals (e.g. while buying or recovering). */
+  commitDisabled?: boolean;
   /** Spin in from the right on mount (true for portal consecutive pulls). */
   enterFromRight?: boolean;
   /** Previous skin id to avoid repeating twice in a row. */
@@ -145,6 +148,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
     packState,
     packCount,
     suspended = false,
+    commitDisabled = false,
     enterFromRight = false,
     excludeSkinId,
     bonus,
@@ -183,6 +187,14 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   const starRef = useRef<HTMLDivElement>(null);
   const hitRef = useRef<HTMLButtonElement>(null);
   const rimRefs = useRef<(HTMLElement | null)[]>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Mutable simulation state stored in refs for zero-GC 240Hz spring stepping.
   const simRef = useRef({
@@ -221,6 +233,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
       lt: number;
     },
     wasDrag: false,
+    suppressNextClick: false,
     viaKey: false,
     // Commit/API state
     commitCount: 1,
@@ -260,6 +273,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
     packState,
     packCount,
     suspended,
+    commitDisabled,
     skin,
     creases,
     onCommitOpen,
@@ -271,6 +285,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
     packState,
     packCount,
     suspended,
+    commitDisabled,
     skin,
     creases,
     onCommitOpen,
@@ -419,13 +434,21 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   };
 
   /** Resets visual clips and simulation to a fresh sealed pack. */
-  const resetPack = (freshAppearance: boolean, flyIn: boolean) => {
+  const resetPack = (freshAppearance: boolean, flyIn: boolean, suppressActiveGestureClick = false) => {
     const sim = simRef.current;
     clearTimeout(sim.settleTimer);
     if (freshAppearance) {
       const nextSkin = randomPickExcluding(PACK_SKINS, propsRef.current.skin);
       setSkin(nextSkin);
       setCreases(generateFoilCreases());
+    }
+    const activeDrag = sim.drag;
+    if (activeDrag && hitRef.current?.hasPointerCapture(activeDrag.id)) {
+      try {
+        hitRef.current.releasePointerCapture(activeDrag.id);
+      } catch {
+        /* ignore */
+      }
     }
     sim.tearPath = createTearPath(TEAR_SEGMENTS);
     sim.rimTrimmed.fill(false);
@@ -434,6 +457,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
     sim.resolvedRarity = null;
     sim.drag = null;
     sim.wasDrag = false;
+    sim.suppressNextClick = suppressActiveGestureClick && activeDrag !== null;
     sim.tearLast = 0;
     sim.tearDir = 1;
     sim.tearP.snap(0).set(0.1, 0);
@@ -799,7 +823,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   /** Commits the pack opening: calls `onCommitOpen` once and animates tear to completion. */
   const commitTear = (countOverride?: number, response = 0.22) => {
     const sim = simRef.current;
-    if (sim.committed || sim.state === 'done') return;
+    if (sim.committed || sim.state === 'done' || propsRef.current.commitDisabled) return;
     if (propsRef.current.packState !== 'ready') {
       lotterySfx.nope();
       setNudgeTick((n) => n + 1);
@@ -824,7 +848,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
     propsRef.current
       .onCommitOpen(count)
       .then((res) => {
-        if (!simRef.current.committed) return;
+        if (!mountedRef.current || !simRef.current.committed) return;
         simRef.current.pendingResult = res;
         const top = bestRarity(res.draws);
         simRef.current.resolvedRarity = top;
@@ -839,9 +863,10 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
         }
       })
       .catch((err) => {
+        if (!mountedRef.current) return;
         lotterySfx.rip(0);
         lotterySfx.nope();
-        resetPack(false, false);
+        resetPack(false, false, true);
         propsRef.current.onError(err);
       });
   };
@@ -886,7 +911,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   useImperativeHandle(ref, () => ({
     triggerTear(count?: number, viaKey = false) {
       const sim = simRef.current;
-      if (sim.committed || propsRef.current.suspended) return;
+      if (sim.committed || propsRef.current.suspended || propsRef.current.commitDisabled) return;
       lotterySfx.unlock();
       sim.viaKey = viaKey;
       if (sim.state === 'enter') {
@@ -1272,7 +1297,8 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   const onPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     const sim = simRef.current;
     sim.viaKey = false;
-    if (e.button !== 0 || sim.drag || sim.committed) return;
+    sim.suppressNextClick = false;
+    if (e.button !== 0 || sim.drag || sim.committed || propsRef.current.commitDisabled) return;
     lotterySfx.unlock();
     if (wrapRef.current) {
       const r = wrapRef.current.getBoundingClientRect();
@@ -1373,11 +1399,16 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
 
   const onClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     const sim = simRef.current;
+    if (sim.suppressNextClick) {
+      sim.suppressNextClick = false;
+      // Only suppress a synthesized pointer click from the aborted drag; allow keyboard activation (detail === 0).
+      if (e.detail !== 0) return;
+    }
     if (sim.wasDrag && e.detail) {
       sim.wasDrag = false;
       return;
     }
-    if (sim.committed) return;
+    if (sim.committed || propsRef.current.commitDisabled) return;
     lotterySfx.unlock();
     if (packState !== 'ready') {
       lotterySfx.nope();
@@ -1407,7 +1438,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
   );
 
   const pityHot = packState === 'ready' && !!bonus && bonus.pity_epic >= 2 && bonus.pity_left <= 3;
-  const firstBoost = packState === 'ready' && !!bonus && bonus.first_open_boost > 1 && bonus.first_open_ready;
+  const firstBoost = packState === 'ready' && packHasFirstOpenBoost(bonus, packCount, dailyUnopened);
   const batchGuarantee = packState === 'ready' && !!bonus && bonus.batch_rare >= 2 && packCount >= bonus.batch_rare;
   const isStacked = packState === 'ready' && packCount > 1;
   const editionLabel = lang === 'zh-CN' ? skin.zhName : skin.name;
@@ -1454,7 +1485,7 @@ export const FoilPack = forwardRef<FoilPackHandle, FoilPackProps>(function FoilP
                 <span className="pk-series">{editionLabel}</span>
               </div>
 
-              {firstBoost && (
+              {firstBoost && bonus && (
                 <span className="pk-boost-sticker">
                   {t('lottery.firstSticker', { x: bonus.first_open_boost })}
                 </span>

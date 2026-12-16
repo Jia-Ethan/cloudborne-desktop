@@ -306,8 +306,14 @@ export interface LotteryBonus {
   batch_rare: number;
   /** 1 = off. */
   first_open_boost: number;
-  /** The boost is still there for today's first spend or low-spend chest. */
+  /** The boost is still there for today's first earn-pool chest (spend, daily, redeem, or earn-pool bonus). */
   first_open_ready: boolean;
+  /** Unopened, unexpired earn-pool chests currently held. Older relays leave it out. */
+  earn_chests?: number;
+  /** 1-based open-queue position of the first held earn-pool chest (0 = none). Older relays leave it out. */
+  first_earn_pos?: number;
+  /** True iff opening 1 pack right now triggers first_open_boost. Older relays leave it out. */
+  next_open_boosted?: boolean;
 }
 
 export interface DailyChest {

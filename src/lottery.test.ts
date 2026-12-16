@@ -1,19 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import type { LotterySettings, Prize } from './api';
+import type { LotteryBonus, LotterySettings, LotteryStatus, Prize } from './api';
 import {
   activityPhase,
   balanceGained,
   batchSize,
   byRarity,
   buyMax,
+  canEarnPackToday,
   costCeiling,
   dailyState,
   earnProgress,
   extraChance,
+  firstOpenBadgeMode,
   fromShanghaiInput,
+  nextBoundaryDelayMs,
+  packHasFirstOpenBoost,
   payoutRatio,
   quotaLeft,
   shanghaiShort,
+  statusCrossedBoundary,
   toShanghaiInput,
   countdown,
   fromPercent,
@@ -412,5 +417,267 @@ describe('concurrency and pity boost prizes', () => {
   it('reads the headline from the draw detail', () => {
     expect(headline({ kind: 'concurrency', amount: 0, detail: { concurrency: 1 } })).toEqual({ kind: 'concurrency', n: 1 });
     expect(headline({ kind: 'pity_boost', amount: 0, detail: { skip: 5 } })).toEqual({ kind: 'pity', n: 5 });
+  });
+});
+
+describe('first-open boost visibility and pack sticker', () => {
+  const baseStatus = (
+    overrides: Partial<Pick<LotteryStatus, 'active' | 'chests' | 'earn' | 'buy' | 'daily' | 'bonus'>> = {},
+  ): Pick<LotteryStatus, 'active' | 'chests' | 'earn' | 'buy' | 'daily' | 'bonus'> => ({
+    active: true,
+    chests: 0,
+    earn: {
+      enabled: false,
+      spend_per_chest: 50,
+      daily_cap: 0,
+      today_spend: 8.32,
+      earned_today: 0,
+      quota: 0,
+      left_today: null,
+    },
+    buy: {
+      enabled: true,
+      price: 5,
+      daily_cap: 5,
+      bought_today: 0,
+      left_today: 5,
+    },
+    daily: {
+      enabled: true,
+      threshold: 20,
+      per_user: 1,
+      quota: 0,
+      given_today: 0,
+      left_today: null,
+      mine_today: 0,
+      unopened: 0,
+      expires_at: '2026-12-17T00:00:00+08:00',
+    },
+    bonus: {
+      pity_epic: 30,
+      pity_left: 2,
+      batch_rare: 5,
+      first_open_boost: 2,
+      first_open_ready: true,
+      earn_chests: 0,
+      first_earn_pos: 0,
+      next_open_boosted: false,
+    },
+    ...overrides,
+  });
+
+  const makeBonus = (overrides: Partial<LotteryBonus> = {}): LotteryBonus => ({
+    pity_epic: 30,
+    pity_left: 2,
+    batch_rare: 5,
+    first_open_boost: 2,
+    first_open_ready: true,
+    earn_chests: 0,
+    first_earn_pos: 0,
+    next_open_boosted: false,
+    ...overrides,
+  });
+
+  it('never stamps bought-only or empty queues with the first-open sticker', () => {
+    // Satone case: holding bought pack / buy-pool bonus pack only (first_earn_pos = 0).
+    expect(packHasFirstOpenBoost(makeBonus(), 1, 0)).toBe(false);
+    expect(packHasFirstOpenBoost(makeBonus(), 5, 0)).toBe(false);
+    // Already used today's earn-pool first open.
+    expect(packHasFirstOpenBoost(makeBonus({ first_open_ready: false, earn_chests: 1, first_earn_pos: 1, next_open_boosted: false }), 1, 1)).toBe(false);
+    // Boost turned off.
+    expect(packHasFirstOpenBoost(makeBonus({ first_open_boost: 1, earn_chests: 1, first_earn_pos: 1, next_open_boosted: false }), 1, 1)).toBe(false);
+  });
+
+  it('matches exact single and batch tear eligibility using first_earn_pos', () => {
+    // Daily or earn pack is first in queue.
+    const earnFirst = makeBonus({ earn_chests: 1, first_earn_pos: 1, next_open_boosted: true });
+    expect(packHasFirstOpenBoost(earnFirst, 1, 1)).toBe(true);
+    expect(packHasFirstOpenBoost(earnFirst, 5, 1)).toBe(true);
+
+    // Bought pack is #1, earn pack is #2: single tear hits buy (no boost), batch tear of >=2 reaches earn (boosted).
+    const buyThenEarn = makeBonus({ earn_chests: 1, first_earn_pos: 2, next_open_boosted: false });
+    expect(packHasFirstOpenBoost(buyThenEarn, 1, 0)).toBe(false);
+    expect(packHasFirstOpenBoost(buyThenEarn, 2, 0)).toBe(true);
+    expect(packHasFirstOpenBoost(buyThenEarn, 5, 0)).toBe(true);
+
+    // 12 bought packs ahead of earn pack: even max batch 10 does not reach position 13.
+    const deepEarn = makeBonus({ earn_chests: 1, first_earn_pos: 13, next_open_boosted: false });
+    expect(packHasFirstOpenBoost(deepEarn, 10, 0)).toBe(false);
+  });
+
+  it('falls back safely on older relays without pool queue metadata', () => {
+    const legacyReady: LotteryBonus = {
+      pity_epic: 30,
+      pity_left: 2,
+      batch_rare: 5,
+      first_open_boost: 2,
+      first_open_ready: true,
+    };
+    expect(packHasFirstOpenBoost(legacyReady, 1, 0)).toBe(false);
+    expect(packHasFirstOpenBoost(legacyReady, 1, 1)).toBe(true);
+
+    const legacyNextOnly: LotteryBonus = { ...legacyReady, next_open_boosted: true };
+    expect(packHasFirstOpenBoost(legacyNextOnly, 1, 0)).toBe(true);
+  });
+
+  it('computes whether an earn-pool pack can still be earned today', () => {
+    expect(canEarnPackToday(baseStatus())).toBe(true);
+    expect(canEarnPackToday(baseStatus({ active: false }))).toBe(false);
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          daily: { ...baseStatus().daily!, mine_today: 1 },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          daily: { ...baseStatus().daily!, left_today: 0 },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          daily: { ...baseStatus().daily!, enabled: false },
+          earn: { ...baseStatus().earn, enabled: true, daily_cap: 3, earned_today: 1 },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          daily: { ...baseStatus().daily!, enabled: false },
+          earn: { ...baseStatus().earn, enabled: true, daily_cap: 3, earned_today: 3 },
+        }),
+      ),
+    ).toBe(false);
+    // Forfeited at hold_cap: today_spend already met the daily threshold for all per_user slots, mine_today stayed 0.
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          earn: { ...baseStatus().earn, today_spend: 25 },
+          daily: { ...baseStatus().daily!, threshold: 20, per_user: 1, mine_today: 0 },
+        }),
+      ),
+    ).toBe(false);
+    // With per_user = 2 and spend $25, slot 1 may have forfeited at $20, but slot 2 ($40) is still earnable.
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          earn: { ...baseStatus().earn, today_spend: 25 },
+          daily: { ...baseStatus().daily!, threshold: 20, per_user: 2, mine_today: 0 },
+        }),
+      ),
+    ).toBe(true);
+    // Forfeited earn cap: spend already passed daily_cap * spend_per_chest while earned_today < daily_cap.
+    expect(
+      canEarnPackToday(
+        baseStatus({
+          daily: { ...baseStatus().daily!, enabled: false },
+          earn: { ...baseStatus().earn, enabled: true, spend_per_chest: 50, daily_cap: 2, earned_today: 1, today_spend: 120 },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('detects midnight and activity boundaries across Shanghai day rollovers', () => {
+    const snap = {
+      now: '2026-12-16T23:59:30+08:00',
+      starts_at: null,
+      ends_at: null,
+      daily: undefined,
+    };
+    expect(nextBoundaryDelayMs(snap, Date.parse('2026-12-16T23:59:45+08:00'))).toBe(15_000);
+    expect(statusCrossedBoundary(snap, Date.parse('2026-12-16T23:59:59+08:00'))).toBe(false);
+    expect(statusCrossedBoundary(snap, Date.parse('2026-12-17T00:00:00+08:00'))).toBe(true);
+    expect(nextBoundaryDelayMs(snap, Date.parse('2026-12-17T00:01:00+08:00'))).toBe(0);
+
+    const withEnd = {
+      now: '2026-12-16T12:00:00+08:00',
+      starts_at: null,
+      ends_at: '2026-12-16T12:05:00+08:00',
+      daily: undefined,
+    };
+    expect(nextBoundaryDelayMs(withEnd, Date.parse('2026-12-16T12:02:00+08:00'))).toBe(180_000);
+    expect(statusCrossedBoundary(withEnd, Date.parse('2026-12-16T12:05:00+08:00'))).toBe(true);
+  });
+
+  it('selects hot, muted, or hidden header badge mode accurately', () => {
+    // Satone screenshot state: 0 chests, daily pack still earnable -> muted (not hot!).
+    expect(firstOpenBadgeMode(baseStatus({ chests: 0 }), 1)).toBe('muted');
+    // Holding only bought pack while daily is earnable -> muted.
+    expect(firstOpenBadgeMode(baseStatus({ chests: 2 }), 1)).toBe('muted');
+    // Holding daily/earn pack at front -> hot!
+    expect(
+      firstOpenBadgeMode(
+        baseStatus({
+          chests: 1,
+          daily: { ...baseStatus().daily!, mine_today: 1, unopened: 1 },
+          bonus: makeBonus({ earn_chests: 1, first_earn_pos: 1, next_open_boosted: true }),
+        }),
+        1,
+      ),
+    ).toBe('hot');
+    // Holding [buy, earn]: muted for ×1, hot when user switches to ×2.
+    const mixed = baseStatus({
+      chests: 2,
+      daily: { ...baseStatus().daily!, enabled: false },
+      bonus: makeBonus({ earn_chests: 1, first_earn_pos: 2, next_open_boosted: false }),
+    });
+    expect(firstOpenBadgeMode(mixed, 1)).toBe('muted');
+    expect(firstOpenBadgeMode(mixed, 2)).toBe('hot');
+    // 0 earn chests AND cannot earn today (daily sold out, earn off) -> hidden.
+    expect(
+      firstOpenBadgeMode(
+        baseStatus({
+          chests: 2,
+          daily: { ...baseStatus().daily!, left_today: 0 },
+        }),
+        1,
+      ),
+    ).toBe('hidden');
+    // Activity ended and 0 earn chests -> hidden.
+    expect(firstOpenBadgeMode(baseStatus({ active: false, chests: 1 }), 1)).toBe('hidden');
+    // Already opened earn pack today -> hidden.
+    expect(
+      firstOpenBadgeMode(
+        baseStatus({
+          chests: 1,
+          bonus: makeBonus({ first_open_ready: false, earn_chests: 1, first_earn_pos: 1, next_open_boosted: false }),
+        }),
+        1,
+      ),
+    ).toBe('hidden');
+    // Older relay without earn_chests/first_earn_pos/next_open_boosted.
+    const legacyBonus: LotteryBonus = {
+      pity_epic: 30,
+      pity_left: 2,
+      batch_rare: 5,
+      first_open_boost: 2,
+      first_open_ready: true,
+    };
+    expect(firstOpenBadgeMode(baseStatus({ chests: 0, bonus: legacyBonus }), 1)).toBe('muted');
+    expect(
+      firstOpenBadgeMode(
+        baseStatus({
+          chests: 1,
+          daily: { ...baseStatus().daily!, unopened: 1 },
+          bonus: legacyBonus,
+        }),
+        1,
+      ),
+    ).toBe('hot');
+    expect(
+      firstOpenBadgeMode(
+        baseStatus({
+          chests: 1,
+          daily: { ...baseStatus().daily!, enabled: false },
+          bonus: legacyBonus,
+        }),
+        1,
+      ),
+    ).toBe('hidden');
   });
 });

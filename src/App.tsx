@@ -180,6 +180,7 @@ export function App() {
   // Shown only once the relay says the chest event is on.
   const [lotteryOn, setLotteryOn] = useState(false);
   const [chests, setChests] = useState(0);
+  const [reconciledLottery, setReconciledLottery] = useState<{ seq: number; status: LotteryStatus } | null>(null);
   // Shown only once the relay says the tables are open.
   const [ddzOn, setDdzOn] = useState(false);
   const [ddzStatus, setDdzStatus] = useState<DdzStatus | null>(null);
@@ -252,6 +253,8 @@ export function App() {
   const gen = useRef(0);
   // Monotonic sequence for `/auth/me` balance refreshes so slower earlier responses never clobber newer balances.
   const meFetchGuard = useRef(new LatestSeqGuard());
+  // Monotonic sequence for sidebar lottery status refreshes so late replies never clobber newer state.
+  const lotteryFetchGuard = useRef(new LatestSeqGuard());
 
   const loadStationAndSettings = useCallback(async () => {
     const g = gen.current;
@@ -337,9 +340,10 @@ export function App() {
 
   const checkLottery = useCallback(() => {
     const g = gen.current;
+    const seq = lotteryFetchGuard.current.next();
     api.lottery().then(
-      (s) => g === gen.current && lotteryStatus(s),
-      () => g === gen.current && setLotteryOn(false),
+      (s) => g === gen.current && lotteryFetchGuard.current.isLatest(seq) && lotteryStatus(s),
+      () => g === gen.current && lotteryFetchGuard.current.isLatest(seq) && setLotteryOn(false),
     );
   }, [lotteryStatus]);
 
@@ -583,6 +587,30 @@ export function App() {
       /* ignore transient refresh failure */
     }
   }, [uid, sessionGen, accountScopeKey, loadMembership, stationKey]);
+
+  const scopedLotteryStatus = useCallback(
+    (s: LotteryStatus) => {
+      if (gen.current !== sessionGen || activeScopeRef.current !== accountScopeKey) return;
+      lotteryStatus(s);
+    },
+    [sessionGen, accountScopeKey, lotteryStatus],
+  );
+
+  const reconcileLottery = useCallback(() => {
+    void refetchMeAndMembership();
+    void runScopedLatestRefresh({
+      capturedGen: sessionGen,
+      capturedScope: accountScopeKey,
+      getCurrentGen: () => gen.current,
+      getCurrentScope: () => activeScopeRef.current,
+      guard: lotteryFetchGuard.current,
+      fetcher: () => api.lottery(),
+      onCommit: (fresh) => {
+        lotteryStatus(fresh);
+        setReconciledLottery((prev) => ({ seq: (prev?.seq ?? 0) + 1, status: fresh }));
+      },
+    }).catch(() => {});
+  }, [refetchMeAndMembership, sessionGen, accountScopeKey, lotteryStatus]);
 
   const ddz = useDdz(switchingStation ? null : accountScopeKey, view === 'ddz', setToast, refetchMeAndMembership);
   const ann = useAnnouncements(switchingStation ? null : accountScopeKey);
@@ -954,7 +982,15 @@ export function App() {
               onToast={setToast}
             />
           ) : view === 'lottery' ? (
-            <LotteryView balance={user.balance} onBalance={refetchMeAndMembership} onStatus={lotteryStatus} />
+            <LotteryView
+              key={accountScopeKey ?? 'lottery'}
+              balance={user.balance}
+              onBalance={refetchMeAndMembership}
+              onStatus={scopedLotteryStatus}
+              onReconcile={reconcileLottery}
+              statusGuard={lotteryFetchGuard.current}
+              reconciledStatus={reconciledLottery}
+            />
           ) : view === 'ddz' ? (
             <DdzView
               userId={user.id}

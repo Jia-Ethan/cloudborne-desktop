@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import markPath from '../../brand/dist/mark-path.json';
 import { errorText, type Draw, type LotteryStatus, type Rarity } from '../api';
 import { useI18n } from '../i18n';
-import { balanceGained, batchSize, dollars } from '../lottery';
+import { balanceGained, batchSize, dollars, nextBoundaryDelayMs, statusCrossedBoundary } from '../lottery';
 import { lotterySfx, setLotterySoundOn, useLotterySoundOn } from '../lottery/lotterySound';
 import { CONFETTI_COLORS, bestRarity, isMysteryDraw } from '../lottery/packThemes';
 import { allSettled, clamp, createPose, rand, stepSprings, type Pose, type Spring } from '../lottery/spring';
@@ -18,8 +18,11 @@ const [MARK_X, MARK_Y, MARK_W, MARK_H] = markPath.viewBox;
 interface PackPortalProps {
   initialHandoff: PackHandoff;
   status: LotteryStatus;
+  skew: number;
   onCommitOpen: (count: number) => Promise<PackOpenResult>;
   onResultAccepted: (status: LotteryStatus) => void;
+  onRefresh: () => Promise<LotteryStatus | null>;
+  onBalance: () => void;
   onClose: () => void;
 }
 
@@ -133,13 +136,27 @@ function applyOptical(opt: OpticalEls, rarity: Rarity, isBack: boolean, nx: numb
  * unwind into an interactive 3D fan/gallery, supports Option B mystery card
  * flipping, and sleeps its physics loop at 0% CPU/GPU when settled.
  */
-export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccepted, onClose }: PackPortalProps) {
+export function PackPortal({
+  initialHandoff,
+  status,
+  skew,
+  onCommitOpen,
+  onResultAccepted,
+  onRefresh,
+  onBalance,
+  onClose,
+}: PackPortalProps) {
   const { t } = useI18n();
   const soundOn = useLotterySoundOn();
 
   const [portalMode, setPortalMode] = useState<PortalMode>('reveal');
   const [handoff, setHandoff] = useState<PackHandoff>(initialHandoff);
   const [nextPackCount, setNextPackCount] = useState<number>(initialHandoff.count);
+  const [nextOpening, setNextOpening] = useState(false);
+  const [nextRefreshing, setNextRefreshing] = useState(false);
+  const [nextBoundaryRetry, setNextBoundaryRetry] = useState(0);
+  const [nextBoundaryStale, setNextBoundaryStale] = useState(false);
+  const [syncedStatus, setSyncedStatus] = useState<LotteryStatus | null>(null);
   const [portalError, setPortalError] = useState('');
 
   // Ordered draws for the current reveal (highest rarity placed in dramatic focal slots).
@@ -179,6 +196,9 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
   latestHandoffRef.current = handoff;
   const onResultAcceptedRef = useRef(onResultAccepted);
   onResultAcceptedRef.current = onResultAccepted;
+  const mountedRef = useRef(true);
+  const nextOpeningRef = useRef(false);
+  nextOpeningRef.current = nextOpening;
 
   const acceptResult = useCallback((target: PackHandoff) => {
     if (acceptedHandoffRef.current === target) return;
@@ -334,7 +354,9 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
   }, [spreadReady, handoff, acceptResult]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       acceptResult(latestHandoffRef.current);
     };
   }, [acceptResult]);
@@ -836,13 +858,15 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
     };
   }, []);
 
+  const canClose = portalMode === 'reveal' ? spreadReady : !nextOpening;
+
   // Keyboard navigation inside the Portal (Escape, Arrows, Enter/Space).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (inspectedIdx !== null) {
           setInspectedIdx(null);
-        } else if (portalMode === 'next-pack' || spreadReady) {
+        } else if (canClose) {
           onClose();
         }
         return;
@@ -863,7 +887,7 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [portalMode, spreadReady, inspectedIdx, orderedDraws.length, onClose]);
+  }, [portalMode, spreadReady, canClose, inspectedIdx, orderedDraws.length, onClose]);
 
   // Compute non-spoiling batch summary (only sums cards already flipped face-up!).
   const revealedDraws = useMemo(
@@ -877,9 +901,84 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
   );
   const unflippedCount = unflippedIndices.length;
 
-  const liveStatus = handoff.status ?? status;
+  const liveStatus = syncedStatus ?? handoff.status ?? status;
+  const liveStatusRef = useRef(liveStatus);
+  liveStatusRef.current = liveStatus;
+  const skewRef = useRef(skew);
+  skewRef.current = skew;
   const leftPacks = liveStatus.chests;
   const nextBatch = batchSize(leftPacks);
+
+  const refreshNextStatus = useCallback(
+    (boundaryTriggered = false) => {
+      setNextRefreshing(true);
+      if (boundaryTriggered) setNextBoundaryStale(true);
+      void onRefresh()
+        .then((fresh) => {
+          if (!mountedRef.current || nextOpeningRef.current) return;
+          if (fresh) {
+            setSyncedStatus(fresh);
+            setNextBoundaryRetry(0);
+            setNextBoundaryStale(false);
+          } else if (boundaryTriggered) {
+            setNextBoundaryRetry((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current && boundaryTriggered) {
+            setNextBoundaryRetry((n) => n + 1);
+          }
+        })
+        .finally(() => {
+          if (mountedRef.current) setNextRefreshing(false);
+        });
+    },
+    [onRefresh],
+  );
+
+  // Lock stale next-pack commits at the exact boundary and refresh 1s past it (with capped backoff on failure).
+  useEffect(() => {
+    if (portalMode !== 'next-pack' || nextOpening || nextRefreshing || !liveStatus.enabled) return;
+    const delay = nextBoundaryDelayMs(liveStatus, Date.now() + skew);
+    if (delay === null) return;
+    const lockId =
+      delay > 0
+        ? setTimeout(() => {
+            if (!nextOpeningRef.current) setNextBoundaryStale(true);
+          }, delay)
+        : null;
+    if (delay === 0) setNextBoundaryStale(true);
+    const waitMs = delay > 0 ? delay + 1000 : Math.min(30_000, 1000 * 2 ** Math.min(nextBoundaryRetry, 5));
+    const refreshId = setTimeout(() => {
+      if (!nextOpeningRef.current) refreshNextStatus(true);
+    }, waitMs);
+    return () => {
+      if (lockId !== null) clearTimeout(lockId);
+      clearTimeout(refreshId);
+    };
+  }, [portalMode, nextOpening, nextRefreshing, nextBoundaryRetry, liveStatus, skew, refreshNextStatus]);
+
+  const handleNextCommitOpen = useCallback(
+    async (count: number): Promise<PackOpenResult> => {
+      if (statusCrossedBoundary(liveStatusRef.current, Date.now() + skewRef.current)) {
+        refreshNextStatus(true);
+        throw new Error(t('common.wait'));
+      }
+      setNextOpening(true);
+      setPortalError('');
+      try {
+        const res = await onCommitOpen(count);
+        if (!mountedRef.current) {
+          onResultAcceptedRef.current(res.status);
+        }
+        return res;
+      } catch (err) {
+        if (mountedRef.current) setNextOpening(false);
+        throw err;
+      }
+    },
+    [onCommitOpen, refreshNextStatus, t],
+  );
 
   const openAnother = (count: number) => {
     acceptResult(handoff);
@@ -893,9 +992,18 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
     }
     setFlash(false);
     setInspectedIdx(null);
+    setNextOpening(false);
+    setNextBoundaryRetry(0);
+    setSyncedStatus(null);
     setPortalError('');
     setNextPackCount(count);
     setPortalMode('next-pack');
+    if (statusCrossedBoundary(liveStatus, Date.now() + skew)) {
+      refreshNextStatus(true);
+    } else {
+      setNextRefreshing(false);
+      setNextBoundaryStale(false);
+    }
   };
 
   // Clip paths of the torn pack body and flying top strip during eject handoff.
@@ -958,7 +1066,7 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
         >
           <Icon name={soundOn ? 'volumeOn' : 'volumeOff'} className="size-[18px]" />
         </button>
-        {(spreadReady || portalMode === 'next-pack') && (
+        {canClose && (
           <button type="button" className="pk-chrome-btn" aria-label={t('common.close')} onClick={onClose}>
             <Icon name="close" className="size-[18px]" />
           </button>
@@ -1104,16 +1212,27 @@ export function PackPortal({ initialHandoff, status, onCommitOpen, onResultAccep
             mode="portal"
             packState={leftPacks > 0 ? 'ready' : 'locked'}
             packCount={Math.min(nextPackCount, Math.max(1, leftPacks))}
+            commitDisabled={nextRefreshing || nextBoundaryStale}
             enterFromRight
             excludeSkinId={handoff.skin.id}
             bonus={liveStatus.bonus}
             dailyUnopened={liveStatus.daily?.unopened ?? 0}
-            onCommitOpen={onCommitOpen}
+            onCommitOpen={handleNextCommitOpen}
             onOpened={(nextHandoff) => {
+              setNextOpening(false);
+              setNextRefreshing(false);
+              setNextBoundaryRetry(0);
+              setNextBoundaryStale(false);
+              setSyncedStatus(null);
               setHandoff(nextHandoff);
               setPortalMode('reveal');
             }}
-            onError={(err) => setPortalError(errorText(err, t('common.genericError')))}
+            onError={(err) => {
+              setNextOpening(false);
+              setPortalError(errorText(err, t('common.genericError')));
+              onBalance();
+              refreshNextStatus(false);
+            }}
           />
           <p className="pk-portal-hint">{t('lottery.dragHint')}</p>
         </div>
