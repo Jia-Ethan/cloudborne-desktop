@@ -8,7 +8,6 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::agent;
-use crate::ddz;
 
 use crate::api::{ApiKey, Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
@@ -34,9 +33,9 @@ pub async fn station_get(s: State<'_, Session>) -> Result<crate::station::Statio
 #[tauri::command]
 pub async fn station_switch(
     s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>,
-    line: State<'_, ddz::SharedLine>, station: String,
+    station: String,
 ) -> Result<StationSwitchResult> {
-    s.switch_station(&station, &auth, &line).await
+    s.switch_station(&station, &auth).await
 }
 
 #[tauri::command]
@@ -59,6 +58,14 @@ pub async fn membership_update_identity(s: State<'_, Session>, payload: Value) -
     let c = &s.client;
     let payload = &payload;
     s.authed(|a| async move { c.membership_update_identity(&a, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn membership_update_overdraft(s: State<'_, Session>, payload: Value) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.membership_update_overdraft(&a, payload).await }).await
 }
 
 #[tauri::command]
@@ -963,43 +970,6 @@ pub async fn lottery_buy(s: State<'_, Session>, count: u32) -> Result<serde_json
     s.authed(|a| async move { c.lottery_buy(&a, count).await }).await
 }
 
-// ---- 小丑斗地主 ----
-
-/// Whether the tables are open and at which stakes.
-#[tauri::command]
-pub async fn ddz_status(s: State<'_, Session>) -> Result<serde_json::Value> {
-    let s = &*s.current().await;
-    let c = &s.client;
-    s.authed(|a| async move { c.ddz(&a).await }).await
-}
-
-/// What the player or AI in `seat` has won from me, or lost to me, so far.
-#[tauri::command]
-pub async fn ddz_versus(s: State<'_, Session>, seat: u8) -> Result<serde_json::Value> {
-    let s = &*s.current().await;
-    let c = &s.client;
-    s.authed(|a| async move { c.ddz_versus(&a, seat).await }).await
-}
-
-/// Opens the table line (replacing any open one); snapshots arrive on `channel`.
-#[tauri::command]
-pub async fn ddz_connect(app: tauri::AppHandle, line: State<'_, ddz::SharedLine>, channel: Channel<ddz::Event>) -> Result<()> {
-    ddz::connect(app, &line, channel).await;
-    Ok(())
-}
-
-/// Sends one action to the table.
-#[tauri::command]
-pub async fn ddz_send(line: State<'_, ddz::SharedLine>, action: serde_json::Value) -> Result<()> {
-    ddz::send(&line, &action).await
-}
-
-#[tauri::command]
-pub async fn ddz_close(line: State<'_, ddz::SharedLine>) -> Result<()> {
-    ddz::close(&line).await;
-    Ok(())
-}
-
 // ---- Redeem codes ----
 
 /// Redeems a code for balance, concurrency or a subscription; returns the
@@ -1243,25 +1213,6 @@ pub async fn admin_lottery_settings(s: State<'_, Session>) -> Result<serde_json:
 pub async fn admin_lottery_save(s: State<'_, Session>, settings: serde_json::Value) -> Result<serde_json::Value> {
     let s = &*s.current().await;
     admin_call(s, Method::Put, "/lottery/settings", vec![], Some(settings)).await
-}
-
-#[tauri::command]
-pub async fn admin_ddz_settings(s: State<'_, Session>) -> Result<serde_json::Value> {
-    let s = &*s.current().await;
-    admin_call(s, Method::Get, "/ddz/settings", vec![], None).await
-}
-
-#[tauri::command]
-pub async fn admin_ddz_save(s: State<'_, Session>, settings: serde_json::Value) -> Result<serde_json::Value> {
-    let s = &*s.current().await;
-    admin_call(s, Method::Put, "/ddz/settings", vec![], Some(settings)).await
-}
-
-/// 小丑斗地主 games, players and money over the last `days` days.
-#[tauri::command]
-pub async fn admin_ddz_summary(s: State<'_, Session>, days: u32) -> Result<serde_json::Value> {
-    let s = &*s.current().await;
-    admin_call(s, Method::Get, "/ddz/summary", q(&[("days", &days.to_string())]), None).await
 }
 
 /// Active groups, for picking the group a token-pack prize pays for.

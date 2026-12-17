@@ -33,6 +33,7 @@ import {
   isPaymentOrderExpired,
   shouldRefreshOrdersAfterResumeError,
 } from '../paymentAccess';
+import { CreditReserveCard, shouldShowCreditReserve } from './CreditReserveCard';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 import { MemberSeal } from './MemberSeal';
@@ -154,9 +155,18 @@ export function WalletView({
           </div>
           <div className="flex items-center gap-2 text-sm tabular-nums">
             <span className="text-ink-3">{t('pay.currentBalance')}</span>
-            <strong className="text-[16px] font-bold">{dollars(user.balance)}</strong>
+            <strong className={`text-[16px] font-bold ${user.balance < 0 ? 'text-err' : ''}`}>{dollars(user.balance)}</strong>
           </div>
         </div>
+
+        {shouldShowCreditReserve(membership?.overdraft) && (
+          <CreditReserveCard
+            overdraft={membership!.overdraft!}
+            onUpdated={onBalanceChanged}
+            onSwitchToGlobal={onSwitchToGlobal}
+            onToast={onToast}
+          />
+        )}
 
         {tab === 'recharge' && (
           <RechargePane

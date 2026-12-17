@@ -295,14 +295,31 @@
     --cb-rim-color: rgba(169, 204, 242, 0.55);
   }
   .cbc-mcard[data-tier='L3'] {
-    background: linear-gradient(145deg, #202229 0%, #16181e 50%, #101116 100%);
+    background:
+      radial-gradient(120% 90% at 18% 0%, rgba(236, 208, 142, 0.08) 0%, transparent 55%),
+      linear-gradient(142deg, #1d1f24 0%, #111317 48%, #0a0b0e 100%);
     color: #f6ead2;
-    border-color: rgba(228, 195, 133, 0.36);
-    --cb-grain-opacity: 0.06;
-    --cb-sheen-color: rgba(242, 212, 152, 0.2);
-    --cb-foil-primary: rgba(244, 212, 148, 0.28);
-    --cb-foil-secondary: rgba(196, 148, 72, 0.2);
-    --cb-rim-color: rgba(245, 223, 176, 0.68);
+    border-color: rgba(228, 195, 133, 0.44);
+    box-shadow:
+      0 20px 44px -20px rgba(0, 0, 0, 0.72),
+      inset 0 1px 0 rgba(248, 228, 180, 0.24),
+      inset 0 -1px 0 rgba(164, 122, 52, 0.22);
+    --cb-grain-opacity: 0.08;
+    --cb-sheen-color: rgba(245, 220, 162, 0.24);
+    --cb-foil-primary: rgba(246, 218, 156, 0.3);
+    --cb-foil-secondary: rgba(196, 148, 72, 0.22);
+    --cb-rim-color: rgba(250, 232, 188, 0.76);
+  }
+  .cb-centurion-frame {
+    position: absolute;
+    inset: 8px;
+    z-index: 2;
+    pointer-events: none;
+    border-radius: 10px;
+    border: 1px solid rgba(232, 198, 132, 0.32);
+    box-shadow:
+      inset 0 0 0 3px rgba(10, 11, 14, 0.6),
+      inset 0 0 0 4px rgba(208, 166, 94, 0.2);
   }
   .cbc-mcard__mountain {
     position: absolute;
@@ -849,5 +866,195 @@
   /* Unified danger text color */
   .text-err {
     color: var(--danger);
+  }
+
+  /* ---------- L3 Credit Reserve (Wallet & Home) ---------- */
+  .cb-credit-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 8px;
+    margin-left: 4px;
+    border-radius: 999px;
+    border: 1px solid rgba(198, 154, 78, 0.45);
+    background: rgba(198, 154, 78, 0.12);
+    color: #8f6520;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: background-color 0.16s ease, border-color 0.16s ease;
+  }
+  .cb-credit-pill:hover {
+    background: rgba(198, 154, 78, 0.2);
+  }
+  html[data-theme='dark'] .cb-credit-pill {
+    color: #ecd08e;
+    border-color: rgba(236, 208, 142, 0.42);
+    background: rgba(236, 208, 142, 0.12);
+  }
+  .cb-credit-pill.is-warn {
+    border-color: rgb(217 119 6 / 0.5);
+    background: rgb(245 158 11 / 0.14);
+    color: #b45309;
+  }
+  html[data-theme='dark'] .cb-credit-pill.is-warn {
+    color: #fbbf24;
+  }
+
+  .cb-credit-reserve {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 16px;
+    padding: 15px 18px;
+    border-radius: 16px;
+    border: 1px solid rgba(196, 152, 78, 0.36);
+    background: linear-gradient(145deg, rgba(252, 247, 236, 0.92), rgba(248, 242, 230, 0.72));
+  }
+  html[data-theme='dark'] .cb-credit-reserve {
+    border-color: rgba(228, 195, 133, 0.34);
+    background: linear-gradient(145deg, rgba(28, 26, 23, 0.92), rgba(18, 19, 23, 0.88));
+  }
+  .cb-credit-reserve[data-tone='warn'] {
+    border-color: rgb(217 119 6 / 0.42);
+    background: linear-gradient(145deg, rgb(254 243 199 / 0.55), rgb(254 249 235 / 0.45));
+  }
+  html[data-theme='dark'] .cb-credit-reserve[data-tone='warn'] {
+    border-color: rgb(245 158 11 / 0.42);
+    background: linear-gradient(145deg, rgb(69 40 12 / 0.42), rgb(26 22 19 / 0.88));
+  }
+  .cb-credit-reserve[data-tone='danger'] {
+    border-color: rgb(220 38 38 / 0.38);
+    background: linear-gradient(145deg, rgb(254 226 226 / 0.52), rgb(254 242 242 / 0.4));
+  }
+  html[data-theme='dark'] .cb-credit-reserve[data-tone='danger'] {
+    border-color: rgb(248 113 113 / 0.4);
+    background: linear-gradient(145deg, rgb(69 20 20 / 0.46), rgb(26 19 21 / 0.88));
+  }
+  .cb-credit-reserve[data-tone='muted'] {
+    border-color: var(--line);
+    background: var(--surface);
+  }
+  .cb-credit-reserve__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .cb-credit-reserve__title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+  .cb-credit-reserve__pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: rgba(184, 140, 70, 0.16);
+    color: #845c1b;
+  }
+  html[data-theme='dark'] .cb-credit-reserve__pill {
+    background: rgba(236, 208, 142, 0.16);
+    color: #f0d399;
+  }
+  .cb-credit-reserve[data-tone='warn'] .cb-credit-reserve__pill {
+    background: rgb(245 158 11 / 0.18);
+    color: #b45309;
+  }
+  html[data-theme='dark'] .cb-credit-reserve[data-tone='warn'] .cb-credit-reserve__pill {
+    color: #fbbf24;
+  }
+  .cb-credit-reserve[data-tone='danger'] .cb-credit-reserve__pill {
+    background: rgb(239 68 68 / 0.16);
+    color: var(--danger);
+  }
+  .cb-credit-reserve[data-tone='muted'] .cb-credit-reserve__pill {
+    background: var(--quiet);
+    color: var(--ink-3);
+  }
+  .cb-credit-reserve__link {
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--ink-2);
+    cursor: pointer;
+    transition: color 0.15s ease;
+  }
+  .cb-credit-reserve__link:hover:not(:disabled) {
+    color: var(--ink);
+  }
+  .cb-credit-reserve__grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .cb-credit-reserve__stat {
+    display: grid;
+    gap: 2px;
+  }
+  .cb-credit-reserve__stat span {
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+  .cb-credit-reserve__stat em {
+    font-style: normal;
+    opacity: 0.85;
+  }
+  .cb-credit-reserve__stat strong {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+  .cb-credit-reserve__stat strong.is-due {
+    color: #b45309;
+  }
+  html[data-theme='dark'] .cb-credit-reserve__stat strong.is-due {
+    color: #fbbf24;
+  }
+  .cb-credit-reserve[data-tone='danger'] .cb-credit-reserve__stat strong.is-due {
+    color: var(--danger);
+  }
+  .cb-credit-reserve__stat small {
+    font-size: 10.5px;
+    color: var(--ink-3);
+  }
+  .cb-credit-reserve__bar {
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+  }
+  .cb-credit-reserve__bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #b58636, #e8c77f);
+    transition: width 0.36s var(--cb-ease-out);
+  }
+  .cb-credit-reserve[data-tone='warn'] .cb-credit-reserve__bar-fill {
+    background: #d97706;
+  }
+  .cb-credit-reserve[data-tone='danger'] .cb-credit-reserve__bar-fill {
+    background: var(--danger);
+  }
+  .cb-credit-reserve__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .cb-credit-reserve__note {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+  .cb-credit-reserve__cap-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 }

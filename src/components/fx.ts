@@ -1,4 +1,4 @@
-// Hand-rolled canvas effects for the lucky draw & DDZ: radial particle bursts,
+// Hand-rolled canvas effects for the lucky draw: radial particle bursts,
 // falling confetti, perspective pack confetti, gold coin rain, and lightning.
 // PackPortal drives all effects through `createFxEngine` on ONE shared canvas
 // with ONE rAF loop (zero idle GPU compositing, zero ctx.filter, zero shadowBlur).
@@ -570,7 +570,7 @@ export function createFxEngine(canvas: HTMLCanvasElement): FxEngine {
   };
 }
 
-/** Standalone helper kept for DDZ and other callers. */
+/** Standalone helper kept for one-shot canvas callers. */
 function runStandalone(canvas: HTMLCanvasElement, make: (w: number, h: number) => FxLayer) {
   const { ctx, width, height, dpr } = fit(canvas);
   if (!ctx) return () => {};

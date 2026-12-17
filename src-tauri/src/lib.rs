@@ -3,7 +3,6 @@ mod agent;
 mod api;
 mod backups;
 mod commands;
-mod ddz;
 mod desktop_auth;
 mod error;
 mod exports;
@@ -26,7 +25,6 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(session)
         .manage(agent::SharedRuns::default())
-        .manage(ddz::SharedLine::default())
         .manage(desktop_auth::SharedDesktopAuth::default())
         .setup(|app| {
             let config = app.config().app.windows.first().cloned().expect("main window config");
@@ -78,6 +76,7 @@ pub fn run() {
             commands::service_status_v2,
             commands::membership_info,
             commands::membership_update_identity,
+            commands::membership_update_overdraft,
             commands::payment_checkout_info,
             commands::payment_create_order,
             commands::payment_order_get,
@@ -114,11 +113,6 @@ pub fn run() {
             commands::lottery_status,
             commands::lottery_open,
             commands::lottery_buy,
-            commands::ddz_status,
-            commands::ddz_versus,
-            commands::ddz_connect,
-            commands::ddz_send,
-            commands::ddz_close,
             commands::redeem,
             commands::redeem_history,
             commands::token_packs,
@@ -144,9 +138,6 @@ pub fn run() {
             commands::admin_lottery_defaults,
             commands::admin_lottery_summary,
             commands::admin_lottery_draws,
-            commands::admin_ddz_settings,
-            commands::admin_ddz_save,
-            commands::admin_ddz_summary,
             commands::relay_origin,
             commands::set_language,
             commands::agent_models,

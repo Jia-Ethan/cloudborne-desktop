@@ -1,95 +1,7 @@
 import type { Announcement } from './announcements';
-import type { FeePolicy, Mode } from './ddz';
 import { invoke } from '@tauri-apps/api/core';
 
 export type ToolId = 'codex' | 'claude' | 'zcode' | 'grok' | 'pi' | 'dsh';
-
-/** 小丑斗地主 lobby as the relay reports it. */
-export interface DdzSettings {
-  enabled: boolean;
-  fee_enabled: boolean;
-  fee_bps: number;
-  /** Minimum balance required to enter, as a multiple of the base stake. */
-  min_balance_times: number;
-  /** 赖子场: closed, admins only (to try it before launch), or open to everyone. */
-  laizi?: 'off' | 'admin' | 'on';
-  /** 赖子场's own entry multiple; a deal there swings about twice as much. */
-  laizi_min_balance_times?: number;
-}
-export interface DdzStatus {
-  fee_policy?: FeePolicy;
-  enabled: boolean;
-  stakes: number[];
-  min_balance_times: number;
-  /** The modes this user may enter; relays before 赖子场 leave it out. */
-  modes?: Mode[];
-  /** 赖子场's entry multiple, sent when this user may enter it. */
-  laizi_min_balance_times?: number;
-}
-
-/** Running totals against one seat. `net` > 0: they lost that much to me; < 0: they won it from me. `fee` is the part of my winnings the platform kept. */
-export interface DdzVersusTally {
-  games: number;
-  opponent_games: number;
-  teammate_games: number;
-  won: number;
-  lost: number;
-  net: number;
-  fee: number;
-}
-export interface DdzVersusGame {
-  at: string;
-  base: number;
-  field: string;
-  opponent: boolean;
-  landlord: 'me' | 'them' | 'other';
-  won: boolean;
-  net: number;
-  fee: number;
-}
-/** My record against the player or AI in a seat at my table. For AI seats the tally is that hero's AI games, plus `all_bots`. */
-export interface DdzVersus extends DdzVersusTally {
-  bot: boolean;
-  name: string;
-  hero: string;
-  recent: DdzVersusGame[];
-  all_bots?: DdzVersusTally;
-}
-
-/** 小丑斗地主 money over a range, for admins. `platform_net` is what the AI seats won (+) or lost (−). */
-export interface DdzSummary {
-  since: string;
-  games: number;
-  bot_games: number;
-  players: number;
-  won: number;
-  platform_net: number;
-  fee_income?: number;
-  gross_won?: number;
-  total_net?: number;
-  unknown_seats?: number;
-  /** Games and the AI seats' result per mode; relays before 赖子场 leave it out. */
-  modes?: Partial<Record<Mode, { games: number; platform_net: number; fee_income: number }>>;
-  recent:
-    | {
-        id: string;
-        mode?: Mode;
-        base: number;
-        field: string;
-        landlord: number;
-        winner: number;
-        users: [number, number, number];
-        roles: [string, string, string];
-        names?: [string,string,string];
-        kinds?: [string,string,string];
-        gross_delta?: [number,number,number];
-        fee?: [number,number,number];
-        fee_policy?: FeePolicy;
-        delta: [number, number, number];
-        at: string;
-      }[]
-    | null;
-}
 
 export type StationId = 'global' | 'cn' | 'custom';
 
@@ -851,6 +763,49 @@ export interface UserMembershipInfo {
   perks?: MembershipTierPerks;
   daily_spend_alert_threshold?: number | null;
   concierge_contact?: string;
+  overdraft?: MembershipOverdraftStatus | null;
+}
+
+export interface MembershipOverdraftPolicy {
+  ratio_percent: number;
+  default_cap_cny: number;
+  min_fee_debt_cny: number;
+  grace_hours: number;
+  initial_fee_percent: number;
+  repeat_fee_percent: number;
+  repeat_interval_days: number;
+  cutoff_days: number;
+  cn_enabled: boolean;
+}
+
+export interface MembershipOverdraftStatus {
+  enabled: boolean;
+  eligible: boolean;
+  read_only: boolean;
+  currency?: string;
+  weekly_paid_spend: number;
+  base_limit: number;
+  effective_limit: number;
+  override_limit: number | null;
+  user_enabled: boolean;
+  user_self_cap: number | null;
+  balance: number;
+  principal_debt: number;
+  accrued_fee: number;
+  total_due: number;
+  available_credit: number;
+  in_overdraft: boolean;
+  in_grace_period: boolean;
+  frozen: boolean;
+  auto_frozen: boolean;
+  freeze_reason?: string;
+  cycle_started_at?: string | null;
+  grace_ends_at?: string | null;
+  next_fee_at?: string | null;
+  cutoff_at?: string | null;
+  snapshot_week_start?: string | null;
+  snapshot_updated_at?: string | null;
+  policy?: MembershipOverdraftPolicy;
 }
 
 export interface PaymentMethodLimit {
@@ -1220,8 +1175,6 @@ export const api = {
   /** `draws` is missing on relays without batch open; `draw` is always there. */
   lotteryOpen: (count = 1) => invoke<{ draws?: Draw[]; draw: Draw; status: LotteryStatus }>('lottery_open', { count }),
   lotteryBuy: (count: number) => invoke<{ bought: number; status: LotteryStatus }>('lottery_buy', { count }),
-  ddzStatus: () => invoke<DdzStatus>('ddz_status'),
-  ddzVersus: (seat: number) => invoke<DdzVersus>('ddz_versus', { seat }),
   redeem: (code: string) => invoke<RedeemItem>('redeem', { code }),
   redeemHistory: (page: number, pageSize: number) => invoke<Page<RedeemItem>>('redeem_history', { page, pageSize }),
   tokenPacks: () => invoke<TokenPack[]>('token_packs'),
@@ -1244,9 +1197,6 @@ export const api = {
   adminUserGroups: (id: number) => invoke<UserGroupConcurrency>('admin_user_groups', { id }),
   adminUserInviter: (id: number) => invoke<{ allowed: boolean }>('admin_user_inviter', { id }),
   adminUserSetInviter: (id: number, allowed: boolean) => invoke<{ allowed: boolean }>('admin_user_set_inviter', { id, allowed }),
-  adminDdzSettings: () => invoke<DdzSettings>('admin_ddz_settings'),
-  adminDdzSave: (settings: Partial<DdzSettings>) => invoke<DdzSettings>('admin_ddz_save', { settings }),
-  adminDdzSummary: (days: number) => invoke<DdzSummary>('admin_ddz_summary', { days }),
   adminLotterySettings: () => invoke<LotterySettings>('admin_lottery_settings'),
   /** Active groups; the token-pack prize editor offers the non-subscription ones. */
   adminGroups: () => invoke<AdminGroup[]>('admin_groups'),
@@ -1276,6 +1226,10 @@ export const api = {
     custom_title?: string;
     custom_seal?: string;
   }) => invoke<{ identity: MembershipUserIdentity; username: string }>('membership_update_identity', { payload }),
+  membershipUpdateOverdraft: (payload: {
+    user_enabled: boolean;
+    user_self_cap: number | null;
+  }) => invoke<MembershipOverdraftStatus>('membership_update_overdraft', { payload }),
   // v1.0 Online Payment & Orders
   paymentCheckoutInfo: () => invoke<PaymentCheckoutInfo>('payment_checkout_info'),
   paymentCreateOrder: (payload: Record<string, unknown>) => invoke<CreateOrderResult>('payment_create_order', { payload }),

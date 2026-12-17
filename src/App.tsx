@@ -3,7 +3,6 @@ import {
   api,
   errorText,
   isAdmin,
-  type DdzStatus,
   type LotteryStatus,
   type PublicSettings,
   type Rates,
@@ -50,7 +49,6 @@ import {
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
-import { useDdz } from './useDdz';
 
 // Lazy-loaded heavy secondary views to keep cold startup & main bundle fast.
 const WalletView = lazy(() => import('./components/WalletView').then((m) => ({ default: m.WalletView })));
@@ -60,11 +58,9 @@ const ProfileSettingsView = lazy(() =>
 );
 const PartnerView = lazy(() => import('./components/PartnerView').then((m) => ({ default: m.PartnerView })));
 const LotteryView = lazy(() => import('./components/LotteryView').then((m) => ({ default: m.LotteryView })));
-const DdzView = lazy(() => import('./components/DdzView').then((m) => ({ default: m.DdzView })));
 const AdminOverview = lazy(() => import('./components/AdminOverview').then((m) => ({ default: m.AdminOverview })));
 const AdminUsers = lazy(() => import('./components/AdminUsers').then((m) => ({ default: m.AdminUsers })));
 const AdminLottery = lazy(() => import('./components/AdminLottery').then((m) => ({ default: m.AdminLottery })));
-const AdminDdz = lazy(() => import('./components/AdminDdz').then((m) => ({ default: m.AdminDdz })));
 
 const RAIL_KEY = 'cloudborne.sidebar.rail';
 const ADMIN_KEY = 'cloudborne.sidebar.admin';
@@ -145,7 +141,6 @@ type View =
   | 'plaza'
   | 'wallet'
   | 'lottery'
-  | 'ddz'
   | 'keys'
   | 'agentAccess'
   | 'partner'
@@ -154,8 +149,7 @@ type View =
   | 'admin'
   | 'adminUsers'
   | 'adminUsage'
-  | 'adminLottery'
-  | 'adminDdz';
+  | 'adminLottery';
 
 export function App() {
   const { t, lang } = useI18n();
@@ -181,9 +175,6 @@ export function App() {
   const [lotteryOn, setLotteryOn] = useState(false);
   const [chests, setChests] = useState(0);
   const [reconciledLottery, setReconciledLottery] = useState<{ seq: number; status: LotteryStatus } | null>(null);
-  // Shown only once the relay says the tables are open.
-  const [ddzOn, setDdzOn] = useState(false);
-  const [ddzStatus, setDdzStatus] = useState<DdzStatus | null>(null);
   const [userFocus, setUserFocus] = useState<{ id: number; email: string } | null>(null);
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
@@ -347,22 +338,6 @@ export function App() {
     );
   }, [lotteryStatus]);
 
-  const checkDdz = useCallback(() => {
-    const g = gen.current;
-    api.ddzStatus().then(
-      (s) => {
-        if (g !== gen.current) return;
-        setDdzStatus(s);
-        setDdzOn(s.enabled);
-      },
-      () => {
-        if (g !== gen.current) return;
-        setDdzStatus(null);
-        setDdzOn(false);
-      },
-    );
-  }, []);
-
   /** Shows `u` (or the login page) with nothing left over from the previous account. */
   const enter = useCallback(
     (u: User | null, overrideStation?: string) => {
@@ -373,8 +348,6 @@ export function App() {
       setUserFocus(null);
       setLotteryOn(false);
       setChests(0);
-      setDdzOn(false);
-      setDdzStatus(null);
       setRates(null);
       setMembership(null);
       setCelebrateMembership(null);
@@ -386,13 +359,12 @@ export function App() {
         loadRates();
         loadMembership(u.id, overrideStation ?? stationKey);
         checkLottery();
-        checkDdz();
       } else {
         loadAuthCapabilities();
       }
       loadAccounts();
     },
-    [loadTools, loadRates, loadMembership, loadAccounts, loadAuthCapabilities, checkLottery, checkDdz, stationKey],
+    [loadTools, loadRates, loadMembership, loadAccounts, loadAuthCapabilities, checkLottery, stationKey],
   );
 
   const handleSwitchStation = useCallback(
@@ -545,7 +517,6 @@ export function App() {
             loadRates();
             loadMembership(u.id, currentStationId);
             checkLottery();
-            checkDdz();
           }
           return;
         } catch {
@@ -612,7 +583,6 @@ export function App() {
     }).catch(() => {});
   }, [refetchMeAndMembership, sessionGen, accountScopeKey, lotteryStatus]);
 
-  const ddz = useDdz(switchingStation ? null : accountScopeKey, view === 'ddz', setToast, refetchMeAndMembership);
   const ann = useAnnouncements(switchingStation ? null : accountScopeKey);
   const [annOpen, setAnnOpen] = useState(false);
   const { load: loadAnnouncements } = ann;
@@ -621,8 +591,7 @@ export function App() {
     loadAnnouncements();
   }, [view, loadAnnouncements]);
 
-  // The sign-in popup waits while a 斗地主 seat is taken: it would cover the table and its turn clock.
-  const annPopup = ann.popup.length > 0 && !ddz.table;
+  const annPopup = ann.popup.length > 0;
   const closeAnnouncements = useCallback(() => {
     if (annPopup) ann.dismissPopup();
     setAnnOpen(false);
@@ -792,11 +761,6 @@ export function App() {
                 )}
               </NavButton>
             )}
-            {(ddzOn || ddz.table) && (
-              <NavButton icon="spade" label={t('nav.ddz')} rail={rail} selected={view === 'ddz'} onClick={() => setView('ddz')}>
-                {ddz.table && view !== 'ddz' && <span className="nav-badge nav-badge-dot" aria-label={t('ddz.inGame')} />}
-              </NavButton>
-            )}
             <NavButton icon="pulse" label={t('nav.status')} rail={rail} selected={view === 'status'} onClick={() => setView('status')} />
             <NavButton icon="user" label={t('nav.profile')} rail={rail} selected={view === 'profile'} onClick={() => setView('profile')} />
           </nav>
@@ -830,7 +794,6 @@ export function App() {
                   />
                   <NavButton icon="chart" label={t('nav.adminUsage')} rail={rail} selected={view === 'adminUsage'} onClick={() => setView('adminUsage')} />
                   <NavButton icon="dice" label={t('nav.adminLottery')} rail={rail} selected={view === 'adminLottery'} onClick={() => setView('adminLottery')} />
-                  <NavButton icon="spade" label={t('nav.adminDdz')} rail={rail} selected={view === 'adminDdz'} onClick={() => setView('adminDdz')} />
                 </>
               )}
             </nav>
@@ -907,7 +870,7 @@ export function App() {
       {/* Keyed by station + account so every page's state and caches start fresh after a switch. */}
       <main
         key={`${stationKey}:${user.id}`}
-        className={`main-pane ${view === 'ddz' && ddz.table ? 'in-ddz-table' : ''} ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
+        className={`main-pane ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
       >
         <div className="aurora-header" aria-hidden />
         {switchingStation ? (
@@ -991,16 +954,6 @@ export function App() {
               statusGuard={lotteryFetchGuard.current}
               reconciledStatus={reconciledLottery}
             />
-          ) : view === 'ddz' ? (
-            <DdzView
-              userId={user.id}
-              balance={user.balance}
-              table={ddz.table}
-              conn={ddz.conn}
-              send={ddz.send}
-              previewStatus={ddzStatus}
-              onManage={isAdmin(user) ? () => setView('adminDdz') : undefined}
-            />
           ) : view === 'admin' && isAdmin(user) ? (
             <AdminOverview onOpenUser={openUser} onOpenLottery={() => setView('adminLottery')} />
           ) : view === 'adminUsers' && isAdmin(user) ? (
@@ -1009,8 +962,6 @@ export function App() {
             <UsageRecordsView admin />
           ) : view === 'adminLottery' && isAdmin(user) ? (
             <AdminLottery onOpenUser={openUser} onToast={setToast} />
-          ) : view === 'adminDdz' && isAdmin(user) ? (
-            <AdminDdz onOpenUser={openUser} onToast={setToast} />
           ) : (
             <div className="main-scroll">
               <div className="main-column">
@@ -1019,7 +970,6 @@ export function App() {
                     key={accountScopeKey}
                     membership={membership}
                     scopeKey={accountScopeKey}
-                    suppress={Boolean(ddz.table)}
                     onOpenMembership={() => setView('profile')}
                   />
                 )}
@@ -1027,7 +977,18 @@ export function App() {
                 <div className="balance-row rise" style={{ '--i': 0 } as CSSProperties}>
                   <div className="wallet">
                     <span className="wallet-label">{t('home.balance')}</span>
-                    <span className="wallet-amount">{dollars(user.balance)}</span>
+                    <span className={`wallet-amount ${user.balance < 0 ? 'text-err' : ''}`}>{dollars(user.balance)}</span>
+                    {membership?.overdraft && (membership.overdraft.total_due > 0 || (membership.overdraft.enabled && membership.overdraft.available_credit > 0 && user.balance <= 0)) && (
+                      <button
+                        type="button"
+                        className={`cb-credit-pill ${membership.overdraft.total_due > 0 && !membership.overdraft.in_grace_period ? 'is-warn' : ''}`}
+                        onClick={openWalletRecharge}
+                      >
+                        {membership.overdraft.total_due > 0
+                          ? t('wallet.credit.homeDue', { amount: dollars(membership.overdraft.total_due) })
+                          : t('wallet.credit.homeAvail', { amount: dollars(membership.overdraft.available_credit) })}
+                      </button>
+                    )}
                     <button
                       className="wallet-refresh"
                       title={t('home.refresh')}

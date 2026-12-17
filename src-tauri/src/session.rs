@@ -217,13 +217,13 @@ impl Session {
     }
 
     pub async fn switch_station(
-        &self, id: &str, auth: &SharedDesktopAuth, line: &crate::ddz::Line,
+        &self, id: &str, auth: &SharedDesktopAuth,
     ) -> Result<StationSwitchResult> {
-        self.switch_to(StationInfo::builtin(id)?, auth, line).await
+        self.switch_to(StationInfo::builtin(id)?, auth).await
     }
 
     async fn switch_to(
-        &self, station: StationInfo, auth: &SharedDesktopAuth, line: &crate::ddz::Line,
+        &self, station: StationInfo, auth: &SharedDesktopAuth,
     ) -> Result<StationSwitchResult> {
         let mut current = self.current.write().await;
         if !current.station.can_switch {
@@ -234,7 +234,6 @@ impl Session {
         // Start and cancel of long-running operations are serialized by
         // this gate. Their background tasks never wait for it to finish.
         auth.cancel();
-        crate::ddz::close(line).await;
         *current.pending_2fa.lock().await = None;
         if current.station != station {
             let next = StationSession::load(station.clone(), self.store.clone(), &self.device)?;
@@ -769,56 +768,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn station_switch_closes_the_live_ddz_socket_before_returning() {
-        use futures_util::StreamExt;
-        use tokio_tungstenite::tungstenite::Message;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileStore::new(dir.path().into()));
-        let session = Session::start(store, None).unwrap();
-        let auth = SharedDesktopAuth::default();
-        let line = crate::ddz::Line::default();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let global = StationInfo { origin, ..StationInfo::builtin("global").unwrap() };
-        session.switch_to(global, &auth, &line).await.unwrap();
-        let (opened, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let channel = tauri::ipc::Channel::new(move |event| {
-            if let tauri::ipc::InvokeResponseBody::Json(data) = event {
-                let value: Value = serde_json::from_str(&data).unwrap();
-                let _ = opened.send(value["state"].as_str().unwrap_or_default().to_owned());
-            }
-            Ok(())
-        });
-        {
-            let current = session.current().await;
-            sign_in(&current, 7).await;
-            crate::ddz::connect_station(current.clone(), &line, channel).await;
-        }
-        let (tcp, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
-        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        for state in ["connecting", "open"] {
-            let event = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-            assert_eq!(event, state);
-        }
-        session.switch_station("cn", &auth, &line).await.unwrap();
-        assert!(crate::ddz::send(&line, &Value::Null).await.is_err());
-        assert!(matches!(timeout(Duration::from_secs(5), ws.next()).await.unwrap(), Some(Ok(Message::Close(_)))));
-        assert!(events.recv().await.is_none());
-    }
-
-    #[tokio::test]
     async fn switching_cancels_passkey_and_2fa_and_restores_station_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let session = Session::start(store.clone(), None).unwrap();
         let auth = SharedDesktopAuth::default();
         let mut attempt = auth.begin(Some("en"));
-        let line = crate::ddz::Line::default();
         let global = session.current().await.clone();
         assert_eq!(global.client.origin(), crate::station::GLOBAL);
         *global.pending_2fa.lock().await = Some(Pending2fa { temp_token: "test".into(), remember: None });
-        assert!(session.switch_station("https://other.invalid", &auth, &line).await.is_err());
-        let result = session.switch_station("cn", &auth, &line).await.unwrap();
+        assert!(session.switch_station("https://other.invalid", &auth).await.is_err());
+        let result = session.switch_station("cn", &auth).await.unwrap();
         assert_eq!(result.station.origin, crate::station::CN);
         assert!(result.user.is_none() && result.accounts.is_empty());
         assert!(global.pending_2fa.lock().await.is_none());
@@ -827,7 +787,7 @@ pub(crate) mod tests {
         assert_eq!(restarted.current().await.station, result.station);
         let custom = Session::start(store.clone(), Some("https://test.invalid/")).unwrap();
         assert!(!custom.current().await.station.can_switch);
-        assert!(custom.switch_station("global", &auth, &line).await.is_err());
+        assert!(custom.switch_station("global", &auth).await.is_err());
         assert_eq!(store.get(PREFERENCE).unwrap().as_deref(), Some("cn"));
         assert_ne!(custom.current().await.station.namespace(),
             StationInfo::initial(store.as_ref(), Some("https://other.invalid")).namespace());
@@ -838,15 +798,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let auth = SharedDesktopAuth::default();
-        let line = crate::ddz::Line::default();
         let (origin, seen) = serve(vec![ok(json!({"id": 7, "email":"sg@example.org"}))]).await;
         store.set("session", &json!({"access_token":"legacy", "refresh_token":"legacy-refresh"}).to_string()).unwrap();
         let session = Session::start(store.clone(), None).unwrap();
         assert_eq!(session.current().await.active().await, Some(accounts::UNKNOWN));
-        let cn = session.switch_station("cn", &auth, &line).await.unwrap();
+        let cn = session.switch_station("cn", &auth).await.unwrap();
         assert!(cn.accounts.is_empty() && cn.user.is_none());
         let global = StationInfo { origin: origin.clone(), ..StationInfo::builtin("global").unwrap() };
-        let result = session.switch_to(global, &auth, &line).await.unwrap();
+        let result = session.switch_to(global, &auth).await.unwrap();
         assert_eq!(result.user.unwrap().id, 7);
         assert!(seen.await.unwrap()[0].contains("Bearer legacy"));
         assert!(store.get("session").unwrap().is_none());
@@ -858,7 +817,7 @@ pub(crate) mod tests {
             s.record_pending_agent_revoke(7, 2, s.client.origin()).unwrap();
         };
         save(&*session.current().await, "sg");
-        session.switch_station("cn", &auth, &line).await.unwrap();
+        session.switch_station("cn", &auth).await.unwrap();
         {
             let s = session.current().await;
             assert!(s.saved_login(7).await.is_none());
@@ -875,7 +834,7 @@ pub(crate) mod tests {
         assert_eq!(accounts::load_agent_pat(store.as_ref(), 7).unwrap().unwrap().token, "sg");
         // The loopback listener above has closed. Keep the saved login for a later retry.
         let offline = StationInfo { origin, ..StationInfo::builtin("global").unwrap() };
-        let result = session.switch_to(offline, &auth, &line).await.unwrap();
+        let result = session.switch_to(offline, &auth).await.unwrap();
         assert!(result.user.is_none());
         assert!(result.accounts[0].signed_in && result.accounts[0].has_password);
         assert_eq!(result.accounts[0].email, "sg@example.org");

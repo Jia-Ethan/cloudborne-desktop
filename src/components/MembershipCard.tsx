@@ -96,6 +96,7 @@ export function MembershipCard({
           <div className="cb-craft-surface__grain" aria-hidden />
           <div className="cb-craft-surface__sheen" aria-hidden />
           {(viewCode === 'L2' || viewCode === 'L3') && <div className="cb-craft-surface__foil" aria-hidden />}
+          {viewCode === 'L3' && <div className="cb-centurion-frame" aria-hidden />}
           {viewCode === 'L3' && <div className="cb-craft-surface__trace" aria-hidden />}
           <div className="cb-craft-surface__rim" aria-hidden />
 
@@ -183,6 +184,9 @@ export function MembershipCard({
                 )}
                 {viewPerks.monthly_statement_export && (
                   <span className="cbc-mcard__perk-chip">{t('member.perkStatement')}</span>
+                )}
+                {viewCode === 'L3' && (
+                  <span className="cbc-mcard__perk-chip">{t('member.perkCreditReserve')}</span>
                 )}
                 {(viewTier.promotion_concurrency_bonus ?? viewPerks.promotion_concurrency_bonus) > 0 && (
                   <span className="cbc-mcard__perk-chip">

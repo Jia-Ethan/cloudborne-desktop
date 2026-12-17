@@ -40,6 +40,16 @@ impl Client {
         .await
     }
 
+    pub async fn membership_update_overdraft(&self, access: &str, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http
+                .put(self.url("/api/v1/user/membership/overdraft"))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
     pub async fn payment_checkout_info(&self, access: &str) -> Result<Value> {
         self.send(
             self.http
