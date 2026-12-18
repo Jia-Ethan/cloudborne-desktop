@@ -6,7 +6,14 @@ Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、�
 
 ## 状态
 
-v1.0.4 已发布（2026-12-18；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）。已完成：
+v1.0.4 为当前公开 Latest 版本（2026-12-18；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）；**v1.0.6** 已打标签并完成 CI 构建（Draft Release `untagged-a4ab1a55498f9feb1bbe`，待手动发布，取代未发布的 `v1.0.5` Draft）。已完成：
+
+- 下线名印与雅称定制（v1.0.6，Draft 待发布，对齐 Relay `.229`）：
+  - 移除单字会员「名印 / 宋印」与自定义/预设「雅称」定制弹窗及卡片入口（删除 `MemberSeal.tsx`、`MemberIdentityModal.tsx`），全端统一展示规范等级名（云白 / 烟青 / 黛蓝 / 墨玉，自动忽略历史 `custom_title` / `custom_seal`），侧栏、账户菜单、每日问候、钱包与用量页改用简洁等级标识，升级祝贺弹窗改用极简圆形菱纹徽章；保留 `src/api.ts` 与 Rust 侧旧身份接口兼容旧版中转站。
+
+- 签账额度改名与宋韵 v7.1 会员卡升级（v1.0.5，已由 v1.0.6 Draft 取代，对齐 Relay `.227`）：
+  - 「信用备用金」更名为「签账额度」（保留「本周授信」口径），L3 墨玉会员卡正面直接展示可用额度、本周授信与待结金额，支持 3D 点击翻转至背面开关控制、自设上限与结清；宽限期/逾期/冻结提醒条在预览其他等级时保持可见。
+  - 升级宋韵四阶会员卡 v7.1 材质与 240Hz 弹簧微倾动效（L0 云白双凹凸素石、L1 烟青原版青底 + `src/utils/mistCanvas.ts` Canvas2D 流体烟雾、L2 黛蓝双轴宋锦织布、L3 墨玉纯玄墨脂灰与琥珀金脉纹）；加固签账额度同步（`PUT` 响应直写 + `LatestSeqGuard` 拦截迟到响应、拦截无效上限输入 `badInput`、对齐 Tailwind v4 `@layer components`）。
 
 - 下线斗地主与新增 L3 信用备用金状态卡（v1.0.4）：
   - **下线斗地主客户端与管理入口**：移除侧边栏「小丑斗地主」、牌桌、匹配/赖子场逻辑、相关样式及管理端「斗地主管理」页与 Rust 命令；保留钱包历史账单中的 `doudizhu`（`redeem.type.ddz`）流水类型显示。SG 服务端 `cloudborne_doudizhu_settings.enabled` 已同步关闭（`2026-12-17`）。
@@ -125,12 +132,12 @@ v1.0.4 已发布（2026-12-18；未做 Apple 公证和 Windows 代码签名；�
 - 登录状态不随网络变化失效：首次启动生成一个随机设备 ID，和令牌存在一起，放进 User-Agent（`CloudborneDesktop/<版本> (<系统>; device=<ID>)`）。中转站的会话绑定对这种 UA 只校验设备 ID，不校验 IP 和版本号；其他客户端仍按 IP + UA 校验。需要中转站 `0.2.8-cloudborne.8-devicebind` 及以上，旧版中转站上换网络仍会被要求重新登录。
 - 更新后不掉登录（v0.7）：刷新令牌是一次性的，中转站用过就作废。两个请求同时遇到 401 时只刷新一次，另一个直接用新令牌；刷新成功但存盘失败时新令牌仍留在内存里；中转站说旧令牌无效时，先看文件里是否已有别的进程存下的新令牌，有就接着用。设备 ID 读不出来时这次运行临时用一个，不覆盖已存的那个，免得会话绑定对不上。启动时检查登录失败（比如更新重启后网络还没好）会自动重试，不再直接显示登录页。
 - 窗口：macOS 用系统侧边栏材质做毛玻璃，标题栏隐藏、红绿灯嵌在侧边栏上；Windows 11 用 Mica；Windows 10 及更早是实心背景。页面从 `window.__CB_GLASS__`（`vibrancy` / `mica` / `none`）得知拿到的是哪种，见 `src-tauri/src/window.rs`。
-- 布局：左侧边栏（顶部国际站/大陆站切换器、新任务、搜索任务、首页、用量、钱包与充值、API 密钥、Agent 接入、模型广场、合伙人 [代理账号可见]、卡包、服务状态、会员与设置，管理员另有可折叠的「管理」组，再往下是任务列表 [置顶、最近、已封存]；v0.9.29 起 ⌘B 可收起成图标栏；底部显示会员铭牌与当前账号菜单：当前账号 [点击复制邮箱]、切换/添加账号、通行密钥、控制台、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变；外观支持跟随系统 / 浅色 / 深色三态切换。
+- 布局：左侧边栏（顶部国际站/大陆站切换器、新任务、搜索任务、首页、用量、钱包与充值、API 密钥、Agent 接入、模型广场、合伙人 [代理账号可见]、卡包、服务状态、会员与设置，管理员另有可折叠的「管理」组，再往下是任务列表 [置顶、最近、已封存]；v0.9.29 起 ⌘B 可收起成图标栏；底部显示会员等级标识与当前账号菜单：当前账号 [点击复制邮箱]、切换/添加账号、通行密钥、控制台、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变；外观支持跟随系统 / 浅色 / 深色三态切换。
 - 语言：简体中文和英文，首次按系统语言选择，可在登录页右上角或头像菜单里切换，不用重启。Rust 侧的报错和安装窗口提示通过 `set_language` 跟着切换。
 - 应用内更新：启动 3 秒后和每 6 小时静默检查一次，发现新版本时首页右上角出现「更新到 vX」、头像旁出现小红点，点了下载、安装、重启；头像菜单里的「检查更新」可以手动检查。更新源是本仓库 Latest Release 里的 `latest.json`，安装包用更新密钥签名（minisign，和苹果、微软的代码签名无关），客户端只装签名对得上的包。v0.9.4 起 macOS 上原地替换 `Cloudborne.app` 里的 `Contents`，不再整个换掉应用目录，所以更新后程序坞里不会多出第二个图标（从 v0.9.4 往后的更新生效；装 v0.9.4 本身仍由旧版完成，可能还会出现一次）。
 - 登录页左边是品牌面板（渐变缓慢流动，各工具标签绕图标转），首页各块依次淡入上移，连接时工具图标外圈转动，连上后状态点弹一下。系统开了「减少动态效果」时动画都关掉。
 - 新任务：描述问题，AI 在本机检查、配置、修复 AI 工具，见下一节。
-- 首页显示余额（含 L3 透支状态提示）与会员每日问候，点击可进入「钱包与充值」查看 L3 信用备用金状态卡并完成国际站与大陆站（需中转站 `.206` 开启直连支付代理，合伙人代管及大陆站本地管理/运维账号除外）的支付宝电脑网页端在线充值、待支付续付、查单、自助退款与兑换码；余额转账仅在国际站开放，大陆站未开启直连支付时自动回退国际站切换引导。
+- 首页显示余额（含 L3 透支状态提示）与会员每日问候，点击可进入「钱包与充值」查看 L3 签账额度状态卡（`v1.0.5` 起由「信用备用金」更名，保留「本周授信」；会员卡背面亦可翻转管理）并完成国际站与大陆站（需中转站 `.206` 开启直连支付代理，合伙人代管及大陆站本地管理/运维账号除外）的支付宝电脑网页端在线充值、待支付续付、查单、自助退款与兑换码；余额转账仅在国际站开放，大陆站未开启直连支付时自动回退国际站切换引导。
 - 用量：看整个账号（含网页上建的密钥）在今天、近 7 天、近 30 天（L1+）或近 90 天（L3）的花费、请求、Token 和缓存命中率，趋势图按缓存读取、输入、缓存写入、输出分层并可切换成看花费；厂商汇总支持展开查看逐模型明细、缓存命中与首字延迟（TTFT）；支持「概览 / 请求记录 / 异常请求」三标签，以及 CSV 账单导出（L2+）和 Markdown 月度对账单导出（L3，写入本机下载目录）。右上角可按客户端建的工具密钥筛选。数据来自 `/api/v1/usage/stats`、`/api/v1/usage/dashboard/snapshot-v2`、`/api/v1/usage` 及导出接口。缓存命中率 = 缓存读取 ÷（输入 + 缓存读取 + 缓存写入），花费只显示实际扣费。
 - API 密钥：列出账号下所有密钥（含网页上建的），每把显示所属分组和倍率（有专属倍率时显示专属的）、今日和近 7 天花费（v0.9.25 起请求带 `days: 7`，中转站 `.66` 之前忽略它、仍返回 30 天）、额度和限额用量、到期日。可以创建、编辑、停用/启用、删除；创建时选名称和分组，「更多设置」里有自定义密钥、有效期、总额度、5 小时/每日/7 天限额、IP 白名单和黑名单，规则和中转站网页一致。「使用方法」给出接口地址、密钥，以及 cURL、Python、Node.js 调用示例（Claude 分组用 Messages API，其余用 Chat Completions，示例模型取这把密钥能用的第一个对话模型），Claude、GPT、Gemini、Grok 分组可以一键导入 CC Switch（`ccswitch://` 链接，和网页控制台一样）。删除客户端给工具建的专用密钥前会提示工具会断开。接口：`GET/POST /api/v1/keys`、`PUT/DELETE /api/v1/keys/:id`、`POST /api/v1/usage/dashboard/api-keys-usage`。
 - 服务状态：默认接入零数字三态监控（`GET /api/v1/channel-monitor-v2/public-status`，48×30 分钟槽位），不展示百分比、延迟或内部 ID；大陆站（`channel_monitor_mode=v1`）或旧版中转站返回 HTTP 404 时自动降级至 legacy V1（`GET /api/v1/channel-monitors`）。页面打开时每分钟刷新。
@@ -195,7 +202,7 @@ CI（`.github/workflows/ci.yml`）在 macOS 和 Windows 上跑测试，并打包
 
 ## 目录
 
-- `src/`：界面（React + Tailwind），样式拆分为 `src/styles/{core,membership-tokens,v1-views,lottery,announcements}.css`；`src/theme.ts` 管三态主题，`src/membership.ts` 管宋韵四阶会员口径，`src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
+- `src/`：界面（React + Tailwind），样式拆分为 `src/styles/{core,membership-tokens,v1-views,lottery,announcements}.css`；`src/theme.ts` 管三态主题，`src/membership.ts` 管宋韵四阶会员口径，`src/utils/mistCanvas.ts` 管 L1 烟青 Canvas2D 流体烟雾，`src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
 - `src-tauri/src/`：`station.rs` 双站切换与存储隔离，`api.rs` / `api/relay.rs` / `api/exports.rs` 中转站接口与流式导出，`exports.rs` 下载目录导出防越界写入，`backups.rs` 本地工具备份统计与清理，`session.rs` 登录、令牌存储、Step-Up 与刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录与 PKCE 校验，`accounts.rs` 已保存账号列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
 - `brand/`：图标和 logo，全部从 `brand/build.mjs` 里的几何参数生成，不手改 SVG。
 - `docs/PLAN.md`：v0.1 的范围、技术栈和接口。
@@ -227,6 +234,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v1.0.4`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.4)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v1.0.4`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.4)（待发布草稿：`v1.0.6` Draft，CI `#50233441509`，取代未发布的 `v1.0.5` Draft），macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
