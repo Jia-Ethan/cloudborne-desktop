@@ -360,68 +360,160 @@ export function getDailyWelcomeText(code: TierCode, name: string, zh: boolean, d
   return line.replace('{name}', name);
 }
 
-/** Smooth 3D card micro-tilt + pointer sheen & anisotropic foil angle tracking. */
-export function useCardTilt(maxTiltDeg = 4.2) {
+export interface TierTiltProfile {
+  maxTiltDeg: number;
+  maxTiltXDeg: number;
+  maxTiltYDeg: number;
+  parallaxPx: number;
+  shadowPx: number;
+  stiffness: number;
+  damping: number;
+  ease: number;
+}
+
+export const TIER_TILT_PROFILES: Record<TierCode, TierTiltProfile> = {
+  L0: { maxTiltDeg: 2.2, maxTiltXDeg: 2.2, maxTiltYDeg: 1.5, parallaxPx: 3.5, shadowPx: 7, stiffness: 95, damping: 24, ease: 0.1 },
+  L1: { maxTiltDeg: 4.6, maxTiltXDeg: 4.6, maxTiltYDeg: 3.1, parallaxPx: 13, shadowPx: 14, stiffness: 112, damping: 15, ease: 0.13 },
+  L2: { maxTiltDeg: 4.4, maxTiltXDeg: 4.4, maxTiltYDeg: 3.0, parallaxPx: 8, shadowPx: 13, stiffness: 142, damping: 20, ease: 0.15 },
+  L3: { maxTiltDeg: 5.0, maxTiltXDeg: 5.0, maxTiltYDeg: 3.4, parallaxPx: 19, shadowPx: 18, stiffness: 116, damping: 19, ease: 0.12 },
+};
+
+const REST_MX = 72;
+const REST_MY = 26;
+
+/** Smooth 240Hz sub-stepped spring 3D card tilt + pointer optical & parallax driver. */
+export function useCardTilt(
+  options:
+    | number
+    | {
+        maxTiltDeg?: number;
+        maxTiltXDeg?: number;
+        maxTiltYDeg?: number;
+        parallaxPx?: number;
+        shadowPx?: number;
+        stiffness?: number;
+        damping?: number;
+        ease?: number;
+        suppressTilt?: boolean;
+        disabled?: boolean;
+      } = 4.2,
+) {
+  const maxTiltXDeg =
+    typeof options === 'number' ? options : (options.maxTiltXDeg ?? options.maxTiltDeg ?? 3.2);
+  const maxTiltYDeg =
+    typeof options === 'number' ? options : (options.maxTiltYDeg ?? options.maxTiltDeg ?? 3.2);
+  const parallaxPx = typeof options === 'number' ? 4.5 : (options.parallaxPx ?? 4.5);
+  const shadowPx = typeof options === 'number' ? 12 : (options.shadowPx ?? 12);
+  const stiffness = typeof options === 'number' ? 135 : (options.stiffness ?? 135);
+  const damping = typeof options === 'number' ? 20 : (options.damping ?? 20);
+  const suppressTilt = typeof options === 'number' ? false : Boolean(options.suppressTilt);
+  const disabled = typeof options === 'number' ? false : Boolean(options.disabled);
+
   const [style, setStyle] = useState<CSSProperties>({});
   const [tilting, setTilting] = useState(false);
   const raf = useRef<number | null>(null);
-  const target = useRef({ rx: 0, ry: 0, mx: 78, my: 20, foil: 128, active: 0 });
-  const current = useRef({ rx: 0, ry: 0, mx: 78, my: 20, foil: 128, active: 0 });
+  const lastTs = useRef<number>(0);
+  const target = useRef({ rx: 0, ry: 0, mx: REST_MX, my: REST_MY, foil: 128, active: 0 });
+  const current = useRef({ rx: 0, vrx: 0, ry: 0, vry: 0, mx: REST_MX, my: REST_MY, foil: 128, active: 0 });
+  const params = useRef({ maxTiltXDeg, maxTiltYDeg, parallaxPx, shadowPx, stiffness, damping, suppressTilt });
+  params.current = { maxTiltXDeg, maxTiltYDeg, parallaxPx, shadowPx, stiffness, damping, suppressTilt };
 
   const reduced = () =>
     typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 
-  const tick = useCallback(() => {
+  const tick = useCallback((ts: number) => {
     const c = current.current;
     const t = target.current;
-    const ease = 0.16;
-    c.rx += (t.rx - c.rx) * ease;
-    c.ry += (t.ry - c.ry) * ease;
-    c.mx += (t.mx - c.mx) * ease;
-    c.my += (t.my - c.my) * ease;
-    c.foil += (t.foil - c.foil) * ease;
-    c.active += (t.active - c.active) * ease;
+    const p = params.current;
+    const dt = Math.min(0.05, lastTs.current ? (ts - lastTs.current) / 1000 : 1 / 60);
+    lastTs.current = ts;
+
+    const sub = Math.max(1, Math.ceil(dt * 240));
+    const h = dt / sub;
+    const tgtRx = p.suppressTilt ? 0 : t.rx;
+    const tgtRy = p.suppressTilt ? 0 : t.ry;
+    for (let i = 0; i < sub; i++) {
+      c.vrx += ((tgtRx - c.rx) * p.stiffness - c.vrx * p.damping) * h;
+      c.rx += c.vrx * h;
+      c.vry += ((tgtRy - c.ry) * p.stiffness - c.vry * p.damping) * h;
+      c.ry += c.vry * h;
+    }
+
+    const follow = 1 - Math.exp(-12 * dt);
+    const fade = 1 - Math.exp(-9 * dt);
+    c.mx += (t.mx - c.mx) * follow;
+    c.my += (t.my - c.my) * follow;
+    c.foil += (t.foil - c.foil) * follow;
+    c.active += (t.active - c.active) * fade;
+
+    const nx = c.mx / 100;
+    const ny = c.my / 100;
+    const normX = (nx - 0.5) * 2;
+    const normY = (ny - 0.5) * 2;
+    const pxOff = -normX * p.parallaxPx * (0.2 + c.active * 0.8);
+    const pyOff = -normY * p.parallaxPx * (0.2 + c.active * 0.8);
+    const sxOff = p.suppressTilt ? 0 : -normX * p.shadowPx * c.active;
+    const syOff = p.suppressTilt ? 0 : -normY * p.shadowPx * 0.7 * c.active;
+    const lightAngle = (Math.atan2(0.5 - ny, 0.5 - nx) * 180) / Math.PI + 90;
 
     setStyle({
-      transform: `rotateX(${c.rx.toFixed(2)}deg) rotateY(${c.ry.toFixed(2)}deg)`,
-      ['--cb-mx' as string]: `${c.mx.toFixed(1)}%`,
-      ['--cb-my' as string]: `${c.my.toFixed(1)}%`,
-      ['--cb-foil-angle' as string]: `${c.foil.toFixed(1)}deg`,
+      ['--cb-tilt-rx' as string]: `${(p.suppressTilt ? 0 : c.rx).toFixed(3)}deg`,
+      ['--cb-tilt-ry' as string]: `${(p.suppressTilt ? 0 : c.ry).toFixed(3)}deg`,
+      ['--cb-mx' as string]: `${c.mx.toFixed(2)}%`,
+      ['--cb-my' as string]: `${c.my.toFixed(2)}%`,
+      ['--cb-nx' as string]: nx.toFixed(3),
+      ['--cb-ny' as string]: ny.toFixed(3),
+      ['--cb-px' as string]: `${(p.suppressTilt ? pxOff * 0.25 : pxOff).toFixed(2)}px`,
+      ['--cb-py' as string]: `${(p.suppressTilt ? pyOff * 0.25 : pyOff).toFixed(2)}px`,
+      ['--cb-sx' as string]: `${sxOff.toFixed(2)}px`,
+      ['--cb-sy' as string]: `${syOff.toFixed(2)}px`,
       ['--cb-tilt-active' as string]: c.active.toFixed(3),
+      ['--cb-light-angle' as string]: `${lightAngle.toFixed(1)}deg`,
+      ['--cb-foil-angle' as string]: `${c.foil.toFixed(1)}deg`,
     });
 
     const settled =
-      Math.abs(t.rx - c.rx) < 0.03 &&
-      Math.abs(t.ry - c.ry) < 0.03 &&
-      Math.abs(t.active - c.active) < 0.01;
+      Math.abs(tgtRx - c.rx) < 0.01 &&
+      Math.abs(tgtRy - c.ry) < 0.01 &&
+      Math.abs(c.vrx) < 0.02 &&
+      Math.abs(c.vry) < 0.02 &&
+      Math.abs(t.mx - c.mx) < 0.05 &&
+      Math.abs(t.my - c.my) < 0.05 &&
+      Math.abs(t.active - c.active) < 0.006;
     if (!settled) {
       raf.current = requestAnimationFrame(tick);
     } else {
       raf.current = null;
+      lastTs.current = 0;
     }
   }, []);
 
   const kick = useCallback(() => {
-    if (raf.current === null) raf.current = requestAnimationFrame(tick);
+    if (raf.current === null && typeof requestAnimationFrame === 'function') {
+      raf.current = requestAnimationFrame(tick);
+    }
   }, [tick]);
 
   useEffect(
     () => () => {
-      if (raf.current !== null) cancelAnimationFrame(raf.current);
+      if (raf.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf.current);
+      }
     },
     [],
   );
 
   const onPointerMove = useCallback(
     (e: PointerEvent<HTMLElement>) => {
-      if (reduced() || e.pointerType === 'touch') return;
+      if (disabled || reduced() || e.pointerType === 'touch') return;
       const r = e.currentTarget.getBoundingClientRect();
       if (!r.width || !r.height) return;
       const px = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
       const py = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+      const p = params.current;
       target.current = {
-        rx: (0.5 - py) * maxTiltDeg * 2,
-        ry: (px - 0.5) * maxTiltDeg * 2,
+        rx: p.suppressTilt ? 0 : (0.5 - py) * p.maxTiltXDeg * 2,
+        ry: p.suppressTilt ? 0 : (px - 0.5) * p.maxTiltYDeg * 2,
         mx: px * 100,
         my: py * 100,
         foil: 90 + px * 80 + (py - 0.5) * 35,
@@ -430,14 +522,26 @@ export function useCardTilt(maxTiltDeg = 4.2) {
       setTilting(true);
       kick();
     },
-    [kick, maxTiltDeg],
+    [disabled, kick],
   );
 
   const onPointerLeave = useCallback(() => {
-    target.current = { rx: 0, ry: 0, mx: 78, my: 20, foil: 128, active: 0 };
+    target.current = { rx: 0, ry: 0, mx: REST_MX, my: REST_MY, foil: 128, active: 0 };
     setTilting(false);
     kick();
   }, [kick]);
 
-  return { style, tilting, onPointerMove, onPointerLeave };
+  useEffect(() => {
+    if (disabled) onPointerLeave();
+  }, [disabled, onPointerLeave]);
+
+  useEffect(() => {
+    if (suppressTilt) {
+      target.current.rx = 0;
+      target.current.ry = 0;
+      kick();
+    }
+  }, [suppressTilt, kick]);
+
+  return { style, tilting, onPointerEnter: onPointerMove, onPointerMove, onPointerLeave };
 }

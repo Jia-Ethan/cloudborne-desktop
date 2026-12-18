@@ -246,6 +246,8 @@ export function App() {
   const meFetchGuard = useRef(new LatestSeqGuard());
   // Monotonic sequence for sidebar lottery status refreshes so late replies never clobber newer state.
   const lotteryFetchGuard = useRef(new LatestSeqGuard());
+  // Monotonic sequence for `/user/membership` refreshes so slower replies never overwrite newer overdraft edits.
+  const membershipFetchGuard = useRef(new LatestSeqGuard());
 
   const loadStationAndSettings = useCallback(async () => {
     const g = gen.current;
@@ -296,10 +298,11 @@ export function App() {
 
   const loadMembership = useCallback((forUserId?: number, forStation?: string) => {
     const g = gen.current;
-    api
+    const seq = membershipFetchGuard.current.next();
+    return api
       .membershipInfo()
       .then((info) => {
-        if (g !== gen.current) return;
+        if (g !== gen.current || !membershipFetchGuard.current.isLatest(seq)) return;
         setMembership(info);
         if (forUserId != null && info.enabled && info.eligible && !info.shadow_mode) {
           const code = normalizeTierCode(info.current_tier.code);
@@ -319,7 +322,9 @@ export function App() {
         }
       })
       .catch(() => {
-        if (g === gen.current) setMembership(null);
+        if (g === gen.current && membershipFetchGuard.current.isLatest(seq)) {
+          setMembership((prev) => prev);
+        }
       });
   }, []);
 
@@ -343,6 +348,7 @@ export function App() {
     (u: User | null, overrideStation?: string) => {
       gen.current++;
       meFetchGuard.current.invalidate();
+      membershipFetchGuard.current.invalidate();
       setUser(u);
       setView('home');
       setUserFocus(null);
@@ -940,6 +946,10 @@ export function App() {
               onSwitchStation={(target) => void handleSwitchStation(target)}
               onRefreshUser={refetchMeAndMembership}
               onRefreshMembership={() => loadMembership(user.id, stationKey)}
+              onOverdraftUpdated={(nextOd) => {
+                membershipFetchGuard.current.invalidate();
+                setMembership((prev) => (prev ? { ...prev, overdraft: nextOd } : prev));
+              }}
               onGoRecharge={openWalletRecharge}
               onUseExclusiveGroup={openCreateKeyForGroup}
               onToast={setToast}

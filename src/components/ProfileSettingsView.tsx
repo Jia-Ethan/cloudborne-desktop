@@ -5,6 +5,7 @@ import {
   errorText,
   type AlertWebhookChannelType,
   type AlertWebhookEventType,
+  type MembershipOverdraftStatus,
   type PublicSettings,
   type StationInfo,
   type ToolBackupsInfo,
@@ -46,6 +47,7 @@ export function ProfileSettingsView({
   onSwitchStation,
   onRefreshUser,
   onRefreshMembership,
+  onOverdraftUpdated,
   onGoRecharge,
   onUseExclusiveGroup,
   onToast,
@@ -58,6 +60,7 @@ export function ProfileSettingsView({
   onSwitchStation: (target: 'global' | 'cn') => void;
   onRefreshUser: () => Promise<void> | void;
   onRefreshMembership: () => Promise<void> | void;
+  onOverdraftUpdated?: (next: MembershipOverdraftStatus) => void;
   onGoRecharge: () => void;
   onUseExclusiveGroup: (groupId: number) => void;
   onToast: (msg: string) => void;
@@ -255,6 +258,9 @@ export function ProfileSettingsView({
               canRecharge={canUseOnlineTopup(publicSettings, user)}
               onRecharge={onGoRecharge}
               onCreateKeyForGroup={onUseExclusiveGroup}
+              onSwitchToGlobal={() => onSwitchStation('global')}
+              onToast={onToast}
+              onOverdraftUpdated={onOverdraftUpdated}
               onIdentityUpdated={() => {
                 void onRefreshMembership();
                 void onRefreshUser();
