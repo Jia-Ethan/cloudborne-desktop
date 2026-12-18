@@ -588,37 +588,6 @@ html[data-theme='dark'] .cb-tier-tag[data-tier='L3'] {
   color: #fae3ae;
 }
 
-/* ---------- Song Engraved Seal ---------- */
-.cb-seal {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--cb-seal-font);
-  font-weight: 700;
-  line-height: 1;
-  user-select: none;
-  flex-shrink: 0;
-  border-radius: 4px;
-  border: 1px solid currentColor;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 28%, transparent);
-}
-.cb-seal--xs { width: 18px; height: 18px; font-size: 10px; border-radius: 3px; }
-.cb-seal--sm { width: 26px; height: 26px; font-size: 13px; }
-.cb-seal--md { width: 38px; height: 38px; font-size: 18px; border-radius: 5px; }
-.cb-seal--lg { width: 52px; height: 52px; font-size: 24px; border-radius: 6px; }
-
-.cb-seal[data-tier='L0'] { color: var(--cb-tier-l0-accent); background: color-mix(in srgb, var(--cb-tier-l0-accent) 8%, transparent); }
-.cb-seal[data-tier='L1'] { color: #164b42; background: rgba(232, 246, 242, 0.72); }
-.cb-seal[data-tier='L2'] { color: #c7def7; background: rgba(25, 50, 86, 0.52); }
-.cb-seal[data-tier='L3'] { color: #fff0c2; background: rgba(24, 18, 10, 0.58); border-color: rgba(244, 210, 142, 0.72); }
-.cb-seal--paper[data-tier='L1'] { color: #1f5c52; background: rgba(58, 117, 107, 0.1); }
-.cb-seal--paper[data-tier='L2'] { color: #1c4274; background: rgba(37, 79, 133, 0.1); }
-.cb-seal--paper[data-tier='L3'] { color: #9c722c; background: rgba(184, 140, 70, 0.12); border-color: rgba(184, 140, 70, 0.55); }
-html[data-theme='dark'] .cb-seal--paper[data-tier='L1'] { color: #9ad8ce; background: rgba(58, 117, 107, 0.22); }
-html[data-theme='dark'] .cb-seal--paper[data-tier='L2'] { color: #b4d4f7; background: rgba(37, 79, 133, 0.28); }
-html[data-theme='dark'] .cb-seal--paper[data-tier='L3'] { color: #f0d399; background: rgba(228, 195, 133, 0.16); border-color: rgba(228, 195, 133, 0.52); }
-
 /* ---------- Celebration, Halo, Skeleton & Motion Kit ---------- */
 @keyframes cb-seal-stamp {
   0% { opacity: 0; transform: scale(1.42) rotate(-9deg) translateY(-6px); }

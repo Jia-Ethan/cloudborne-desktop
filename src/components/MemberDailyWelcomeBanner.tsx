@@ -4,14 +4,13 @@ import { dollars } from '../format';
 import { useI18n } from '../i18n';
 import {
   getDailyWelcomeText,
-  getEffectiveMemberIdentity,
+  getTierDisplayName,
   isHighTierCode,
   isMembershipActive,
   normalizeTierCode,
 } from '../membership';
 import { ymd } from '../usage';
 import { Icon } from './Icon';
-import { MemberSeal } from './MemberSeal';
 
 function dismissKey(scopeKey: string, day: string): string {
   return `cloudborne.welcome.dismissed.${scopeKey}.${day}`;
@@ -65,8 +64,8 @@ export function MemberDailyWelcomeBanner({
   const code = normalizeTierCode(membership.current_tier.code);
   if (!isHighTierCode(code)) return null;
 
-  const identity = getEffectiveMemberIdentity(membership, zh);
-  const message = getDailyWelcomeText(code, identity.displayName, zh, today);
+  const tierName = getTierDisplayName(membership.current_tier, zh);
+  const message = getDailyWelcomeText(code, tierName, zh, today);
   const saved = membership.member_savings_total_usd ?? 0;
 
   function dismiss() {
@@ -88,7 +87,9 @@ export function MemberDailyWelcomeBanner({
         <div className="cb-welcome-banner cb-craft-surface" data-tier={code}>
           <div className="cb-craft-surface__grain" aria-hidden />
           <div className="cb-welcome-banner__left">
-            <MemberSeal tier={code} label={identity.sealChar} size="sm" variant="paper" />
+            <span className="cb-tier-tag cb-tier-tag--compact" data-tier={code}>
+              {zh ? tierName : code}
+            </span>
             <div className="cb-welcome-banner__text">
               <span>{message}</span>
               {saved >= 0.01 && (

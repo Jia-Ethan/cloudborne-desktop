@@ -2,11 +2,10 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, displayName, errorText, type SavedAccount, type User, type UserMembershipInfo } from '../api';
 import { LANGS, useI18n } from '../i18n';
-import { getEffectiveMemberIdentity, normalizeTierCode } from '../membership';
+import { getTierDisplayName, normalizeTierCode } from '../membership';
 import { useTheme, type ThemeMode } from '../theme';
 import type { Updater } from '../update';
 import { Icon } from './Icon';
-import { MemberSeal } from './MemberSeal';
 import { updateLabel } from './UpdateButton';
 
 // The relay's own home is a landing page; the account pages start at /keys.
@@ -315,7 +314,9 @@ export function AccountMenu({
         </span>
         <span className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold">{displayName(user)}</span>
         {tierCode && tierCode !== 'L0' && membership && (
-          <MemberSeal tier={tierCode} label={getEffectiveMemberIdentity(membership, isZh).sealChar} size="xs" variant="paper" />
+          <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tierCode}>
+            {isZh ? getTierDisplayName(membership.current_tier, true) : tierCode}
+          </span>
         )}
         <Icon name="chevronUpDown" className="size-3.5 text-ink-3" />
         {offer && <span className="update-dot" />}

@@ -12,7 +12,7 @@ import {
   type UserMembershipInfo,
 } from '../api';
 import { useI18n } from '../i18n';
-import { getEffectiveMemberIdentity, getEffectiveUserPerks, normalizeTierCode } from '../membership';
+import { getEffectiveUserPerks, getTierDisplayName, normalizeTierCode } from '../membership';
 import {
   ALL_USER_RANGES,
   byVendor,
@@ -28,7 +28,6 @@ import {
 } from '../usage';
 import { Icon } from './Icon';
 import { Logo } from './Logo';
-import { MemberSeal } from './MemberSeal';
 import { MonthlyStatementModal } from './MonthlyStatementModal';
 import { ToolGlyph } from './ToolGlyph';
 import { UsageChart, type Metric } from './UsageChart';
@@ -279,7 +278,9 @@ export function UsageView({
             {membership?.eligible && savingsTotal >= 0.01 && (
               <div className="usage-savings-strip rise" style={{ '--i': 0 } as CSSProperties}>
                 <div className="flex items-center gap-2.5">
-                  <MemberSeal tier={tierCode} label={getEffectiveMemberIdentity(membership, isZh).sealChar} size="xs" variant="paper" />
+                  <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tierCode}>
+                    {isZh ? getTierDisplayName(membership.current_tier, true) : tierCode}
+                  </span>
                   <div className="text-[13px]">
                     <span className="text-ink-2">{t('member.savingsStripTitle')}</span>{' '}
                     <strong className="font-bold tabular-nums text-ok">{money(savingsTotal)}</strong>

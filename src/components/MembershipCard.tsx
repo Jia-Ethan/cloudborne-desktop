@@ -5,7 +5,6 @@ import { useI18n } from '../i18n';
 import {
   ceilGapCny,
   formatMembershipDiscount,
-  getEffectiveMemberIdentity,
   getTierDisplayName,
   getTierPerks,
   isMembershipActive,
@@ -19,8 +18,6 @@ import {
 import { BrandMark } from './BrandMark';
 import { shouldShowCreditReserve } from './CreditReserveCard';
 import { Icon } from './Icon';
-import { MemberIdentityModal } from './MemberIdentityModal';
-import { MemberSeal } from './MemberSeal';
 import { SongMountainBackdrop } from './SongMountainBackdrop';
 import { attachMistCanvas, type MistCanvasController } from '../utils/mistCanvas';
 
@@ -41,7 +38,7 @@ export function MembershipCard({
   canRecharge,
   onRecharge,
   onCreateKeyForGroup,
-  onIdentityUpdated,
+  onRefresh,
   onOverdraftUpdated,
   onSwitchToGlobal,
   onToast,
@@ -50,7 +47,7 @@ export function MembershipCard({
   canRecharge: boolean;
   onRecharge: () => void;
   onCreateKeyForGroup: (groupId: number) => void;
-  onIdentityUpdated: () => void;
+  onRefresh: () => void;
   onOverdraftUpdated?: (next: MembershipOverdraftStatus) => void;
   onSwitchToGlobal?: () => void;
   onToast?: (msg: string) => void;
@@ -58,7 +55,6 @@ export function MembershipCard({
   const { t, lang } = useI18n();
   const zh = lang === 'zh-CN';
   const [previewCode, setPreviewCode] = useState<TierCode | null>(null);
-  const [editingIdentity, setEditingIdentity] = useState(false);
   const [flipped, setFlipped] = useState(false);
   const [editingCap, setEditingCap] = useState(false);
   const [capInput, setCapInput] = useState('');
@@ -255,7 +251,7 @@ export function MembershipCard({
         onOverdraftUpdated?.(updated);
       }
       setEditingCap(false);
-      onIdentityUpdated();
+      onRefresh();
       onToast?.(t('wallet.credit.saved'));
     } catch (e) {
       onToast?.(errorText(e, t('common.genericError')));
@@ -286,11 +282,7 @@ export function MembershipCard({
 
   const viewTier = tiers.find((x) => normalizeTierCode(x.code) === viewCode) ?? membership.current_tier;
   const viewPerks = getTierPerks(viewTier);
-  const identity = getEffectiveMemberIdentity(membership, zh);
-  const heading = isPreviewing ? getTierDisplayName(viewTier, zh) : identity.displayName;
-  const customSealChar = (membership.identity?.custom_seal ?? '').trim();
-  const showCardSeal = !isPreviewing && currentCode === 'L3' && Boolean(customSealChar);
-  const sealChar = customSealChar || identity.sealChar;
+  const heading = getTierDisplayName(viewTier, zh);
   const discountLabel = formatMembershipDiscount(viewTier.discount_percent, zh);
   const savingsTotal = membership.member_savings_total_usd ?? 0;
   const savings30d = membership.member_savings_30d_usd ?? 0;
@@ -306,8 +298,6 @@ export function MembershipCard({
         Math.floor((membership.qualified_recharge_total / Math.max(1, membership.next_tier.min_recharge_cny)) * 100),
       )
     : 100;
-
-  const canCustomize = currentCode === 'L2' || currentCode === 'L3';
   const tierGroups = (membership.tier_exclusive_groups ?? []).filter(
     (g) => g.min_membership_tier === viewCode,
   );
@@ -413,7 +403,6 @@ export function MembershipCard({
             </div>
 
             <div className="cbc-mcard__right-top">
-              {showCardSeal && <MemberSeal tier={viewCode} label={sealChar} size="md" variant="card" />}
               {isPreviewing ? (
                 <button
                   type="button"
@@ -423,22 +412,11 @@ export function MembershipCard({
                   {t('member.backCurrent')}
                 </button>
               ) : (
-                <>
-                  {canCustomize && (
-                    <button
-                      type="button"
-                      className="cbc-mcard__action-btn"
-                      onClick={() => setEditingIdentity(true)}
-                    >
-                      {currentCode === 'L3' ? t('member.customizeL3') : t('member.customizeL2')}
-                    </button>
-                  )}
-                  {canRecharge && (
-                    <button type="button" className="cbc-mcard__action-btn" onClick={onRecharge}>
-                      {t('member.goRecharge')}
-                    </button>
-                  )}
-                </>
+                canRecharge && (
+                  <button type="button" className="cbc-mcard__action-btn" onClick={onRecharge}>
+                    {t('member.goRecharge')}
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -849,13 +827,6 @@ export function MembershipCard({
         </div>
       )}
 
-      {editingIdentity && (
-        <MemberIdentityModal
-          membership={membership}
-          onClose={() => setEditingIdentity(false)}
-          onSaved={onIdentityUpdated}
-        />
-      )}
     </section>
   );
 }

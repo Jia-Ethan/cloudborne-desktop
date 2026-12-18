@@ -181,33 +181,11 @@ export function getEffectiveMemberIdentity(
   zh: boolean,
 ): EffectiveMemberIdentity {
   const code = normalizeTierCode(m?.current_tier?.code);
-  const fallbackName = getTierDisplayName(m?.current_tier, zh);
-  const fallbackSeal = getTierSealChar(code, zh);
-  const id = m?.identity;
-  if (!id) return { displayName: fallbackName, sealChar: fallbackSeal, isCustomized: false };
-
-  if (code === 'L3') {
-    const customTitle = id.custom_title?.trim();
-    const customSeal = id.custom_seal?.trim();
-    if (customTitle || customSeal) {
-      return {
-        displayName: customTitle || fallbackName,
-        sealChar: customSeal || fallbackSeal,
-        isCustomized: true,
-      };
-    }
-  }
-  if ((code === 'L2' || code === 'L3') && id.preset_id && id.preset_id !== 'default') {
-    const preset = id.presets?.find((p) => p.id === id.preset_id);
-    if (preset) {
-      return {
-        displayName: (zh ? preset.title_zh : preset.title_en) || fallbackName,
-        sealChar: (zh ? preset.seal_zh : preset.seal_en) || fallbackSeal,
-        isCustomized: true,
-      };
-    }
-  }
-  return { displayName: fallbackName, sealChar: fallbackSeal, isCustomized: false };
+  return {
+    displayName: getTierDisplayName(m?.current_tier, zh),
+    sealChar: getTierSealChar(code, zh),
+    isCustomized: false,
+  };
 }
 
 /** Exact cent-ceiling gap computed purely in 8dp BigInt units (matches Go shopspring/decimal). */
@@ -340,7 +318,7 @@ const WELCOME_LINES: Record<'L1' | 'L2' | 'L3', { zh: string[]; en: string[] }> 
   },
   L3: {
     zh: [
-      '墨玉生辉，{name}，全站尊享通道、90 天账单与私印礼遇为你常驻。',
+      '墨玉生辉，{name}，全站尊享通道、90 天账单与签账额度为你常驻。',
       '玄墨鎏金，{name}，欢迎归案，愿今日灵感与算力皆丰沛。',
       '玉润无声，{name}，尊享并发与全线专属模型已为你就位。',
     ],

@@ -4,11 +4,9 @@ import type { UserMembershipInfo } from '../api';
 import { useI18n } from '../i18n';
 import {
   formatMembershipDiscount,
-  getEffectiveMemberIdentity,
   getTierDisplayName,
   normalizeTierCode,
 } from '../membership';
-import { MemberSeal } from './MemberSeal';
 import { SongMountainBackdrop } from './SongMountainBackdrop';
 
 export function MemberTierUpgradeModal({
@@ -24,7 +22,6 @@ export function MemberTierUpgradeModal({
   const zh = lang === 'zh-CN';
   const code = normalizeTierCode(membership.current_tier.code);
   const tierName = getTierDisplayName(membership.current_tier, zh);
-  const identity = getEffectiveMemberIdentity(membership, zh);
   const discount = formatMembershipDiscount(membership.current_tier.discount_percent, zh);
 
   useEffect(() => {
@@ -46,9 +43,24 @@ export function MemberTierUpgradeModal({
       >
         <SongMountainBackdrop className="cbc-mcard__mountain" />
         <div className="cb-craft-surface__grain" aria-hidden />
-        <div className="cb-celebrate-seal relative z-10">
+        <div className="cb-celebrate-seal relative z-10" data-tier={code}>
           <span className="cb-celebrate-ripple" aria-hidden />
-          <MemberSeal tier={code} label={identity.sealChar} size="lg" variant="paper" />
+          <span className="cb-celebrate-emblem" data-tier={code} aria-hidden>
+            <svg viewBox="0 0 24 24" className="size-6" fill="none">
+              <path
+                d="M12 2.5 21.5 12 12 21.5 2.5 12 12 2.5Z"
+                stroke="currentColor"
+                strokeWidth="1.35"
+                fill="currentColor"
+                fillOpacity="0.14"
+              />
+              <path
+                d="M12 7.5 16.5 12 12 16.5 7.5 12 12 7.5Z"
+                fill="currentColor"
+                fillOpacity="0.88"
+              />
+            </svg>
+          </span>
         </div>
         <div className="relative z-10 space-y-2">
           <div className="flex items-center justify-center gap-2">

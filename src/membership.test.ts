@@ -59,7 +59,7 @@ describe('membership helpers', () => {
     expect(pSub.basePercent).toBe(99);
   });
 
-  it('resolves L2 presets, L3 custom seals, and strict L0 perks defaults', () => {
+  it('ignores legacy custom titles/seals/presets and resolves strict L0 perks defaults', () => {
     expect(getEffectiveUserPerks(baseMembership).usage_history_days).toBe(7);
     expect(formatMembershipDiscount(100, true)).toBe('');
     expect(formatMembershipDiscount(100, false)).toBe('');
@@ -91,9 +91,14 @@ describe('membership helpers', () => {
       },
     };
     expect(getEffectiveMemberIdentity(l3, true)).toEqual({
-      displayName: '青崖居士',
-      sealChar: '崖',
-      isCustomized: true,
+      displayName: '墨玉',
+      sealChar: '墨',
+      isCustomized: false,
+    });
+    expect(getEffectiveMemberIdentity(l3, false)).toEqual({
+      displayName: 'Obsidian Jade',
+      sealChar: 'L3',
+      isCustomized: false,
     });
     expect(getEffectiveUserPerks(l3).usage_history_days).toBe(90);
     expect(getEffectiveUserPerks(l3).monthly_statement_export).toBe(true);

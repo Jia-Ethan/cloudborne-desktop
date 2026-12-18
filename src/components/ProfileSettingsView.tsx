@@ -261,7 +261,7 @@ export function ProfileSettingsView({
               onSwitchToGlobal={() => onSwitchStation('global')}
               onToast={onToast}
               onOverdraftUpdated={onOverdraftUpdated}
-              onIdentityUpdated={() => {
+              onRefresh={() => {
                 void onRefreshMembership();
                 void onRefreshUser();
               }}

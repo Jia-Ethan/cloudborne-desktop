@@ -24,7 +24,6 @@ import { KeysView } from './components/KeysView';
 import { Login } from './components/Login';
 import { Mark } from './components/Mark';
 import { MemberDailyWelcomeBanner } from './components/MemberDailyWelcomeBanner';
-import { MemberSeal } from './components/MemberSeal';
 import { MemberTierUpgradeModal } from './components/MemberTierUpgradeModal';
 import { StationSwitcher } from './components/StationSwitcher';
 import { StatusView } from './components/StatusView';
@@ -41,7 +40,7 @@ import { useI18n } from './i18n';
 import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
 import {
   formatMembershipDiscount,
-  getEffectiveMemberIdentity,
+  getTierDisplayName,
   isMembershipActive,
   normalizeTierCode,
   tierRank,
@@ -829,14 +828,22 @@ export function App() {
               <span className="sidebar-tier-plaque__main">
                 {memberTierCode ? (
                   <>
-                    <MemberSeal
-                      tier={memberTierCode}
-                      label={getEffectiveMemberIdentity(membership, isZh).sealChar}
-                      size="xs"
-                      variant={memberTierCode === 'L3' ? 'card' : 'paper'}
-                    />
+                    {memberTierCode !== 'L0' ? (
+                      <svg className="size-3 shrink-0" viewBox="0 0 12 12" fill="none" aria-hidden>
+                        <path
+                          d="M6 1 11 6 6 11 1 6 6 1Z"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                          fill="currentColor"
+                          fillOpacity="0.22"
+                        />
+                        <circle cx="6" cy="6" r="1.35" fill="currentColor" />
+                      </svg>
+                    ) : (
+                      <span className="size-1.5 shrink-0 rounded-full bg-current opacity-50" aria-hidden />
+                    )}
                     <span className="sidebar-tier-plaque__label">
-                      {getEffectiveMemberIdentity(membership, isZh).displayName}
+                      {`${memberTierCode} · ${getTierDisplayName(membership.current_tier, isZh)}`}
                     </span>
                   </>
                 ) : membership.ineligible_reason === 'high_concurrency_vip' || membership.ineligible_reason === 'locked' ? (

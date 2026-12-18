@@ -14,7 +14,6 @@ import {
 import { cny, computeRechargeFee, dollars } from '../format';
 import { useI18n } from '../i18n';
 import {
-  getEffectiveMemberIdentity,
   getTierDisplayName,
   normalizeTierCode,
   projectMembershipAfterRecharge,
@@ -36,7 +35,6 @@ import {
 import { CreditReserveCard, shouldShowCreditReserve } from './CreditReserveCard';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
-import { MemberSeal } from './MemberSeal';
 import { RedeemView } from './RedeemView';
 import { when } from './WinnerSheet';
 
@@ -397,7 +395,6 @@ function RechargePane({
       currentName: getTierDisplayName(membership.current_tier, isZh),
       projectedName: getTierDisplayName(proj.projectedTier, isZh),
       nextName: proj.nextTierAfterRecharge ? getTierDisplayName(proj.nextTierAfterRecharge, isZh) : '',
-      sealChar: getEffectiveMemberIdentity(membership, isZh).sealChar,
       willUpgrade: proj.willUpgradeTier,
       remaining: proj.remainingToNextTier,
       additionalConc: proj.additionalConcurrency,
@@ -807,7 +804,9 @@ function RechargePane({
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <MemberSeal tier={tierPreview.currentCode} label={tierPreview.sealChar} size="xs" variant="paper" />
+                <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tierPreview.currentCode}>
+                  {tierPreview.currentCode}
+                </span>
                 <span className="text-xs font-semibold truncate">{tierPreview.currentName}</span>
                 {tierPreview.willUpgrade && (
                   <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tierPreview.displayCode}>
