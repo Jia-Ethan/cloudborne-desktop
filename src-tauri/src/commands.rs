@@ -9,7 +9,9 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::agent;
 
-use crate::api::{ApiKey, Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
+#[cfg(test)]
+use crate::api::ApiKey;
+use crate::api::{Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::desktop_auth::SharedDesktopAuth;
 use crate::error::{Error, Result};
@@ -1453,7 +1455,7 @@ pub async fn agent_send(
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
-        Ok(agent::Prepared { api_key: key.key, owner, agent_pat })
+        Ok(agent::Prepared { api_key: key.key, owner, agent_pat, http: s.client.http.clone(), vendor: selected.vendor })
     }.await;
     let prep = match prepared {
         Ok(prep) => prep,

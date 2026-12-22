@@ -212,7 +212,7 @@ impl Conn {
 }
 
 /// Adds streamed text to an item, creating it if the stream got there first.
-fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str) {
+pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str) {
     let items = &mut session.turns.last_mut().expect("turn").items;
     let i = match items.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id)) {
         Some(i) => i,
@@ -226,7 +226,7 @@ fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type
     let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: text.to_string() });
 }
 
-fn emit(session: &mut store::Session, ch: &Channel<Event>, item: Value) {
+pub(super) fn emit(session: &mut store::Session, ch: &Channel<Event>, item: Value) {
     upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
     let _ = ch.send(Event::Item { item });
 }
@@ -249,7 +249,7 @@ pub(super) async fn drive(
     mut stop_rx: oneshot::Receiver<()>,
     mut answer_rx: mpsc::UnboundedReceiver<Answer>,
 ) -> Result<Outcome> {
-    let work = crate::tools::home_dir();
+    let work = opts.workdir.as_deref().map(PathBuf::from).unwrap_or_else(crate::tools::home_dir);
     let tmp = root.join("tmp").join(&opts.session);
     let images = super::save_images(&tmp, &opts.images)?;
 
@@ -557,7 +557,7 @@ mod tests {
         let bin = PathBuf::from(std::env::var("CLOUDBORNE_TEST_CODEX").expect("CLOUDBORNE_TEST_CODEX"));
         let origin = std::env::var("CLOUDBORNE_TEST_UPSTREAM").expect("CLOUDBORNE_TEST_UPSTREAM");
         let root = tempfile::tempdir().unwrap();
-        let prep = Prepared { api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
+        let prep = Prepared { http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
         let id = uuid::Uuid::new_v4().to_string();
         let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, };
         store::save(root.path(), &session).unwrap();
@@ -650,7 +650,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
         let bin = PathBuf::from(env("CLOUDBORNE_TEST_CODEX"));
-        let prep = Prepared { api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None };
+        let prep = Prepared { http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None };
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         // Built from JSON so the test does not depend on every field Session has.

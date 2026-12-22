@@ -8,6 +8,8 @@
 //! in `store`.
 
 mod appserver;
+mod builtin;
+mod protocol;
 pub mod catalog;
 mod instructions;
 mod runtime;
@@ -146,7 +148,7 @@ fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool
          memories = false\n\
          \n\
          [shell_environment_policy]\n\
-         exclude = [\"{PAT_ENV}\"]\n\
+         exclude = [\"{PAT_ENV}\", \"{KEY_ENV}\"]\n\
          \n\
          [projects.{work}]\n\
          trust_level = \"untrusted\"\n"
@@ -205,14 +207,50 @@ fn is_retry_notice(msg: &str) -> bool {
 }
 
 pub struct Prepared {
+    pub http: reqwest::Client,
+    pub vendor: String,
     pub api_key: String,
     pub owner: store::Owner,
     pub agent_pat: Option<String>,
 }
 
+async fn prepare_work(root: &Path, opts:&mut SendOptions, session:&mut store::Session)->Result<()> {
+    use crate::workbench;
+    let requested = opts.workdir.as_deref().filter(|s|!s.trim().is_empty());
+    let mut work = match requested.or(session.workdir.as_deref()) {
+        Some(dir) => workbench::directory(dir)?,
+        None => {
+            let dir=root.join("projects").join(&session.id);
+            std::fs::create_dir_all(&dir).map_err(|e|Error::io(&dir,e))?;
+            workbench::directory(&dir.to_string_lossy())?
+        }
+    };
+    if session.worktree_branch.is_some() {
+        let path=session.workdir.as_deref().ok_or_else(||Error::Config("Missing worktree".into()))?;
+        if requested.is_none() || requested==session.base_workdir.as_deref() || requested==Some(path) {
+            work=workbench::directory(path)?;
+        } else {
+            session.base_workdir=None;
+            session.worktree_branch=None;
+        }
+    }
+    if opts.use_worktree==Some(true) && session.worktree_branch.is_none() {
+        let created=workbench::create(&work,Some(&session.title)).await?;
+        work=PathBuf::from(created.worktree_path);
+        session.base_workdir=Some(created.base_workdir);
+        session.worktree_branch=Some(created.branch);
+    }
+    opts.workdir=Some(work.to_string_lossy().into_owned());
+    if session.harness!=opts.harness || session.workdir!=opts.workdir {session.thread_id=None;}
+    session.workdir=opts.workdir.clone();
+    session.model=Some(opts.model.clone());
+    session.harness=opts.harness.clone();
+    store::save_if_present(root,session)
+}
+
 /// Runs one turn to completion, streaming events to `ch` and recording the
 /// result in the session file.
-pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
+pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let root = root();
     let key = (prep.owner.clone(), opts.session.clone());
     let turn = store::Turn {
@@ -223,7 +261,7 @@ pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: C
         failure: None,
     };
 
-    let (stop_tx, stop_rx) = oneshot::channel();
+    let (stop_tx, mut stop_rx) = oneshot::channel();
     let (answer_tx, answer_rx) = mpsc::unbounded_channel();
     let mut session = {
         let mut turns = runs.turns.lock().await;
@@ -234,13 +272,24 @@ pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: C
         turns.insert(key.clone(), RunningTurn { stop: Some(stop_tx), answers: answer_tx });
         session
     };
-    let outcome = match runtime_bin(&runs, &root, &ch).await {
-        Ok(bin) if std::env::var("CLOUDBORNE_AGENT_RUNNER").is_ok_and(|v| v == "exec") => {
-            drive_exec(&root, &bin, &opts, &prep, &mut session, &ch, stop_rx).await
+    let outcome = async {
+        prepare_work(&root, &mut opts, &mut session).await?;
+        match opts.harness.as_deref().unwrap_or("builtin") {
+            "builtin" => builtin::drive(&opts,&prep,&mut session,&ch,stop_rx,answer_rx).await,
+            "codex" => {
+                let bin = tokio::select! {
+                    _ = &mut stop_rx => return Ok(Outcome::Stopped),
+                    bin = runtime_bin(&runs,&root,&ch) => bin?,
+                };
+                if std::env::var("CLOUDBORNE_AGENT_RUNNER").is_ok_and(|v| v=="exec") {
+                    drive_exec(&root,&bin,&opts,&prep,&mut session,&ch,stop_rx).await
+                } else {
+                    appserver::drive(&root,&bin,&opts,&prep,&mut session,&ch,stop_rx,answer_rx).await
+                }
+            }
+            _ => Err(Error::Other("Unknown CLI harness".into())),
         }
-        Ok(bin) => appserver::drive(&root, &bin, &opts, &prep, &mut session, &ch, stop_rx, answer_rx).await,
-        Err(e) => Err(e),
-    };
+    }.await;
     let turn = session.turns.last_mut().expect("turn just pushed");
     let event = match outcome {
         Ok(Outcome::Done) => {
@@ -258,7 +307,7 @@ pub async fn run_turn(runs: SharedRuns, opts: SendOptions, prep: Prepared, ch: C
         }
         Err(e) => {
             let message = e.to_string();
-            let kind = if turn.items.is_empty() && runtime::installed(&root).is_none() { "runtime" } else { classify(&message) };
+            let kind = if opts.harness.as_deref()==Some("codex") && turn.items.is_empty() && runtime::installed(&root).is_none() { "runtime" } else { classify(&message) };
             turn.status = "failed".into();
             turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
             Event::Failed { kind, message }
@@ -280,7 +329,7 @@ enum Outcome {
 
 /// Our Codex binary, downloading it first if this is the first task.
 async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>) -> Result<PathBuf> {
-    if let Some(b) = runtime::installed(root) {
+    if let Some(b) = tools::detect::locate_cli(tools::ToolId::Codex,&tools::home_dir()).or_else(||runtime::installed(root)) {
         return Ok(b);
     }
     let _guard = runs.install.lock().await;
@@ -301,13 +350,14 @@ fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Resul
     let mut cmd = tokio::process::Command::new(bin);
     // A GUI app's PATH is minimal; give the agent the user's usual tool dirs,
     // plus the ripgrep that ships with the runtime.
-    let mut path: Vec<PathBuf> = tools::detect::search_path(work);
+    let mut path: Vec<PathBuf> = tools::detect::search_path(&tools::home_dir());
     if let Some(v) = runtime::vendor(root) {
         path.insert(0, v.join("codex-path"));
     }
     if let Ok(joined) = std::env::join_paths(path) {
         cmd.env("PATH", joined);
     }
+    cmd.env_remove("OPENAI_API_KEY").env_remove("OPENAI_BASE_URL");
     cmd.env("CODEX_HOME", &home)
         .env(KEY_ENV, &prep.api_key)
         .current_dir(work)
@@ -360,7 +410,7 @@ async fn drive_exec(
     ch: &Channel<Event>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<Outcome> {
-    let work = tools::home_dir();
+    let work = opts.workdir.as_deref().map(PathBuf::from).unwrap_or_else(tools::home_dir);
     let tmp = root.join("tmp").join(&opts.session);
     let images = save_images(&tmp, &opts.images)?;
 
@@ -608,6 +658,7 @@ mod tests {
         let root = dir.path();
         let work = root.join("work");
         let mut prep = Prepared {
+            http: reqwest::Client::new(), vendor: "openai".into(),
             api_key: "dummy-key".into(),
             owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),

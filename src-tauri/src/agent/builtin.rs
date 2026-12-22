@@ -1,0 +1,463 @@
+use super::{
+    appserver::{self, emit, Answer},
+    protocol::{Call, Wire},
+    store, Event, Outcome, Prepared, SendOptions,
+};
+use crate::{
+    error::{Error, Result},
+    workbench,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
+use tauri::ipc::Channel;
+use tokio::sync::{mpsc, oneshot};
+
+fn fail(msg: &str) -> Error {
+    Error::Other(msg.into())
+}
+fn uid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn bounded(mut s: String) -> String {
+    if s.len() > 64 * 1024 {
+        s.truncate(s.floor_char_boundary(64 * 1024));
+        s.push_str("\n[truncated]");
+    }
+    s
+}
+fn sensitive(path: &Path) -> bool {
+    path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy().to_lowercase();
+        name.starts_with(".env")
+            || matches!(
+                name.as_str(),
+                ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".cloudborne-desktop"
+                    | "keys"
+                    | "auth.json"
+                    | "credentials"
+                    | "credentials.json"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".git"
+            )
+    })
+}
+
+// Only an exact absolute reference in the current user's prompt can grant
+// access outside the root. Tool output and previous turns never grant it.
+fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
+    let p = Path::new(path);
+    if sensitive(p) || p.components().any(|c| c == Component::ParentDir) {
+        return Err(fail("Restricted project path"));
+    }
+    if !p.is_absolute() {
+        return Ok((root.into(), path.to_owned()));
+    }
+    if let Ok(rel) = p.strip_prefix(root) {
+        return Ok((root.into(), rel.to_string_lossy().into()));
+    }
+    let exact = user
+        .split_whitespace()
+        .any(|word| word.trim_matches(['"', '\'', '\u{60}', ',']) == path)
+        || ['"', '\'', '\u{60}']
+            .iter()
+            .any(|quote| user.contains(&format!("{quote}{path}{quote}")));
+    if !exact || p.is_symlink() {
+        return Err(fail("Path outside project"));
+    }
+    let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
+    let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
+    let parent = workbench::directory(&parent.to_string_lossy())?;
+    if sensitive(&parent) {
+        return Err(fail("Restricted path"));
+    }
+    Ok((parent, name.to_string_lossy().into()))
+}
+
+struct Turn<'a> {
+    session: &'a mut store::Session,
+    ch: &'a Channel<Event>,
+    answers: mpsc::UnboundedReceiver<Answer>,
+    work: &'a Path,
+    prompt: &'a str,
+}
+
+impl Turn<'_> {
+    async fn ask(&mut self, params: Value) -> Result<BTreeMap<String, Vec<String>>> {
+        let request = uid();
+        if !params["questions"].as_array().is_some_and(|qs| {
+            !qs.is_empty()
+                && qs
+                    .iter()
+                    .all(|q| q["id"].is_string() && q["question"].is_string())
+        }) {
+            return Err(fail("Provide questions with id and question"));
+        }
+        let mut item =
+            appserver::question_item(&request, &json!({"questions":params["questions"]}));
+        emit(self.session, self.ch, item.clone());
+        while let Some((id, answers)) = self.answers.recv().await {
+            if id == request {
+                appserver::mark_answered(&mut item, &answers);
+                emit(self.session, self.ch, item);
+                return Ok(answers);
+            }
+        }
+        Err(fail("Answer channel closed"))
+    }
+    async fn tool(&mut self, call: &Call) -> Result<String> {
+        let args: Value =
+            serde_json::from_str(&call.args).map_err(|_| fail("Invalid tool arguments"))?;
+        let id = uid();
+        match call.name.as_str() {
+            "request_user_input" => return Ok(json!(self.ask(args).await?).to_string()),
+            "exec" | "run_command" | "exec_command" => {
+                let cmd = args["command"]
+                    .as_str()
+                    .or_else(|| args["cmd"].as_str())
+                    .ok_or_else(|| fail("Missing command"))?;
+                // An arbitrary shell has authority beyond the file tools. Only
+                // execute exactly the command displayed to, and approved by, the user.
+                let response=self.ask(json!({"questions":[{"id":"run","header":"Terminal",
+                    "question":format!("Run this command with your account permissions in {}?\n{}",self.work.display(),cmd),
+                    "options":[{"label":"Cancel","description":"Do not run"},{"label":"Run","description":"Allow this command once"}]}]})).await?;
+                if response.get("run").map(Vec::as_slice) != Some(&["Run".to_string()][..]) {
+                    return Ok("User declined command".into());
+                }
+                let mut item = json!({"id":id,"type":"command_execution","command":cmd,"status":"in_progress","aggregated_output":""});
+                emit(self.session, self.ch, item.clone());
+                let (code, out) = match workbench::exec(self.work, cmd).await {
+                    Ok(r) => (r.exit_code, bounded(format!("{}{}", r.stdout, r.stderr))),
+                    Err(e) => (-1, e.to_string()),
+                };
+                item["aggregated_output"] = json!(out);
+                item["exit_code"] = json!(code);
+                item["status"] = json!(if code == 0 { "completed" } else { "failed" });
+                emit(self.session, self.ch, item);
+                return Ok(json!({"exit_code":code,"output":out}).to_string());
+            }
+            _ => (),
+        }
+        let path = args["path"].as_str().unwrap_or("");
+        let (base, rel) = target(self.work, self.prompt, path)?;
+        match call.name.as_str() {
+            "list_files" => Ok(json!(workbench::list(&base, &rel)?
+                .into_iter()
+                .filter(|e| !sensitive(Path::new(&e.rel_path)))
+                .take(500)
+                .collect::<Vec<_>>())
+            .to_string()),
+            "read_file" => Ok(json!(workbench::read(&base, &rel)?).to_string()),
+            "write_file" => {
+                let content = args["content"]
+                    .as_str()
+                    .ok_or_else(|| fail("Missing content"))?;
+                let kind = if base.join(&rel).exists() {
+                    "update"
+                } else {
+                    "add"
+                };
+                workbench::write(&base, &rel, content)?;
+                emit(
+                    self.session,
+                    self.ch,
+                    json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":kind,"path":path}]}),
+                );
+                Ok("Saved".into())
+            }
+            _ => Err(fail("Unknown tool")),
+        }
+    }
+    async fn run(&mut self, opts: &SendOptions, prep: &Prepared) -> Result<Outcome> {
+        let wire = Wire::for_vendor(&prep.vendor);
+        let mut history = wire.history(self.session, opts)?;
+        for _ in 0..32 {
+            let reasoning = uid();
+            let message = uid();
+            let reply = wire
+                .stream(prep, opts, &history, |kind, text| {
+                    let id = if kind == "reasoning" {
+                        &reasoning
+                    } else {
+                        &message
+                    };
+                    appserver::append(self.session, self.ch, id, kind, "text", text);
+                })
+                .await?;
+            for (id, kind, text) in [
+                (reasoning, "reasoning", &reply.reasoning),
+                (message, "agent_message", &reply.text),
+            ] {
+                if !text.is_empty() {
+                    emit(
+                        self.session,
+                        self.ch,
+                        json!({"id":id,"type":kind,"text":text,"status":"completed"}),
+                    );
+                }
+            }
+            if reply.calls.is_empty() {
+                return Ok(Outcome::Done);
+            }
+            if reply.calls.len() > 32 {
+                return Err(fail("Too many tool calls"));
+            }
+            let mut results = vec![];
+            for call in reply.calls.values() {
+                let output = self
+                    .tool(call)
+                    .await
+                    .unwrap_or_else(|e| format!("Tool error: {e}"));
+                results.push(bounded(output));
+            }
+            wire.follow(&mut history, &reply, &results)?;
+        }
+        Err(fail("Tool call limit reached"))
+    }
+}
+
+pub(super) async fn drive(
+    opts: &SendOptions,
+    prep: &Prepared,
+    session: &mut store::Session,
+    ch: &Channel<Event>,
+    stop: oneshot::Receiver<()>,
+    answers: mpsc::UnboundedReceiver<Answer>,
+) -> Result<Outcome> {
+    let root = workbench::directory(
+        opts.workdir
+            .as_deref()
+            .ok_or_else(|| fail("Missing project"))?,
+    )?;
+    let mut turn = Turn {
+        session,
+        ch,
+        answers,
+        work: &root,
+        prompt: &opts.prompt,
+    };
+    let outcome = tokio::select! {
+        biased;
+        _=stop=>Ok(Outcome::Stopped),
+        result=turn.run(opts,prep)=>result,
+    };
+    for item in &mut session.turns.last_mut().unwrap().items {
+        if item["status"] == "pending" || item["status"] == "in_progress" {
+            item["status"] = if item["type"] == "question" {
+                "expired"
+            } else {
+                "stopped"
+            }
+            .into();
+            let _ = ch.send(Event::Item { item: item.clone() });
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::test_relay::serve;
+    use std::sync::{Arc, Mutex};
+    fn stream(items: Vec<Value>) -> (&'static str, String) {
+        (
+            "200 OK",
+            items
+                .into_iter()
+                .map(|v| format!("data: {v}\r\n\r\n"))
+                .collect(),
+        )
+    }
+    fn test_session(
+        path: &Path,
+        origin: String,
+        vendor: &str,
+    ) -> (store::Session, SendOptions, Prepared) {
+        let id = uid();
+        let session=serde_json::from_value(json!({"id":id,"title":"turn","updated_at":0,"turns":[{"prompt":"test","status":"running"}]})).unwrap();
+        let opts=serde_json::from_value(json!({"session":id,"prompt":"test","model":"model","workdir":path,"harness":"builtin"})).unwrap();
+        let prep = Prepared {
+            owner: store::Owner {
+                account_id: 1,
+                origin,
+            },
+            api_key: "dummy".into(),
+            agent_pat: None,
+            vendor: vendor.into(),
+            http: reqwest::Client::new(),
+        };
+        (session, opts, prep)
+    }
+    fn body(r: &str) -> Value {
+        serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+    #[tokio::test]
+    async fn deepseek_loop_streams_reasons_writes_answers_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin,seen)=serve(vec![
+            stream(vec![
+                json!({"choices":[{"delta":{"reasoning_content":"checking"}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f","function":{"name":"write_file","arguments":"{\"path\":\"note\","}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hello\"}"}},
+                    {"index":1,"id":"q","function":{"name":"request_user_input","arguments":json!({"questions":[{"id":"choice","question":"Which?"}]}).to_string()}},
+                    {"index":2,"id":"cmd","function":{"name":"exec","arguments":json!({"command":"echo hello"}).to_string()}}
+                ]},"finish_reason":"tool_calls"}]})
+            ]),
+            stream(vec![json!({"choices":[{"delta":{"content":"完成"},"finish_reason":"stop"}]})]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "deepseek");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let events = Arc::new(Mutex::new(vec![]));
+        let captured = events.clone();
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v["item"]["status"] == "pending" {
+                    let id = v["item"]["questions"][0]["id"].as_str().unwrap();
+                    let answer = if id == "run" { "Run" } else { "yes" };
+                    tx.send((
+                        v["item"]["request"].as_str().unwrap().into(),
+                        BTreeMap::from([(id.to_owned(), vec![answer.into()])]),
+                    ))
+                    .unwrap();
+                }
+                captured.lock().unwrap().push(v);
+            }
+            Ok(())
+        });
+        let (_tx, stop) = oneshot::channel();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            drive(&opts, &prep, &mut session, &ch, stop, rx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(out, Outcome::Done));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note")).unwrap(),
+            "hello"
+        );
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with("POST /v1/chat/completions "));
+        let m = &body(&requests[1])["messages"];
+        assert_eq!(m[2]["reasoning_content"], "checking");
+        assert_eq!(m[3]["tool_call_id"], "f");
+        assert!(m[4]["content"].as_str().unwrap().contains("yes"));
+        assert!(m[5]["content"].as_str().unwrap().contains("hello"));
+        let events = events.lock().unwrap();
+        for kind in [
+            "reasoning",
+            "agent_message",
+            "command_execution",
+            "question",
+            "file_change",
+        ] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["type"] == "item" && e["item"]["type"] == kind),
+                "{kind}"
+            );
+        }
+        assert!(events
+            .iter()
+            .any(|e| e["type"] == "delta" && e["text"] == "完成"));
+    }
+    #[tokio::test]
+    async fn responses_and_messages_replay_tool_ids_and_stream_text() {
+        let dir = tempfile::tempdir().unwrap();
+        for vendor in ["openai", "anthropic"] {
+            let (a, b) = if vendor == "openai" {
+                (
+                    vec![
+                        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"one","name":"list_files"}}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
+                        json!({"type":"response.completed"}),
+                    ],
+                    vec![
+                        json!({"type":"response.output_text.delta","delta":"done"}),
+                        json!({"type":"response.completed"}),
+                    ],
+                )
+            } else {
+                (
+                    vec![
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"one","name":"list_files","input":{}}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                        json!({"type":"message_stop"}),
+                    ],
+                    vec![
+                        json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}),
+                        json!({"type":"message_stop"}),
+                    ],
+                )
+            };
+            let (origin, seen) = serve(vec![stream(a), stream(b)]).await;
+            let (mut session, opts, prep) = test_session(dir.path(), origin, vendor);
+            let (_tx, stop) = oneshot::channel();
+            let (_, rx) = mpsc::unbounded_channel();
+            let ch = Channel::new(|_| Ok(()));
+            assert!(matches!(
+                drive(&opts, &prep, &mut session, &ch, stop, rx)
+                    .await
+                    .unwrap(),
+                Outcome::Done
+            ));
+            let requests = seen.await.unwrap();
+            if vendor == "openai" {
+                assert!(requests[0].starts_with("POST /v1/responses "));
+                assert_eq!(body(&requests[1])["input"][2]["call_id"], "one");
+            } else {
+                assert!(requests[0].starts_with("POST /v1/messages "));
+                assert_eq!(
+                    body(&requests[1])["messages"][2]["content"][0]["tool_use_id"],
+                    "one"
+                );
+            }
+            assert_eq!(session.turns[0].items.last().unwrap()["text"], "done");
+        }
+    }
+    #[tokio::test]
+    async fn stop_expires_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin,seen)=serve(vec![stream(vec![json!({"choices":[{"delta":{"tool_calls":[{"id":"q","function":{
+            "name":"request_user_input","arguments":json!({"questions":[{"id":"q","question":"pick"}]}).to_string()}}]},"finish_reason":"tool_calls"}]})])]).await;
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "deepseek");
+        let (tx, stop) = oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |_| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                tx.send(()).unwrap();
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            drive(&opts, &prep, &mut session, &ch, stop, rx)
+                .await
+                .unwrap(),
+            Outcome::Stopped
+        ));
+        assert_eq!(session.turns[0].items[0]["status"], "expired");
+        seen.await.unwrap();
+    }
+    #[test]
+    fn explicit_reference_is_exact_and_does_not_extend_to_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().canonicalize().unwrap();
+        let outside = h.join("external.txt").display().to_string();
+        let work = h.join("project");
+        assert!(target(&work, "test", "../external.txt").is_err());
+        assert!(target(&work, &outside, &outside).is_ok());
+        assert!(target(&work, &outside, &format!("{outside}.other")).is_err());
+        assert!(target(&work, "test", "nested/.env").is_err());
+    }
+}
