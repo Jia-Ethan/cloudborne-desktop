@@ -1,14 +1,20 @@
 # Cloudborne Desktop
 
-Cloudborne（栖云）中转站的桌面客户端：用中转站账号登录、看余额，一键把 Codex、Claude Code、ZCode、Grok Build、Pi 和 DSH（DeepSeek Harness）接到 Cloudborne，没装的工具可以一键安装。支持 macOS 和 Windows。
+Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：直接在本机启动内置编程 Agent（默认大陆站直连 + DeepSeek）或并行编排 Claude Code、Codex、反重力（Antigravity `agy`）、DSH、Pi 等智能体，支持 Git Worktree 自动隔离、双栏并行、行级 Diff 批注回传、文件快编与内嵌终端；支持一键创建全模型通用 Key（Omni Key，按会员等级开放）并将 CLI 与桌面端（Claude、Codex、反重力、ZCode、Grok Build、Pi、DSH）一键连通并实时校验中转站网关。支持 macOS 和 Windows。
 
 产品形态参照 TeamoRouter 桌面端（首页是客户端卡片列表，每张卡片一个「连接」按钮）。只参照交互，不复用对方的代码、素材或图形。
 
 ## 状态
 
-v1.0.4 为当前公开 Latest 版本（2026-12-18；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名）；**v1.0.6** 已打标签并完成 CI 构建（Draft Release `untagged-a4ab1a55498f9feb1bbe`，待手动发布，取代未发布的 `v1.0.5` Draft）。已完成：
+v2.0.0 为当前公开 Latest 版本（2026-12-22；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.243`）。已完成：
 
-- 下线名印与雅称定制（v1.0.6，Draft 待发布，对齐 Relay `.229`）：
+- 多智能体编程工作台、全模型通用 Key、反重力双端一键接入与首页重设计（v2.0.0，对齐 Relay `.243`）：
+  - **多智能体编程工作台（ADE）**：参考 Claude Code Desktop、Mira 与 Orca，升级为开箱即用的多智能体编程工具；内置零外部依赖 Rust 流式编程引擎（默认大陆站直连 + DeepSeek），并可按分栏独立驱动本机 Claude Code、Codex、反重力（`agy`）、DSH 与 Pi；支持一键开启 Git Worktree 分支隔离、双栏并行视图，以及右侧可折叠检查器抽屉（Git Diff 行级审阅批注一键发回 Agent、项目文件树与快编、工作区内嵌终端），完整兼容 v1 历史 Codex 会话线程续接。
+  - **全模型通用 Key（Omni Key，`sk-cb-omni-`）**：配合中转站 `.243`（`POST /api/v1/keys/omni`）支持一键创建通调账号权限内全部模型的通用密钥，动态匹配当前请求应付倍率最低的可用分组；L2 黛蓝可创建 1 把（默认保护绑定桌面端工作台）、L3 墨玉及以上可创建 3 把并支持一键复用到多个外部 Agent，L0/L1 在工作台自动回退对应分组密钥。
+  - **双端（CLI + 桌面端）一键接入、反重力接入与网关实测回滚**：新增 Google DeepMind × 反重力（Antigravity `agy` CLI + 桌面端 + Remote MCP `serverUrl`）；对同时拥有 CLI 与桌面端的工具（Claude、Codex、反重力、ZCode）支持选择「CLI + 桌面端（一并接入）/ 仅 CLI / 仅桌面端」，补齐 Claude Desktop `Claude-3p` 网关配置、Claude CLI `hasCompletedOnboarding`、Codex `~/.codex/auth.json` + `disable_response_storage` 与 Grok `[models] default`；接入时执行三阶段动效与 `/v1/models`、`/v1beta/models` 实测校验，失败或环境写入异常时按文件独立原子回滚，断开共享密钥时按实际存活端引用计数保护远端 Key。
+  - **Windows 接入专项修复与大陆站默认直连**：修复 Windows UTF-8 BOM 解析、杀软/索引锁重试、`nvm-windows`/`fnm` 无 `bin` 目录与 MSIX/`where.exe` 检测、PowerShell `-EncodedCommand` 安装，以及 `HKCU\Environment` 残留环境变量覆盖配置文件导致「显示已连接却无法调用」的问题；全新安装默认连接大陆站（`https://cn.cloudborne.cn`，保留老用户国际站会话免重登），侧边栏精简为「新建任务 / 首页（模型厂商 × Harness 双徽标 Bento 矩阵）/ Agent 与密钥 / 钱包与用量」与分类「设置中心」（预留直连 / 系统代理 / 自定义代理网络策略）。
+
+- 下线名印与雅称定制（v1.0.6，对齐 Relay `.229`）：
   - 移除单字会员「名印 / 宋印」与自定义/预设「雅称」定制弹窗及卡片入口（删除 `MemberSeal.tsx`、`MemberIdentityModal.tsx`），全端统一展示规范等级名（云白 / 烟青 / 黛蓝 / 墨玉，自动忽略历史 `custom_title` / `custom_seal`），侧栏、账户菜单、每日问候、钱包与用量页改用简洁等级标识，升级祝贺弹窗改用极简圆形菱纹徽章；保留 `src/api.ts` 与 Rust 侧旧身份接口兼容旧版中转站。
 
 - 签账额度改名与宋韵 v7.1 会员卡升级（v1.0.5，已由 v1.0.6 Draft 取代，对齐 Relay `.227`）：
@@ -234,6 +240,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v1.0.4`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v1.0.4)（待发布草稿：`v1.0.6` Draft，CI `#50233441509`，取代未发布的 `v1.0.5` Draft），macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.0`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.0)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
