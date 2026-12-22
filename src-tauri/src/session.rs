@@ -518,12 +518,13 @@ impl StationSession {
 
     /// Signs an account out on the relay and forgets it. Removing the active
     /// account hands over to the next signed-in one; returns the new active id.
-    pub async fn remove(&self, user_id: i64) -> Result<Option<i64>> {
+    pub async fn remove(&self, user_id: i64, on_remove: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
         self.clear_agent_pat(user_id).await?;
         let gone = {
             let mut a = self.accounts.lock().await;
             let gone = a.remove(user_id);
+            on_remove(user_id);
             self.save_index(&a);
             gone
         };
@@ -538,7 +539,7 @@ impl StationSession {
     /// Signs the active account out on the relay. It stays in the list (with
     /// its remembered password, if any) so it is one click to come back; the
     /// next signed-in account takes over. Returns the new active id.
-    pub async fn logout(&self) -> Result<Option<i64>> {
+    pub async fn logout(&self, on_logout: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
         let Some(id) = self.accounts.lock().await.active else { return Ok(None) };
         self.clear_agent_pat(id).await?;
@@ -546,6 +547,9 @@ impl StationSession {
             let mut a = self.accounts.lock().await;
             let tokens = a.get(id).and_then(|x| x.tokens.clone());
             a.log_out(id);
+            // Notify with the actual departing account before network cleanup
+            // or a fallible token deletion can delay or interrupt sign-out.
+            on_logout(id);
             self.save_index(&a);
             tokens
         };
@@ -1112,7 +1116,9 @@ pub(crate) mod tests {
         let raw = s.store.get("agent-pat-3").unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), json!({"id": 7, "token": "dummy-pat", "origin": origin}));
         assert!(s.store.get(accounts::INDEX).unwrap().is_some_and(|v| !v.contains("dummy-pat")));
-        assert_eq!(s.logout().await.unwrap(), None);
+        let mut departed = None;
+        assert_eq!(s.logout(|id| departed = Some(id)).await.unwrap(), None);
+        assert_eq!(departed, Some(3));
         assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("GET /api/v1/user/agent-tokens?include_revoked=false "));
@@ -1217,7 +1223,7 @@ pub(crate) mod tests {
         let pat = ManagedAgentPat { id: 7, token: "dummy-logout-pat".into(), origin: origin.clone() };
         accounts::save_agent_pat(s.store.as_ref(), 3, &pat).unwrap();
 
-        assert_eq!(s.logout().await.unwrap(), None);
+        assert_eq!(s.logout(|id| assert_eq!(id, 3)).await.unwrap(), None);
         assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
         let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&pending).unwrap(), json!([{"id": 7, "origin": origin}]));
@@ -1250,7 +1256,9 @@ pub(crate) mod tests {
             let pat = ManagedAgentPat { id: id + 10, token: format!("dummy-pat-{id}"), origin: origin.clone() };
             accounts::save_agent_pat(s.store.as_ref(), id, &pat).unwrap();
         }
-        assert_eq!(s.remove(3).await.unwrap(), Some(4));
+        let mut departed = None;
+        assert_eq!(s.remove(3, |id| departed = Some(id)).await.unwrap(), Some(4));
+        assert_eq!(departed, Some(3));
         assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
         assert!(accounts::load_agent_pat(s.store.as_ref(), 4).unwrap().is_some());
         let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();

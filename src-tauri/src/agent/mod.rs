@@ -91,6 +91,18 @@ impl Runs {
     fn state(&self) -> std::sync::MutexGuard<'_, RunState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub fn clear_owner(&self, owner: &store::Owner) {
+        let mut state = self.state();
+        state.exec_approvals.retain(|(account, _)| account != owner);
+        // Keep each reservation until its worker exits. Taking the stop sender
+        // also prevents a late confirmation from restoring the approval.
+        for ((account, _), turn) in &mut state.turns {
+            if account == owner {
+                signal_stop(Some(turn));
+            }
+        }
+    }
 }
 
 // Register before the first catalog request. A dropped IPC future, a failed
@@ -674,7 +686,7 @@ async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) ->
 /// Passes the user's answer to a question to the turn that asked it.
 pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
     match runs.state().turns.get(&(owner, session)) {
-        Some(turn) if turn.answers.send((request, answers)).is_ok() => Ok(()),
+        Some(turn) if turn.stop.is_some() && turn.answers.send((request, answers)).is_ok() => Ok(()),
         _ => Err(Error::Other(tr("这个问题已经失效", "This question is no longer open").into())),
     }
 }
@@ -714,6 +726,53 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signing_out_stops_only_that_owner_and_relogin_inherits_no_approvals() {
+        use crate::api::test_relay::{ok, serve};
+        use crate::session::tests::{session, sign_in};
+        let (origin, seen) = serve(vec![ok(Value::Null), ok(Value::Null)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let station = session(dir.path(), &origin);
+        sign_in(&station, 4).await;
+        sign_in(&station, 3).await;
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 3, origin };
+        let other = store::Owner { account_id: 4, ..owner.clone() };
+        let elsewhere = store::Owner { origin: "https://other.example".into(), ..owner.clone() };
+        let start = |account, id| reserve(runs.clone(), account, id).unwrap();
+        let mut active = start(&owner, "active");
+        let mut pending = start(&owner, "pending");
+        let mut unaffected = [start(&other, "active"), start(&elsewhere, "active")];
+        assert!(start(&owner, "finished").reservation.allow_task_exec());
+        assert!(active.reservation.allow_task_exec());
+        for turn in &unaffected {
+            assert!(turn.reservation.allow_task_exec());
+        }
+
+        let clear = |account_id| runs.clear_owner(&store::Owner { account_id, ..owner.clone() });
+        assert_eq!(station.logout(clear).await.unwrap(), Some(4));
+        for turn in [&mut active, &mut pending] {
+            assert!(turn.stop.try_recv().is_ok());
+            assert!(!turn.reservation.exec_allowed());
+            assert!(!turn.reservation.allow_task_exec());
+        }
+        assert!(answer(&runs, owner.clone(), "pending".into(), "late".into(), BTreeMap::new()).await.is_err());
+        for turn in &mut unaffected {
+            assert!(matches!(turn.stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            assert!(turn.reservation.exec_allowed());
+        }
+        drop((active, pending));
+        sign_in(&station, 3).await;
+        for id in ["active", "pending", "finished"] {
+            assert!(!start(&owner, id).reservation.exec_allowed());
+        }
+        assert_eq!(station.remove(4, clear).await.unwrap(), Some(3));
+        assert!(unaffected[0].stop.try_recv().is_ok());
+        assert!(!unaffected[0].reservation.exec_allowed());
+        assert!(unaffected[1].reservation.exec_allowed());
+        assert_eq!(seen.await.unwrap().len(), 2);
+    }
 
     #[tokio::test]
     async fn stop_during_preparation_is_scoped_and_releases_the_reservation() {

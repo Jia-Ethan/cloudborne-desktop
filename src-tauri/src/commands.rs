@@ -475,9 +475,9 @@ pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
 /// account that took over, or null when none is signed in (the UI shows the
 /// login page).
 #[tauri::command]
-pub async fn logout(s: State<'_, Session>) -> Result<Option<User>> {
+pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -> Result<Option<User>> {
     let s = &*s.current().await;
-    s.logout().await?;
+    s.logout(|id| runs.clear_owner(&owner_for(s, id))).await?;
     current_user(s).await
 }
 
@@ -541,9 +541,11 @@ pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesk
 /// Signs a saved account out on the relay and forgets it, with its remembered
 /// password. Returns the active account afterwards, null when none is signed in.
 #[tauri::command]
-pub async fn account_remove(s: State<'_, Session>, user_id: i64) -> Result<Option<User>> {
+pub async fn account_remove(
+    s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, user_id: i64,
+) -> Result<Option<User>> {
     let s = &*s.current().await;
-    s.remove(user_id).await?;
+    s.remove(user_id, |id| runs.clear_owner(&owner_for(s, id))).await?;
     current_user(s).await
 }
 
@@ -1445,11 +1447,15 @@ pub async fn agent_sessions(s: State<'_, Session>) -> Result<Vec<agent::Summary>
     Ok(agent::store::list(&agent::root(), &owner))
 }
 
-async fn agent_owner(s: &StationSession) -> Result<agent::store::Owner> {
-    Ok(agent::store::Owner {
-        account_id: s.active_identified().await?,
+fn owner_for(s: &StationSession, account_id: i64) -> agent::store::Owner {
+    agent::store::Owner {
+        account_id,
         origin: s.client.origin().to_owned(),
-    })
+    }
+}
+
+async fn agent_owner(s: &StationSession) -> Result<agent::store::Owner> {
+    Ok(owner_for(s, s.active_identified().await?))
 }
 
 #[tauri::command]
