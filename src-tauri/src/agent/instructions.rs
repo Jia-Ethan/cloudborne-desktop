@@ -63,7 +63,7 @@ mod tests {
 
 pub fn for_work(lang: &str, work: &Path, origin: &str, has_mcp: bool) -> String {
     let home = tools::home_dir();
-    if work == home || home.canonicalize().as_deref().ok() == Some(work) {
+    if work == home || crate::workbench::directory(&home.to_string_lossy()).as_deref().ok() == Some(work) {
         return text(lang, &home, origin, has_mcp);
     }
     let reply = if lang.starts_with("zh") { "Simplified Chinese" } else { "the user's language" };

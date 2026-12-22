@@ -34,12 +34,33 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = s.strip_prefix(r"\\?\") {
+            if drive.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(drive);
+            }
+        }
+    }
+    path
+}
+
+fn canonical(p: &Path) -> Result<PathBuf> {
+    p.canonicalize()
+        .map(strip_windows_verbatim)
+        .map_err(|e| Error::io(p, e))
+}
+
 pub fn directory(dir: &str) -> Result<PathBuf> {
-    let p = Path::new(dir);
-    if !p.is_absolute() {
+    let p = Path::new(dir.trim());
+    let stripped = strip_windows_verbatim(p.to_path_buf());
+    if !stripped.is_absolute() {
         return Err(fail("Choose an absolute project directory"));
     }
-    let path = p.canonicalize().map_err(|e| Error::io(p, e))?;
+    let path = canonical(&stripped)?;
     if !path.is_dir() {
         return Err(fail("Project directory does not exist"));
     }
@@ -47,7 +68,8 @@ pub fn directory(dir: &str) -> Result<PathBuf> {
 }
 
 fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
-    let mut p = root.to_owned();
+    let root = strip_windows_verbatim(root.to_owned());
+    let mut p = root.clone();
     for part in Path::new(rel).components() {
         let name = match part {
             Component::CurDir => continue,
@@ -62,12 +84,7 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
         p.push(name);
         match p.symlink_metadata() {
             Ok(meta) => {
-                if meta.is_symlink()
-                    || !p
-                        .canonicalize()
-                        .map_err(|e| Error::io(&p, e))?
-                        .starts_with(root)
-                {
+                if meta.is_symlink() || !canonical(&p)?.starts_with(&root) {
                     return Err(fail("Linked path outside project"));
                 }
                 #[cfg(windows)]
@@ -317,6 +334,8 @@ pub struct GitStatusInfo {
 }
 
 pub async fn status(root: &Path) -> Result<GitStatusInfo> {
+    let root_clean = strip_windows_verbatim(root.to_owned());
+    let root = root_clean.as_path();
     let top = git(root, &["rev-parse", "--show-toplevel"]).await?;
     if top.exit_code != 0 {
         return Ok(GitStatusInfo::default());
@@ -420,7 +439,8 @@ pub struct WorktreeCreated {
     pub base_workdir: String,
 }
 pub async fn create(root: &Path, label: Option<&str>) -> Result<WorktreeCreated> {
-    let base = directory(checked(git(root, &["rev-parse", "--show-toplevel"]).await?)?.trim_end())?;
+    let root_clean = strip_windows_verbatim(root.to_owned());
+    let base = directory(checked(git(&root_clean, &["rev-parse", "--show-toplevel"]).await?)?.trim_end())?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let slug: String = label
         .unwrap_or("task")
@@ -468,6 +488,8 @@ pub(super) async fn remove_managed(path: &str, branch: &str) -> Result<()> {
 }
 
 pub async fn remove(root: &Path) -> Result<()> {
+    let root_clean = strip_windows_verbatim(root.to_owned());
+    let root = root_clean.as_path();
     let marker = root.join(".git");
     if !marker.is_file() || marker.is_symlink() {
         return Err(fail("Expected a linked Git worktree"));
@@ -527,6 +549,17 @@ pub async fn pick() -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strips_windows_verbatim_prefixes_for_git_cli() {
+        assert_eq!(
+            strip_windows_verbatim(PathBuf::from(r"\\?\C:\Users\runneradmin\Temp\repo")),
+            PathBuf::from(r"C:\Users\runneradmin\Temp\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(PathBuf::from(r"\\?\UNC\srv\share\repo")),
+            PathBuf::from(r"\\srv\share\repo")
+        );
+    }
     #[test]
     fn file_checks_and_truncation() {
         let tmp = tempfile::tempdir().unwrap();

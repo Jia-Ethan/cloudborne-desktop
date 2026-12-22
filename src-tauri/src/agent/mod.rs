@@ -739,7 +739,7 @@ mod tests {
             })).unwrap();
             prepare_work(root, &mut opts, &mut session).await.unwrap();
             assert_eq!(opts.harness.as_deref(), Some("codex"));
-            assert_eq!(opts.workdir.map(PathBuf::from), Some(tools::home_dir().canonicalize().unwrap()));
+            assert_eq!(opts.workdir.map(PathBuf::from), Some(crate::workbench::directory(&tools::home_dir().to_string_lossy()).unwrap()));
             session = store::for_turn(root, &id, &owner).unwrap().unwrap();
             assert_eq!(session.thread_id.as_deref(), Some("original"));
             assert_eq!(session.workdir, None);
@@ -792,7 +792,7 @@ mod tests {
         assert!(next.worktree_branch.is_some());
         let sum = &store::list(root, &owner)[0];
         assert_eq!(sum.workdir, first.workdir);
-        assert_eq!(sum.base_workdir, Some(repo.canonicalize().unwrap().display().to_string()));
+        assert_eq!(sum.base_workdir, Some(crate::workbench::directory(&repo.to_string_lossy()).unwrap().display().to_string()));
         assert_eq!(sum.worktree_branch, first.worktree_branch);
         assert_eq!(sum.harness.as_deref(), Some("codex"));
         assert_eq!(sum.model.as_deref(), Some("gpt-5.4"));
