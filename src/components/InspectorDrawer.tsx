@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   errorText,
@@ -27,8 +27,31 @@ interface TermHistoryEntry {
   error?: string;
 }
 
+export interface OpenEditorDocument {
+  workdir: string;
+  relPath: string;
+  content: string;
+  truncated: boolean;
+  editRev: number;
+  savedRev: number;
+}
+
+export function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+export function parentRelDir(dir: string): string | null {
+  const clean = normalizeRelPath(dir).replace(/\/+$/, '');
+  if (!clean) return null;
+  const parts = clean.split('/').filter(Boolean);
+  parts.pop();
+  return parts.join('/');
+}
+
 export function InspectorDrawer({
   workdir,
+  worktreePending = false,
+  agentBusy = false,
   tab,
   onTabChange,
   onClose,
@@ -38,15 +61,25 @@ export function InspectorDrawer({
   refreshTrigger,
 }: {
   workdir: string | null;
+  worktreePending?: boolean;
+  agentBusy?: boolean;
   tab: InspectorTab;
   onTabChange: (t: InspectorTab) => void;
   onClose: () => void;
-  onSendReviewToAgent: (formattedPrompt: string) => void;
+  onSendReviewToAgent: (formattedPrompt: string) => Promise<boolean> | boolean;
   onMentionFile: (relPath: string) => void;
   onToast: (msg: string) => void;
   refreshTrigger?: number;
 }) {
   const { t } = useI18n();
+
+  const workdirRef = useRef(workdir);
+  workdirRef.current = workdir;
+  const gitReqRef = useRef(0);
+  const dirReqRef = useRef(0);
+  const fileReadReqRef = useRef(0);
+  // Preserves unsaved file drafts within the same workdir when hopping back to the file tree.
+  const draftsByPathRef = useRef<Record<string, OpenEditorDocument>>({});
 
   // ---- Git Diff State ----
   const [gitInfo, setGitInfo] = useState<GitStatusInfo | null>(null);
@@ -55,14 +88,12 @@ export function InspectorDrawer({
   const [commentingLine, setCommentingLine] = useState<{ file: string; idx: number; code: string } | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
   const [reviewComments, setReviewComments] = useState<DiffLineComment[]>([]);
+  const [reviewSending, setReviewSending] = useState(false);
 
   // ---- File Explorer & Spot-Edit State ----
   const [currentDir, setCurrentDir] = useState<string>('');
   const [entries, setEntries] = useState<WorkbenchFileEntry[]>([]);
-  const [openFilePath, setOpenFilePath] = useState<string | null>(null);
-  const [fileContent, setFileContent] = useState('');
-  const [fileDirty, setFileDirty] = useState(false);
-  const [fileTruncated, setFileTruncated] = useState(false);
+  const [openDoc, setOpenDoc] = useState<OpenEditorDocument | null>(null);
   const [filesBusy, setFilesBusy] = useState(false);
 
   // ---- Integrated Terminal State ----
@@ -70,56 +101,76 @@ export function InspectorDrawer({
   const [termBusy, setTermBusy] = useState(false);
   const [termHistory, setTermHistory] = useState<TermHistoryEntry[]>([]);
 
+  const fileDirty = openDoc !== null && openDoc.editRev !== openDoc.savedRev;
+
   const loadGit = useCallback(async () => {
-    if (!workdir) {
+    const targetWorkdir = workdir;
+    const reqId = ++gitReqRef.current;
+    if (!targetWorkdir) {
       setGitInfo(null);
       return;
     }
     setGitBusy(true);
     try {
-      const info = await api.workbenchGitStatus(workdir);
+      const info = await api.workbenchGitStatus(targetWorkdir);
+      if (reqId !== gitReqRef.current || workdirRef.current !== targetWorkdir) return;
       setGitInfo(info);
       setActiveDiffFile((cur) => {
         if (cur && info.files.some((f) => f.path === cur)) return cur;
         return info.files[0]?.path ?? null;
       });
     } catch {
-      setGitInfo(null);
+      if (reqId === gitReqRef.current && workdirRef.current === targetWorkdir) {
+        setGitInfo(null);
+      }
     } finally {
-      setGitBusy(false);
+      if (reqId === gitReqRef.current) setGitBusy(false);
     }
   }, [workdir]);
 
   const loadDir = useCallback(
     async (rel: string) => {
-      if (!workdir) {
+      const targetWorkdir = workdir;
+      const normalizedRel = normalizeRelPath(rel);
+      const reqId = ++dirReqRef.current;
+      if (!targetWorkdir) {
         setEntries([]);
         return;
       }
       setFilesBusy(true);
       try {
-        const list = await api.workbenchListFiles(workdir, rel || null);
-        setEntries(list);
-        setCurrentDir(rel);
+        const list = await api.workbenchListFiles(targetWorkdir, normalizedRel || null);
+        if (reqId !== dirReqRef.current || workdirRef.current !== targetWorkdir) return;
+        setEntries(list.map((item) => ({ ...item, rel_path: normalizeRelPath(item.rel_path) })));
+        setCurrentDir(normalizedRel);
       } catch (e) {
-        onToast(errorText(e, t('common.genericError')));
+        if (reqId === dirReqRef.current && workdirRef.current === targetWorkdir) {
+          onToast(errorText(e, t('common.genericError')));
+        }
       } finally {
-        setFilesBusy(false);
+        if (reqId === dirReqRef.current) setFilesBusy(false);
       }
     },
     [workdir, onToast, t],
   );
 
   useEffect(() => {
+    // Invalidate all in-flight reads from any previous project or base repo.
+    gitReqRef.current += 1;
+    dirReqRef.current += 1;
+    fileReadReqRef.current += 1;
+    draftsByPathRef.current = {};
     setReviewComments([]);
     setCommentingLine(null);
-    setOpenFilePath(null);
-    setFileDirty(false);
+    setOpenDoc(null);
+    setEntries([]);
     setCurrentDir('');
     setTermHistory([]);
     if (workdir) {
       void loadGit();
       void loadDir('');
+    } else {
+      setGitInfo(null);
     }
   }, [workdir, loadGit, loadDir]);
 
@@ -148,48 +199,121 @@ export function InspectorDrawer({
     setCommentingLine(null);
   }
 
-  function submitReviewToAgent() {
-    if (reviewComments.length === 0) return;
+  async function submitReviewToAgent() {
+    if (reviewComments.length === 0 || reviewSending) return;
+    if (agentBusy || worktreePending) {
+      onToast(t('wb.diffAgentBusy'));
+      return;
+    }
     const lines = [t('wb.diffReviewPromptHead'), ''];
     for (const c of reviewComments) {
       lines.push(`- **\`${c.file}\` (diff line ${c.lineNo})**:`);
       lines.push(`  \`${c.code.trim() || '(blank)'}\``);
       lines.push(`  > ${c.comment}`);
     }
-    onSendReviewToAgent(lines.join('\n'));
-    setReviewComments([]);
+    setReviewSending(true);
+    try {
+      const accepted = await onSendReviewToAgent(lines.join('\n'));
+      if (accepted) {
+        setReviewComments([]);
+      } else {
+        onToast(t('wb.diffAgentBusy'));
+      }
+    } finally {
+      setReviewSending(false);
+    }
   }
 
   async function handleOpenFile(entry: WorkbenchFileEntry) {
-    if (!workdir) return;
+    const targetWorkdir = workdir;
+    if (!targetWorkdir || worktreePending) return;
+    const normalizedPath = normalizeRelPath(entry.rel_path);
     if (entry.is_dir) {
-      await loadDir(entry.rel_path);
+      await loadDir(normalizedPath);
       return;
     }
+    const unsaved = draftsByPathRef.current[normalizedPath];
+    if (unsaved && unsaved.workdir === targetWorkdir && unsaved.editRev !== unsaved.savedRev) {
+      fileReadReqRef.current += 1;
+      setOpenDoc(unsaved);
+      return;
+    }
+    const reqId = ++fileReadReqRef.current;
     setFilesBusy(true);
     try {
-      const res = await api.workbenchReadFile(workdir, entry.rel_path);
-      setOpenFilePath(res.rel_path);
-      setFileContent(res.content);
-      setFileTruncated(res.truncated);
-      setFileDirty(false);
+      const res = await api.workbenchReadFile(targetWorkdir, normalizedPath);
+      if (reqId !== fileReadReqRef.current || workdirRef.current !== targetWorkdir) return;
+      const doc: OpenEditorDocument = {
+        workdir: targetWorkdir,
+        relPath: normalizeRelPath(res.rel_path),
+        content: res.content,
+        truncated: res.truncated,
+        editRev: 0,
+        savedRev: 0,
+      };
+      draftsByPathRef.current[doc.relPath] = doc;
+      setOpenDoc(doc);
     } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
+      if (reqId === fileReadReqRef.current && workdirRef.current === targetWorkdir) {
+        onToast(errorText(e, t('common.genericError')));
+      }
     } finally {
-      setFilesBusy(false);
+      if (reqId === fileReadReqRef.current) setFilesBusy(false);
     }
   }
 
+  function handleEditContent(nextContent: string) {
+    setOpenDoc((cur) => {
+      if (!cur || cur.workdir !== workdirRef.current) return cur;
+      const updated: OpenEditorDocument = {
+        ...cur,
+        content: nextContent,
+        editRev: cur.editRev + 1,
+      };
+      draftsByPathRef.current[updated.relPath] = updated;
+      return updated;
+    });
+  }
+
+  function handleCloseOpenFile() {
+    if (openDoc && openDoc.workdir === workdirRef.current) {
+      if (openDoc.editRev !== openDoc.savedRev) {
+        draftsByPathRef.current[openDoc.relPath] = openDoc;
+      } else {
+        delete draftsByPathRef.current[openDoc.relPath];
+      }
+    }
+    fileReadReqRef.current += 1;
+    setOpenDoc(null);
+  }
+
   async function handleSaveFile() {
-    if (!workdir || !openFilePath || fileTruncated) return;
+    if (!workdir || worktreePending || !openDoc || openDoc.workdir !== workdir || openDoc.truncated) return;
+    if (openDoc.editRev === openDoc.savedRev) return;
+    const snap = openDoc;
     setFilesBusy(true);
     try {
-      await api.workbenchWriteFile(workdir, openFilePath, fileContent);
-      setFileDirty(false);
-      onToast(t('wb.fileSaved', { path: openFilePath }));
+      await api.workbenchWriteFile(snap.workdir, snap.relPath, snap.content);
+      if (workdirRef.current !== snap.workdir) return;
+      setOpenDoc((cur) => {
+        if (!cur || cur.workdir !== snap.workdir || cur.relPath !== snap.relPath) return cur;
+        const updated: OpenEditorDocument = {
+          ...cur,
+          savedRev: snap.editRev,
+        };
+        if (updated.editRev === updated.savedRev) {
+          delete draftsByPathRef.current[updated.relPath];
+        } else {
+          draftsByPathRef.current[updated.relPath] = updated;
+        }
+        return updated;
+      });
+      onToast(t('wb.fileSaved', { path: snap.relPath }));
       void loadGit();
     } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
+      if (workdirRef.current === snap.workdir) {
+        onToast(errorText(e, t('common.genericError')));
+      }
     } finally {
       setFilesBusy(false);
     }
@@ -197,16 +321,19 @@ export function InspectorDrawer({
 
   async function handleRunCommand() {
     const cmd = termCmd.trim();
-    if (!workdir || !cmd || termBusy) return;
+    const targetWorkdir = workdir;
+    if (!targetWorkdir || worktreePending || !cmd || termBusy) return;
     const id = crypto.randomUUID();
     setTermCmd('');
     setTermBusy(true);
     setTermHistory((h) => [...h, { id, command: cmd, result: null }]);
     try {
-      const res = await api.workbenchExec(workdir, cmd);
+      const res = await api.workbenchExec(targetWorkdir, cmd);
+      if (workdirRef.current !== targetWorkdir) return;
       setTermHistory((h) => h.map((item) => (item.id === id ? { ...item, result: res } : item)));
       void loadGit();
     } catch (e) {
+      if (workdirRef.current !== targetWorkdir) return;
       const msg = errorText(e, t('common.genericError'));
       setTermHistory((h) => h.map((item) => (item.id === id ? { ...item, error: msg } : item)));
     } finally {
@@ -214,12 +341,7 @@ export function InspectorDrawer({
     }
   }
 
-  const parentDir = useMemo(() => {
-    if (!currentDir) return null;
-    const parts = currentDir.split('/').filter(Boolean);
-    parts.pop();
-    return parts.join('/');
-  }, [currentDir]);
+  const parentDir = useMemo(() => parentRelDir(currentDir), [currentDir]);
 
   return (
     <aside className="cb-inspector">
@@ -261,7 +383,9 @@ export function InspectorDrawer({
       {/* TAB 1: GIT DIFF VIEWER + ORCA-STYLE LINE COMMENTS */}
       {tab === 'diff' && (
         <div className="cb-inspector-body">
-          {!workdir || (gitInfo && !gitInfo.is_git) ? (
+          {worktreePending ? (
+            <p className="cb-inspector-empty">{t('wb.worktreePreparing')}</p>
+          ) : !workdir || (gitInfo && !gitInfo.is_git) ? (
             <p className="cb-inspector-empty">{t('wb.diffNotGit')}</p>
           ) : !gitInfo || gitInfo.files.length === 0 ? (
             <p className="cb-inspector-empty">{t('wb.diffClean')}</p>
@@ -290,7 +414,7 @@ export function InspectorDrawer({
                   <div className="flex flex-wrap gap-1">
                     {reviewComments.map((c) => (
                       <span key={c.id} className="cb-review-chip">
-                        {c.file.split('/').pop()}:{c.lineNo}
+                        {c.file.split(/[\\/]/).pop()}:{c.lineNo}
                         <button
                           type="button"
                           onClick={() => setReviewComments((l) => l.filter((x) => x.id !== c.id))}
@@ -303,7 +427,9 @@ export function InspectorDrawer({
                   <button
                     type="button"
                     className="btn btn-primary h-7 w-full text-xs"
-                    onClick={submitReviewToAgent}
+                    disabled={agentBusy || worktreePending || reviewSending}
+                    title={agentBusy ? t('wb.diffAgentBusy') : undefined}
+                    onClick={() => void submitReviewToAgent()}
                   >
                     <Icon name="comment" className="size-3.5" />
                     {t('wb.diffSendReview', { n: reviewComments.length })}
@@ -384,28 +510,33 @@ export function InspectorDrawer({
       {/* TAB 2: PROJECT FILE TREE & SPOT EDITOR */}
       {tab === 'files' && (
         <div className="cb-inspector-body">
-          {!workdir ? (
+          {worktreePending ? (
+            <p className="cb-inspector-empty">{t('wb.worktreePreparing')}</p>
+          ) : !workdir ? (
             <p className="cb-inspector-empty">{t('wb.filesEmpty')}</p>
-          ) : openFilePath ? (
+          ) : openDoc && openDoc.workdir === workdir ? (
             <div className="flex h-full flex-col">
               <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
                 <button
                   type="button"
                   className="inline-flex min-w-0 items-center gap-1 text-xs text-ink-2 hover:text-ink"
-                  onClick={() => setOpenFilePath(null)}
+                  onClick={handleCloseOpenFile}
                 >
                   <Icon name="chevronLeft" className="size-3.5 shrink-0" />
-                  <span className="truncate font-mono">{openFilePath}</span>
+                  <span className="truncate font-mono">
+                    {openDoc.relPath}
+                    {fileDirty ? ' *' : ''}
+                  </span>
                 </button>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
                     className="btn btn-quiet h-7 px-2 text-xs"
-                    onClick={() => onMentionFile(openFilePath)}
+                    onClick={() => onMentionFile(openDoc.relPath)}
                   >
                     @ {t('wb.fileMention')}
                   </button>
-                  {!fileTruncated && (
+                  {!openDoc.truncated && (
                     <button
                       type="button"
                       className="btn btn-primary h-7 px-2.5 text-xs"
@@ -419,13 +550,10 @@ export function InspectorDrawer({
               </div>
               <textarea
                 className="cb-spot-editor"
-                value={fileContent}
-                readOnly={fileTruncated}
+                value={openDoc.content}
+                readOnly={openDoc.truncated}
                 spellCheck={false}
-                onChange={(e) => {
-                  setFileContent(e.target.value);
-                  setFileDirty(true);
-                }}
+                onChange={(e) => handleEditContent(e.target.value)}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                     e.preventDefault();
@@ -446,28 +574,37 @@ export function InspectorDrawer({
                   <span>.. ({currentDir})</span>
                 </button>
               )}
-              {entries.map((entry) => (
-                <div key={entry.rel_path} className="cb-file-row-wrap">
-                  <button
-                    type="button"
-                    className="cb-file-row"
-                    onClick={() => void handleOpenFile(entry)}
-                  >
-                    <Icon name={entry.is_dir ? 'folder' : 'file'} className="size-3.5 text-ink-2" />
-                    <span className="truncate">{entry.name}</span>
-                  </button>
-                  {!entry.is_dir && (
+              {entries.map((entry) => {
+                const hasDraft =
+                  draftsByPathRef.current[entry.rel_path]?.workdir === workdir &&
+                  draftsByPathRef.current[entry.rel_path]?.editRev !==
+                    draftsByPathRef.current[entry.rel_path]?.savedRev;
+                return (
+                  <div key={entry.rel_path} className="cb-file-row-wrap">
                     <button
                       type="button"
-                      className="cb-file-mention"
-                      title={t('wb.fileMention')}
-                      onClick={() => onMentionFile(entry.rel_path)}
+                      className="cb-file-row"
+                      onClick={() => void handleOpenFile(entry)}
                     >
-                      @
+                      <Icon name={entry.is_dir ? 'folder' : 'file'} className="size-3.5 text-ink-2" />
+                      <span className="truncate">
+                        {entry.name}
+                        {hasDraft ? ' *' : ''}
+                      </span>
                     </button>
-                  )}
-                </div>
-              ))}
+                    {!entry.is_dir && (
+                      <button
+                        type="button"
+                        className="cb-file-mention"
+                        title={t('wb.fileMention')}
+                        onClick={() => onMentionFile(entry.rel_path)}
+                      >
+                        @
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -476,7 +613,9 @@ export function InspectorDrawer({
       {/* TAB 3: INTEGRATED WORKSPACE TERMINAL */}
       {tab === 'terminal' && (
         <div className="cb-inspector-body flex flex-col">
-          {!workdir ? (
+          {worktreePending ? (
+            <p className="cb-inspector-empty">{t('wb.worktreePreparing')}</p>
+          ) : !workdir ? (
             <p className="cb-inspector-empty">{t('wb.filesEmpty')}</p>
           ) : (
             <>
@@ -516,14 +655,14 @@ export function InspectorDrawer({
                   type="text"
                   className="field h-8 flex-1 font-mono text-xs"
                   value={termCmd}
-                  disabled={termBusy}
+                  disabled={termBusy || worktreePending}
                   placeholder={t('wb.termPlaceholder')}
                   onChange={(e) => setTermCmd(e.target.value)}
                 />
                 <button
                   type="submit"
                   className="btn btn-primary h-8 px-3 text-xs"
-                  disabled={!termCmd.trim() || termBusy}
+                  disabled={!termCmd.trim() || termBusy || worktreePending}
                 >
                   {termBusy ? t('wb.termRunning') : t('wb.termRun')}
                 </button>

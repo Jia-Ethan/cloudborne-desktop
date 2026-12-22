@@ -52,6 +52,14 @@ export type FailureKind = 'balance' | 'auth' | 'rate' | 'runtime' | 'network' | 
 
 export type AgentEvent =
   | { type: 'runtime'; percent: number | null }
+  | {
+      type: 'session';
+      workdir?: string | null;
+      base_workdir?: string | null;
+      worktree_branch?: string | null;
+      harness?: string | null;
+      model?: string | null;
+    }
   | { type: 'item'; item: AgentItem }
   /** Streamed text: `field` of item `id` grows by `text`. */
   | { type: 'delta'; id: string; item_type: AgentItem['type']; field: 'text' | 'aggregated_output'; text: string }
@@ -183,6 +191,8 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
   switch (e.type) {
     case 'runtime':
       return { ...turn, runtime: e.percent };
+    case 'session':
+      return turn;
     case 'item':
       return { ...turn, runtime: undefined, items: applyItem(turn.items, e.item) };
     case 'delta':

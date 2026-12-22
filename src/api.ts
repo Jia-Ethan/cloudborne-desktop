@@ -420,6 +420,11 @@ export interface ConnectResult {
   warning?: string | null;
 }
 
+export interface DisconnectResult {
+  backups: string[];
+  key_deleted: boolean;
+}
+
 export interface Group {
   id: number;
   name: string;
@@ -1226,7 +1231,7 @@ export const api = {
       scope: opts?.scope ?? null,
     }),
   disconnect: (tool: ToolId, deleteKey: boolean, scope?: ConnectScope | null) =>
-    invoke<string[]>('disconnect_tool', { tool, deleteKey, scope: scope ?? null }),
+    invoke<DisconnectResult | string[]>('disconnect_tool', { tool, deleteKey, scope: scope ?? null }),
   install: (tool: ToolId) => invoke<InstallStarted>('install_tool', { tool }),
   omniKeyCreate: (name?: string) => invoke<ApiKey>('omni_key_create', { name: name ?? null }),
   networkConfigGet: () => invoke<NetworkConfig>('network_config_get'),

@@ -27,6 +27,7 @@ export const v2Zh = {
   'hub.verifiedBadge': '已连通',
   'hub.useOmniFast': '使用全模型通用 Key 直接接入（免选单分组）',
   'hub.orPickGroup': '或选择指定模型分组',
+  'hub.disconnectedKeyRetained': '已断开 {tool}（共享或外部密钥仍在使用，已保留）',
 
   // Vendor × Harness Pair Descriptions
   'harness.dsh.vendor': 'DeepSeek',
@@ -70,6 +71,7 @@ export const v2Zh = {
   'wb.harnessBuiltin': '内置 Agent',
   'wb.worktreeToggle': 'Worktree 隔离',
   'wb.worktreeActive': '隔离分支 {branch}',
+  'wb.worktreePreparing': '正在创建隔离 Worktree…',
   'wb.worktreeHint': '自动创建独立 Git Worktree，多智能体并行修改不冲突',
   'wb.splitToggle': '双栏并行',
   'wb.splitClose': '关闭分屏',
@@ -88,6 +90,7 @@ export const v2Zh = {
   'wb.diffCommentPlaceholder': '针对第 {line} 行输入修改意见…',
   'wb.diffAddComment': '添加批注',
   'wb.diffSendReview': '将 {n} 条批注发回 Agent 修改',
+  'wb.diffAgentBusy': '当前任务运行中，请等待本轮完成后再发送审阅批注',
   'wb.diffReviewPromptHead': '请根据以下 Git Diff 代码审阅意见进行修改：',
   'wb.filesEmpty': '请先选择项目目录以浏览和编辑文件',
   'wb.fileSave': '保存修改',
@@ -154,6 +157,7 @@ export const v2En: Record<keyof typeof v2Zh, string> = {
   'hub.verifiedBadge': 'Verified',
   'hub.useOmniFast': 'Connect directly with Omni Key (all entitled models)',
   'hub.orPickGroup': 'Or choose a specific model group',
+  'hub.disconnectedKeyRetained': '{tool} disconnected (shared or external key still in use, kept)',
 
   // Vendor × Harness Pair Descriptions
   'harness.dsh.vendor': 'DeepSeek',
@@ -197,6 +201,7 @@ export const v2En: Record<keyof typeof v2Zh, string> = {
   'wb.harnessBuiltin': 'Built-in Agent',
   'wb.worktreeToggle': 'Worktree Isolation',
   'wb.worktreeActive': 'Worktree {branch}',
+  'wb.worktreePreparing': 'Preparing isolated worktree…',
   'wb.worktreeHint': 'Isolate this session in its own Git worktree so parallel agents never conflict',
   'wb.splitToggle': 'Split View',
   'wb.splitClose': 'Close Split',
@@ -215,6 +220,7 @@ export const v2En: Record<keyof typeof v2Zh, string> = {
   'wb.diffCommentPlaceholder': 'Leave feedback on line {line}…',
   'wb.diffAddComment': 'Add Note',
   'wb.diffSendReview': 'Send {n} review note(s) to Agent',
+  'wb.diffAgentBusy': 'Wait for the current turn to finish before sending review notes',
   'wb.diffReviewPromptHead': 'Please address the following inline Git diff review comments:',
   'wb.filesEmpty': 'Select a project folder to browse and spot-edit files',
   'wb.fileSave': 'Save File',
