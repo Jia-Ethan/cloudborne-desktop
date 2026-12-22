@@ -8,6 +8,7 @@
 //! in `store`.
 
 mod appserver;
+pub mod catalog;
 mod instructions;
 mod runtime;
 pub mod store;
@@ -57,8 +58,17 @@ pub struct SendOptions {
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<Attachment>,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default,alias="useWorktree")]
+    pub use_worktree: Option<bool>,
+    #[serde(default)]
     pub effort: String,
+    #[serde(default)]
     pub lang: String,
 }
 
@@ -86,6 +96,9 @@ pub async fn is_running(runs: &Runs, owner: &store::Owner, id: &str) -> bool {
 
 /// `<app data>/agent`, holding the runtime, Codex's home and our sessions.
 pub fn root() -> PathBuf {
+    if let Some(home) = std::env::var_os("CLOUDBORNE_HOME") {
+        return PathBuf::from(home).join(".cloudborne-desktop/agent");
+    }
     let base = dirs::data_dir().unwrap_or_else(|| tools::home_dir().join(".cloudborne-desktop"));
     let name = if cfg!(debug_assertions) { "cn.cloudborne.desktop.dev" } else { "cn.cloudborne.desktop" };
     base.join(name).join("agent")
@@ -509,8 +522,36 @@ pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: 
     }
 }
 
+#[derive(Serialize)]
+pub struct HarnessInfo {
+    id: &'static str, name: &'static str, installed: bool, location: Option<String>, builtin: bool, description: &'static str,
+}
+
+pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
+    use tools::ToolId::*;
+    match id {
+        "builtin" => Ok(None), "codex" => Ok(Some(Codex)), "claude" => Ok(Some(Claude)),
+        "antigravity" => Ok(Some(Antigravity)), "dsh" => Ok(Some(Dsh)), "pi" => Ok(Some(Pi)),
+        _ => Err(Error::Other("Unknown harness".into())),
+    }
+}
+
+pub fn harnesses() -> Vec<HarnessInfo> {
+    [("builtin","Built-in","Rust coding agent"),("claude","Claude Code","Anthropic CLI"),
+        ("codex","Codex","Codex app-server"),("antigravity","Antigravity","Google agy CLI"),
+        ("dsh","DSH","DeepSeek Harness"),("pi","Pi","Pi coding agent")].into_iter()
+        .map(|(id,name,description)| {
+            let tool = harness(id).expect("known harness");
+            let builtin = tool.is_none();
+            let location = tool.and_then(|t| tools::detect::locate_cli(t,&tools::home_dir()))
+                .or_else(|| if id=="codex" { runtime::installed(&root()) } else { None })
+                .map(|p| p.display().to_string());
+            HarnessInfo { id, name, installed: builtin || location.is_some(), location, builtin, description }
+        }).collect()
+}
+
 pub fn not_available() -> Error {
-    Error::Other(tr("你的账号下没有可用的 GPT 分组", "Your account has no GPT group").into())
+    Error::Other(tr("当前执行器没有可用的对话模型", "No chat models available for this harness").into())
 }
 
 #[cfg(test)]

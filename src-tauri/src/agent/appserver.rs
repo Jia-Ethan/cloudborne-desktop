@@ -559,7 +559,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let prep = Prepared { api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false };
+        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, };
         store::save(root.path(), &session).unwrap();
         let opts = |prompt: &str| SendOptions {
             session: id.clone(),
@@ -568,6 +568,7 @@ mod tests {
             model: "gpt-5.6-sol".into(),
             effort: "low".into(),
             lang: "zh-CN".into(),
+            harness: None, workdir: None, use_worktree: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
             s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None })
@@ -665,6 +666,7 @@ mod tests {
             model: env("CLOUDBORNE_TEST_MODEL"),
             effort: "medium".into(),
             lang: "zh-CN".into(),
+            harness: None, workdir: None, use_worktree: None,
         };
         session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();

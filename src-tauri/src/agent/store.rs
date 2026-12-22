@@ -52,6 +52,16 @@ pub struct Session {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub base_workdir: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -88,11 +98,21 @@ pub struct Summary {
     pub updated_at: i64,
     pub pinned: bool,
     pub archived: bool,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub base_workdir: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Summary {
     fn of(s: &Session) -> Self {
-        Summary { id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
+        Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
     }
 }
 
@@ -125,6 +145,13 @@ fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     serde_json::from_str(&text).map(Some).map_err(|e| Error::Config(format!("{}: {e}", p.display())))
 }
 
+pub fn for_turn(root:&Path,id:&str,owner:&Owner)->Result<Option<Session>>{
+    match load(root,id)?{
+        Some(s) if !owner.owns(&s)=>Err(task_not_found()),
+        other=>Ok(other),
+    }
+}
+
 pub fn load_visible(root: &Path, id: &str, owner: &Owner) -> Result<Session> {
     let mut session = load(root, id)?.filter(|s| owner.can_read(s)).ok_or_else(task_not_found)?;
     if !owner.owns(&session) {
@@ -154,6 +181,7 @@ pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Tur
             turns: vec![],
             pinned: false,
             archived: false,
+            workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None,
         },
     };
     settle_interrupted(&mut session);
@@ -308,7 +336,7 @@ mod tests {
 
     fn session(id: &str, at: i64) -> Session {
         let owner = owner();
-        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false }
+        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, }
     }
 
     #[test]

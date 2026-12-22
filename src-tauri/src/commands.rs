@@ -1342,117 +1342,22 @@ pub fn set_language(code: String) {
 
 // ---- New task (agent) ----
 
-const AGENT_KEY_NAME: &str = "Cloudborne Desktop · Agent";
+use agent::catalog::AgentModels;
+#[cfg(test)]
+use agent::catalog::{agent_model_list,AGENT_KEY_NAME};
 
-/// An active OpenAI group the agent might use, with the agent's key there and
-/// another of the account's keys there, if it has them.
-struct AgentCandidate {
-    group: i64,
-    own: Option<ApiKey>,
-    other: Option<ApiKey>,
-}
-
-/// Groups to try, in order: those the agent already has a key in, then those
-/// another key can show the models of, then the rest; the relay's group order
-/// holds within each.
-fn agent_candidates(groups: Vec<Group>, keys: &[ApiKey]) -> Vec<AgentCandidate> {
-    let live = |k: &ApiKey, group: i64| k.status == "active" && k.group_id == Some(group);
-    let mut out: Vec<AgentCandidate> = groups
-        .into_iter()
-        .filter(|g| g.platform == "openai" && (g.status.is_empty() || g.status == "active"))
-        .map(|g| AgentCandidate {
-            group: g.id,
-            own: keys.iter().find(|k| live(k, g.id) && k.name == AGENT_KEY_NAME).cloned(),
-            other: keys.iter().find(|k| live(k, g.id) && k.name != AGENT_KEY_NAME).cloned(),
-        })
-        .collect();
-    out.sort_by_key(|c| if c.own.is_some() { 0 } else if c.other.is_some() { 1 } else { 2 });
-    out
-}
-
-/// The agent's key and models, from the first active OpenAI group that serves
-/// GPT chat models. Video and image groups are OpenAI groups too but list
-/// none, so a group's list is read before the agent settles there; a key made
-/// in a group that turns out to have none is removed again.
-async fn agent_key(s: &StationSession, user_id: i64) -> Result<(ApiKey, AgentModels)> {
-    let c = &s.client;
-    let groups = s.authed_as(user_id, |a| async move { c.groups(&a).await }).await?;
-    let keys = s.authed_as(user_id, |a| async move { c.keys(&a).await }).await?;
-    for AgentCandidate { group, own, other } in agent_candidates(groups, &keys) {
-        if let Some(k) = own {
-            let models = agent_model_list(c.models(&k.key).await?);
-            if models.models.is_empty() {
-                continue;
-            }
-            return Ok((k, models));
-        }
-        // A key that cannot list models (an IP allowlist, say) tells nothing;
-        // the group is then tried with a key of the agent's own.
-        let listed = match &other {
-            Some(k) => c.models(&k.key).await.ok(),
-            None => None,
-        };
-        if let Some(ids) = listed {
-            let models = agent_model_list(ids);
-            if models.models.is_empty() {
-                continue;
-            }
-            let k = s.authed_as(user_id, |a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
-            return Ok((k, models));
-        }
-        let k = s.authed_as(user_id, |a| async move { c.create_key(&a, AGENT_KEY_NAME, group).await }).await?;
-        let models = agent_model_list(c.models(&k.key).await?);
-        if !models.models.is_empty() {
-            return Ok((k, models));
-        }
-        let id = k.id;
-        let _ = s.authed_as(user_id, |a| async move { c.delete_key(&a, id).await }).await;
-    }
-    Err(agent::not_available())
-}
-
-#[derive(Serialize)]
-pub struct AgentModels {
-    models: Vec<String>,
-    default: Option<String>,
-}
-
-/// Models the agent can use, newest first; codex-specific and non-chat ids are left out.
-pub fn agent_model_list(ids: Vec<String>) -> AgentModels {
-    let mut models: Vec<String> = ids
-        .into_iter()
-        .filter(|m| m.starts_with("gpt-") && !m.contains("codex") && !m.contains("image") && !m.contains("audio"))
-        .collect();
-    let priority = |id: &str| match id {
-        "gpt-6.3-astra" => 0,
-        "gpt-6.2-sol" => 1,
-        "gpt-6.2-astra" => 2,
-        m if m.contains("mini") || m.contains("nano") => 4,
-        _ => 3,
-    };
-    models.sort_by(|a, b| priority(a).cmp(&priority(b))
-        .then_with(|| version_key(b).cmp(&version_key(a)))
-        .then(a.len().cmp(&b.len())).then(a.cmp(b)));
-    models.dedup();
-    let default = models.iter().find(|m| !m.contains("mini") && !m.contains("nano")).or(models.first()).cloned();
-    AgentModels { models, default }
-}
-
-fn version_key(id: &str) -> Vec<u32> {
-    id.trim_start_matches("gpt-")
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .filter_map(|p| p.parse().ok())
-        .collect()
+#[tauri::command]
+pub fn agent_harnesses() -> Vec<agent::HarnessInfo> {
+    agent::harnesses()
 }
 
 #[tauri::command]
-pub async fn agent_models(s: State<'_, Session>) -> Result<AgentModels> {
+pub async fn agent_models(s: State<'_, Session>, harness: Option<String>) -> Result<AgentModels> {
     let s = &*s.current().await;
-    let user_id = s.active().await.ok_or(Error::Unauthorized)?;
-    Ok(agent_key(s, user_id).await?.1)
+    let uid = s.active_identified().await?;
+    let catalog = agent::catalog::load(s,uid,harness.as_deref().unwrap_or("builtin")).await?;
+    if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
+    Ok(catalog.models)
 }
 
 #[tauri::command]
@@ -1520,16 +1425,31 @@ pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::
 pub async fn agent_send(
     s: State<'_, Session>,
     runs: State<'_, agent::SharedRuns>,
-    options: agent::SendOptions,
-    channel: Channel<agent::Event>,
+    webview: tauri::Webview,
+    opts: Option<agent::SendOptions>,
+    on_event: Option<tauri::ipc::JavaScriptChannelId>,
+    options: Option<agent::SendOptions>,
+    channel: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<String> {
     let s = &*s.current().await;
+    // Accept both the current opts/onEvent and the original options/channel IPC.
+    let mut options = opts.or(options).ok_or_else(|| Error::Other("Missing opts".into()))?;
+    let channel: Channel<agent::Event> = on_event.or(channel).ok_or_else(|| Error::Other("Missing onEvent".into()))?.channel_on(webview);
     let id = options.session.clone();
     let prepared = async {
         let owner = agent_owner(s).await?;
         let user_id = owner.account_id;
-        let (key, _) = agent_key(s, user_id).await?;
-        let agent_pat = s.ensure_agent_pat(user_id).await?;
+        let saved = agent::store::for_turn(&agent::root(), &id, &owner)?;
+        let previous = saved.as_ref().and_then(|s| s.harness.as_deref());
+        let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
+        if options.model.is_empty() && previous == Some(&harness) {
+            options.model = saved.and_then(|s|s.model).unwrap_or_default();
+        }
+        let catalog = agent::catalog::load(s, user_id, &harness).await?;
+        let (key, selected) = catalog.select(s,user_id,&options.model).await?;
+        options.model = selected.id;
+        options.harness = Some(harness.clone());
+        let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
@@ -1774,7 +1694,7 @@ mod agent_tests {
             key(4, AGENT_KEY_NAME, 114, "inactive"),
             key(5, "old", 109, "inactive"),
         ];
-        let order: Vec<_> = agent_candidates(groups, &keys)
+        let order: Vec<_> = agent::catalog::agent_candidates(groups, &keys, "codex")
             .into_iter()
             .map(|c| (c.group, c.own.map(|k| k.id), c.other.map(|k| k.id)))
             .collect();

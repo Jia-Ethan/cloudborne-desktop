@@ -152,6 +152,7 @@ pub fn run() {
             commands::workbench_read_file,
             commands::workbench_write_file,
             commands::workbench_exec,
+            commands::agent_harnesses,
             commands::agent_models,
             commands::agent_sessions,
             commands::agent_session,
