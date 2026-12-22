@@ -498,7 +498,7 @@ impl Snapshot {
     }
 
     fn text(&self) -> &str {
-        self.0.as_deref().unwrap_or_default()
+        self.0.as_deref().unwrap_or_default().trim_start_matches('\u{feff}')
     }
 
     fn check(&self, path: &Path) -> Result<()> {

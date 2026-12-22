@@ -221,7 +221,7 @@ fn read_all(root: &Path) -> Vec<Session> {
     let Ok(rd) = fs::read_dir(dir(root)) else { return vec![] };
     rd.flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_str::<Session>(&fs::read_to_string(e.path()).ok()?).ok())
+        .filter_map(|e| serde_json::from_str::<Session>(&fsx::read_or_empty(&e.path()).ok()?).ok())
         .collect()
 }
 

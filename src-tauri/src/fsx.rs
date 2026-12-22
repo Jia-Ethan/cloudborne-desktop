@@ -60,12 +60,40 @@ pub fn write_atomic_checked(
         file.sync_all().map_err(|e| Error::io(&tmp, e))?;
         drop(file);
         before_rename()?;
-        fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
+        atomic_replace(&tmp, path).map_err(|e| Error::io(path, e))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn atomic_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let original = fs::metadata(path).ok().map(|m| m.permissions()).filter(|p| p.readonly());
+    if let Some(mut writable) = original.clone() {
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable)?;
+    }
+    for delay in [15, 30, 60, 120, 240, 0] {
+        match fs::rename(tmp, path) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && delay > 0 =>
+                std::thread::sleep(std::time::Duration::from_millis(delay)),
+            Err(e) => {
+                if let Some(previous) = original {
+                    let _ = fs::set_permissions(path, previous);
+                }
+                return Err(e);
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
+    unreachable!()
 }
 
 /// Writes a file only the current user can read, whatever it was before.
@@ -87,7 +115,10 @@ fn restrict_new_file(_path: &Path) {}
 
 pub fn read_or_empty(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
+        Ok(mut s) => {
+            if s.starts_with('\u{feff}') { s.remove(0); }
+            Ok(s)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(Error::io(path, e)),
     }
@@ -95,6 +126,7 @@ pub fn read_or_empty(path: &Path) -> Result<String> {
 
 /// TOML diagnostics can include entire config lines, including credentials.
 pub fn parse_toml(text: &str, filename: &str) -> Result<toml_edit::DocumentMut> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.parse().map_err(|error: toml_edit::TomlError| {
         let location = error.span().and_then(|span| text.get(..span.start));
         let detail = match location {
@@ -213,6 +245,30 @@ pub fn replace_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bom_only_stripped_at_start_for_all_config_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("text");
+        for data in ["{\"a\":1}", "a = 1", "a: 1", "hello\u{feff}"] {
+            fs::write(&p, format!("\u{feff}{data}")).unwrap();
+            assert_eq!(read_or_empty(&p).unwrap(), data);
+        }
+        assert_eq!(parse_toml("\u{feff}a = 1", "toml").unwrap()["a"].as_integer(), Some(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_readonly_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings");
+        fs::write(&p, "old").unwrap();
+        let mut permissions = fs::metadata(&p).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&p, permissions).unwrap();
+        write_atomic(&p, "new").unwrap();
+        assert_eq!(read_or_empty(&p).unwrap(), "new");
+    }
 
     #[test]
     fn append_then_strip_round_trips() {

@@ -59,7 +59,7 @@ fn patch_path(profile: &Path) -> PathBuf {
 /// Whether a profile's `package.json` stacks its layers on `dsh-base`, which
 /// owns the two rows we patch. `None` when there is no manifest yet.
 fn uses_base(profile: &Path) -> Option<bool> {
-    let text = std::fs::read_to_string(profile.join("package.json")).ok()?;
+    let text = fsx::read_or_empty(&profile.join("package.json")).ok().filter(|s| !s.trim().is_empty())?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let bundles = v.pointer("/dsh/profile/bundles").and_then(|b| b.as_array());
     Some(bundles.is_some_and(|b| b.iter().any(|x| x.as_str() == Some(BASE_BUNDLE))))
