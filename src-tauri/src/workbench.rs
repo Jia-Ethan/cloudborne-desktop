@@ -180,7 +180,7 @@ async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Res
 }
 
 // Dropping an in-flight turn must also terminate the shell's descendants.
-struct ProcessGroup(Option<u32>);
+pub(crate) struct ProcessGroup(pub Option<u32>);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(pid) = self.0 {

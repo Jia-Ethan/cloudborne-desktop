@@ -253,7 +253,7 @@ pub(super) async fn drive(
     let tmp = root.join("tmp").join(&opts.session);
     let images = super::save_images(&tmp, &opts.images)?;
 
-    let mut cmd = super::codex_command(root, bin, prep, &work)?;
+    let mut cmd = super::codex_command(&root.join("sessions").join(&opts.session), bin, prep, &work)?;
     cmd.arg("app-server");
     let mut child = cmd.spawn().map_err(|e| Error::io(bin, e))?;
     let stderr = child.stderr.take().expect("piped stderr");

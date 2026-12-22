@@ -1,14 +1,10 @@
-//! New task: the user describes a problem and an agent fixes it on this
-//! computer. Each turn runs our own copy of the Codex CLI against the relay
-//! with a dedicated key, in a Codex home of our own so the user's `~/.codex`
-//! and its history are left alone. Turns go through `codex app-server`
-//! (`appserver`), which streams text and lets the model ask questions;
-//! `CLOUDBORNE_AGENT_RUNNER=exec` switches back to `codex exec --json`.
-//! Events stream to the UI over a channel; the UI-facing transcript is saved
-//! in `store`.
+//! Per-owner coding sessions. Built-in turns stream directly from the relay.
+//! CLI turns run with isolated configuration and a session-specific directory.
+//! All drivers publish the same transcript and cancellation protocol.
 
 mod appserver;
 mod builtin;
+mod cli;
 mod protocol;
 pub mod catalog;
 mod instructions;
@@ -136,6 +132,8 @@ fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool
          base_url = {base}\n\
          wire_api = \"responses\"\n\
          env_key = \"{KEY_ENV}\"\n\
+         requires_openai_auth = false\n\
+         http_headers = {{ 'x-openai-actor-authorization' = 'local-image-extension' }}\n\
          \n\
          [analytics]\n\
          enabled = false\n\
@@ -287,7 +285,7 @@ pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, c
                     appserver::drive(&root,&bin,&opts,&prep,&mut session,&ch,stop_rx,answer_rx).await
                 }
             }
-            _ => Err(Error::Other("Unknown CLI harness".into())),
+            _ => cli::drive(&root,&opts,&prep,&mut session,&ch,stop_rx).await,
         }
     }.await;
     let turn = session.turns.last_mut().expect("turn just pushed");
@@ -414,7 +412,7 @@ async fn drive_exec(
     let tmp = root.join("tmp").join(&opts.session);
     let images = save_images(&tmp, &opts.images)?;
 
-    let mut cmd = codex_command(root, bin, prep, &work)?;
+    let mut cmd = codex_command(&root.join("sessions").join(&opts.session), bin, prep, &work)?;
     cmd.arg("exec")
         .arg("--json")
         .arg("--skip-git-repo-check")

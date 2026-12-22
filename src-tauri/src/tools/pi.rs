@@ -109,7 +109,7 @@ fn adaptive_claude(id: &str) -> bool {
     }
 }
 
-fn provider(conn: &Connection) -> Value {
+pub fn provider(conn: &Connection) -> Value {
     let platform = conn.platform.as_str();
     let (api, base) = api_for(platform, conn);
     json!({

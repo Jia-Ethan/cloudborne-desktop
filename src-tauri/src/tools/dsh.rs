@@ -301,6 +301,18 @@ fn with_rows(text: &str, rows: &[Value]) -> String {
     out
 }
 
+/// Isolated headless overlay. The process environment supplies KEY_ENV.
+pub fn session_patch(conn:&Connection,model:&str)->String{
+    let mut providers=Mapping::new();
+    providers.insert(key(PROVIDER_ID),provider(conn));
+    let mut pi=Mapping::new();
+    pi.insert(key("providers"), Value::Mapping(providers));
+    let mut default=Mapping::new();
+    default.insert(key("provider"),key(PROVIDER_ID));
+    default.insert(key("model"),key(model));
+    yaml_rows(&[row(PI_ROW,PI_PLUGIN,pi),row(DEFAULT_ROW,DEFAULT_PLUGIN,default)])
+}
+
 /// DSH refuses a patch file that is not a list.
 fn ensure_list(mut text: String) -> String {
     if matches!(serde_yaml::from_str::<Value>(&text), Ok(Value::Null)) {
