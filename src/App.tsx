@@ -1,10 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
   errorText,
-  isAdmin,
+  type ApiKey,
   type LotteryStatus,
   type PublicSettings,
+  type PublicStatusLevel,
+  type PublicStatusV2,
   type Rates,
   type SavedAccount,
   type StationInfo,
@@ -16,28 +18,22 @@ import {
 import { newestFirst } from './announcements';
 import { About } from './components/About';
 import { AccountMenu } from './components/AccountMenu';
-import { AgentAccessView } from './components/AgentAccessView';
+import { AgentHubView, type AgentHubTab } from './components/AgentHubView';
 import { AnnouncementDialog } from './components/AnnouncementDialog';
-import { DiscountBar } from './components/DiscountBar';
+import { HomeHubView } from './components/HomeHubView';
 import { Icon, type IconName } from './components/Icon';
-import { KeysView } from './components/KeysView';
 import { Login } from './components/Login';
 import { Mark } from './components/Mark';
-import { MemberDailyWelcomeBanner } from './components/MemberDailyWelcomeBanner';
 import { MemberTierUpgradeModal } from './components/MemberTierUpgradeModal';
+import { SettingsCenterView, type SettingsSection } from './components/SettingsCenterView';
 import { StationSwitcher } from './components/StationSwitcher';
-import { StatusView } from './components/StatusView';
 import { TaskList } from './components/TaskList';
 import { TaskSearch } from './components/TaskSearch';
-import { TaskView } from './components/TaskView';
-import { ToolCard } from './components/ToolCard';
 import { UpdateButton } from './components/UpdateButton';
-import { UsageRecordsView } from './components/UsageRecordsView';
-import { UsageView } from './components/UsageView';
 import type { WalletTab } from './components/WalletView';
-import { dollars } from './format';
+import { WalletUsageHubView, type WalletUsageSection } from './components/WalletUsageHubView';
+import { WorkbenchView } from './components/WorkbenchView';
 import { useI18n } from './i18n';
-import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
 import {
   formatMembershipDiscount,
   getTierDisplayName,
@@ -45,28 +41,18 @@ import {
   normalizeTierCode,
   tierRank,
 } from './membership';
+import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
 
-// Lazy-loaded heavy secondary views to keep cold startup & main bundle fast.
-const WalletView = lazy(() => import('./components/WalletView').then((m) => ({ default: m.WalletView })));
-const ModelPlazaView = lazy(() => import('./components/ModelPlazaView').then((m) => ({ default: m.ModelPlazaView })));
-const ProfileSettingsView = lazy(() =>
-  import('./components/ProfileSettingsView').then((m) => ({ default: m.ProfileSettingsView })),
-);
-const PartnerView = lazy(() => import('./components/PartnerView').then((m) => ({ default: m.PartnerView })));
 const LotteryView = lazy(() => import('./components/LotteryView').then((m) => ({ default: m.LotteryView })));
-const AdminOverview = lazy(() => import('./components/AdminOverview').then((m) => ({ default: m.AdminOverview })));
-const AdminUsers = lazy(() => import('./components/AdminUsers').then((m) => ({ default: m.AdminUsers })));
-const AdminLottery = lazy(() => import('./components/AdminLottery').then((m) => ({ default: m.AdminLottery })));
 
 const RAIL_KEY = 'cloudborne.sidebar.rail';
-const ADMIN_KEY = 'cloudborne.sidebar.admin';
 const MOD = /Mac/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
 // Tools targeting overseas-only upstreams; hidden on CN domestic station.
-const OVERSEAS_ONLY_TOOLS = new Set<ToolId>(['codex', 'claude', 'grok']);
+const OVERSEAS_ONLY_TOOLS = new Set<ToolId>(['codex', 'claude', 'antigravity', 'grok']);
 
 function readFlag(key: string): boolean {
   try {
@@ -80,12 +66,18 @@ function saveFlag(key: string, on: boolean) {
   try {
     localStorage.setItem(key, on ? '1' : '0');
   } catch {
-    /* the choice just is not remembered */
+    /* choice not persisted */
   }
 }
 
 function tierSeenKey(stationId: string, userId: number): string {
   return `cloudborne.tier.seen.${stationId}.${userId}`;
+}
+
+function normalizeStatusLevel(value: string | null | undefined): PublicStatusLevel {
+  if (value === 'disrupted') return 'disrupted';
+  if (value === 'degraded') return 'degraded';
+  return 'operational';
 }
 
 function ViewFallback() {
@@ -100,7 +92,6 @@ function ViewFallback() {
   );
 }
 
-/** A sidebar entry; in the icon rail its label becomes the tooltip. */
 function NavButton({
   icon,
   label,
@@ -112,7 +103,6 @@ function NavButton({
 }: {
   icon: IconName;
   label: string;
-  /** Keyboard shortcut, shown in the tooltip. */
   hint?: string;
   rail: boolean;
   selected: boolean;
@@ -133,22 +123,7 @@ function NavButton({
   );
 }
 
-type View =
-  | 'home'
-  | 'task'
-  | 'usage'
-  | 'plaza'
-  | 'wallet'
-  | 'lottery'
-  | 'keys'
-  | 'agentAccess'
-  | 'partner'
-  | 'status'
-  | 'profile'
-  | 'admin'
-  | 'adminUsers'
-  | 'adminUsage'
-  | 'adminLottery';
+type View = 'home' | 'task' | 'agentHub' | 'walletUsage' | 'settings' | 'lottery';
 
 export function App() {
   const { t, lang } = useI18n();
@@ -162,47 +137,46 @@ export function App() {
 
   const [user, setUser] = useState<User | null | undefined>(undefined);
   const [tools, setTools] = useState<ToolStatus[]>([]);
+  const [keys, setKeys] = useState<ApiKey[]>([]);
+  const [statusV2, setStatusV2] = useState<PublicStatusV2 | null>(null);
   const [rates, setRates] = useState<Rates | null>(null);
   const [toast, setToast] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [about, setAbout] = useState(false);
+
   const [view, setView] = useState<View>('home');
+  const [agentHubTab, setAgentHubTab] = useState<AgentHubTab>('keys');
+  const [walletUsageSection, setWalletUsageSection] = useState<WalletUsageSection>('wallet');
   const [walletInitialTab, setWalletInitialTab] = useState<WalletTab | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('member');
   const [keysInitialGroupId, setKeysInitialGroupId] = useState<number | null>(null);
 
-  // Shown only once the relay says the chest event is on.
   const [lotteryOn, setLotteryOn] = useState(false);
   const [chests, setChests] = useState(0);
   const [reconciledLottery, setReconciledLottery] = useState<{ seq: number; status: LotteryStatus } | null>(null);
-  const [userFocus, setUserFocus] = useState<{ id: number; email: string } | null>(null);
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [authCapsReachable, setAuthCapsReachable] = useState(true);
   const [regionBlocked, setRegionBlocked] = useState(false);
 
-  // The login page over a signed-in account (adding one, or one that needs its password again).
   const [adding, setAdding] = useState(false);
   const [prefill, setPrefill] = useState('');
-  // How the login page opens: straight on the form, on a 2FA code, with a message.
   const [loginOpts, setLoginOpts] = useState<{ form?: boolean; twoFactor?: string; notice?: string }>({});
 
   const updater = useUpdater();
-  const stationKey = station?.id ?? 'global';
+  const stationKey = station?.id ?? 'cn';
   const accountScopeKey = user ? `${stationKey}:${user.id}` : null;
   const agent = useAgent(lang, accountScopeKey);
   const { setViewing, select: selectTask } = agent;
 
   const newTask = useCallback(() => {
-    selectTask(null);
+    void selectTask(null);
     setView('task');
   }, [selectTask]);
 
-  // Tells the task list which task is being read, so it is not marked unread.
   useEffect(() => setViewing(view === 'task' ? agent.currentId : null), [view, agent.currentId, setViewing]);
 
-  // The sidebar can fold to an icon rail; the admin pages fold into one heading.
   const [rail, setRail] = useState(() => readFlag(RAIL_KEY));
-  const [adminOpen, setAdminOpen] = useState(() => readFlag(ADMIN_KEY));
   const [searching, setSearching] = useState(false);
   const toggleRail = useCallback(() => {
     setRail((r) => {
@@ -211,7 +185,6 @@ export function App() {
     });
   }, []);
 
-  // Shortcuts as in Claude's desktop app: ⌘N new task, ⌘K search, ⌘B sidebar.
   useEffect(() => {
     if (!user) return;
     const onKey = (e: KeyboardEvent) => {
@@ -227,8 +200,45 @@ export function App() {
     return () => document.removeEventListener('keydown', onKey);
   }, [user, newTask, toggleRail]);
 
+  const gen = useRef(0);
+  const meFetchGuard = useRef(new LatestSeqGuard());
+  const lotteryFetchGuard = useRef(new LatestSeqGuard());
+  const membershipFetchGuard = useRef(new LatestSeqGuard());
+
   const loadTools = useCallback(async () => {
     setTools(await api.toolsStatus());
+  }, []);
+
+  const loadKeys = useCallback(async () => {
+    const g = gen.current;
+    try {
+      const list = await api.keys();
+      if (g === gen.current) setKeys(list);
+    } catch {
+      /* keys remain as-is */
+    }
+  }, []);
+
+  const loadStatusSummary = useCallback(() => {
+    const g = gen.current;
+    api
+      .serviceStatusV2()
+      .then((data) => {
+        if (g !== gen.current) return;
+        setStatusV2({
+          overall: normalizeStatusLevel(data.overall),
+          updated_at: data.updated_at || '',
+          providers: (data.providers ?? []).map((p) => ({
+            provider: p.provider,
+            status: normalizeStatusLevel(p.status),
+            slots: (p.slots ?? []).map((s) => ({
+              bucket_start: s.bucket_start,
+              status: normalizeStatusLevel(s.status),
+            })),
+          })),
+        });
+      })
+      .catch(() => {});
   }, []);
 
   const loadRates = useCallback(() => {
@@ -238,15 +248,6 @@ export function App() {
   const loadAccounts = useCallback(() => {
     api.accounts().then(setAccounts, () => {});
   }, []);
-
-  // Bumped on every account/station change, so a reply for the previous account is dropped.
-  const gen = useRef(0);
-  // Monotonic sequence for `/auth/me` balance refreshes so slower earlier responses never clobber newer balances.
-  const meFetchGuard = useRef(new LatestSeqGuard());
-  // Monotonic sequence for sidebar lottery status refreshes so late replies never clobber newer state.
-  const lotteryFetchGuard = useRef(new LatestSeqGuard());
-  // Monotonic sequence for `/user/membership` refreshes so slower replies never overwrite newer overdraft edits.
-  const membershipFetchGuard = useRef(new LatestSeqGuard());
 
   const loadStationAndSettings = useCallback(async () => {
     const g = gen.current;
@@ -273,9 +274,7 @@ export function App() {
         setStation(ps.station);
         setAuthCapsReachable(ps.reachable === true);
         setRegionBlocked(Boolean(ps.region_blocked));
-        if (ps.reachable) {
-          setPasskeyEnabled(ps.passkey_enabled === true);
-        }
+        if (ps.reachable) setPasskeyEnabled(ps.passkey_enabled === true);
       })
       .catch(() => {
         if (g !== gen.current) return;
@@ -305,11 +304,10 @@ export function App() {
         setMembership(info);
         if (forUserId != null && info.enabled && info.eligible && !info.shadow_mode) {
           const code = normalizeTierCode(info.current_tier.code);
-          const key = tierSeenKey(forStation ?? 'global', forUserId);
+          const key = tierSeenKey(forStation ?? 'cn', forUserId);
           try {
             const seen = localStorage.getItem(key);
             if (!seen) {
-              // Seed current tier on first encounter so existing members aren't spammed on cold upgrade.
               localStorage.setItem(key, code);
             } else if (tierRank(code) > tierRank(seen)) {
               localStorage.setItem(key, code);
@@ -342,7 +340,6 @@ export function App() {
     );
   }, [lotteryStatus]);
 
-  /** Shows `u` (or the login page) with nothing left over from the previous account. */
   const enter = useCallback(
     (u: User | null, overrideStation?: string) => {
       gen.current++;
@@ -350,10 +347,11 @@ export function App() {
       membershipFetchGuard.current.invalidate();
       setUser(u);
       setView('home');
-      setUserFocus(null);
       setLotteryOn(false);
       setChests(0);
       setRates(null);
+      setKeys([]);
+      setStatusV2(null);
       setMembership(null);
       setCelebrateMembership(null);
       setAdding(false);
@@ -361,6 +359,8 @@ export function App() {
       setLoginOpts({});
       if (u) {
         loadTools().catch(() => {});
+        void loadKeys();
+        loadStatusSummary();
         loadRates();
         loadMembership(u.id, overrideStation ?? stationKey);
         checkLottery();
@@ -369,20 +369,17 @@ export function App() {
       }
       loadAccounts();
     },
-    [loadTools, loadRates, loadMembership, loadAccounts, loadAuthCapabilities, checkLottery, stationKey],
+    [loadTools, loadKeys, loadStatusSummary, loadRates, loadMembership, loadAccounts, loadAuthCapabilities, checkLottery, stationKey],
   );
 
   const handleSwitchStation = useCallback(
     async (target: 'global' | 'cn') => {
       if (switchingStation) return;
-      // Immediately bump generation & freeze/unmount active business views so no
-      // form from the previous station can submit while Rust swaps stations.
       gen.current++;
       setSwitchingStation(true);
       try {
         const res = await api.stationSwitch(target);
         const ps = await api.publicSettings().catch(() => null);
-        // Commit station, settings, accounts, and active user together atomically.
         setStation(ps?.station ?? res.station);
         if (ps) {
           setPublicSettings(ps);
@@ -406,7 +403,6 @@ export function App() {
     [switchingStation, enter, t],
   );
 
-  /** Rejects on network and relay errors; the caller shows them where the user is looking. */
   const switchTo = useCallback(
     async (a: SavedAccount) => {
       if (!a.signed_in && !a.has_password) {
@@ -415,7 +411,6 @@ export function App() {
         setAdding(true);
         return;
       }
-      // A signed-out account with a remembered password signs in with it on the Rust side.
       const r = await api.switchAccount(a.user_id);
       if (r.kind === 'done') enter(r.user);
       else if (r.kind === 'two_factor') {
@@ -423,7 +418,6 @@ export function App() {
         setLoginOpts({ twoFactor: r.email_masked });
         setAdding(true);
       } else {
-        // Its session ended (or its remembered password was changed); sign in again with the email filled in.
         setPrefill(r.email);
         setLoginOpts(a.has_password ? { notice: t('login.passwordChanged', { email: r.email }) } : {});
         setAdding(true);
@@ -437,7 +431,6 @@ export function App() {
     async (a: SavedAccount) => {
       try {
         const next = await api.removeAccount(a.user_id);
-        // Removing someone else leaves the current account as it is.
         if (a.active) enter(next);
         else loadAccounts();
       } catch (e) {
@@ -460,16 +453,16 @@ export function App() {
     const seq = meFetchGuard.current.next();
     setRefreshing(true);
     try {
-      const [u] = await Promise.all([api.me(), loadTools(), loadStationAndSettings()]);
+      const [u] = await Promise.all([api.me(), loadTools(), loadKeys(), loadStationAndSettings()]);
       if (g !== gen.current || !meFetchGuard.current.isLatest(seq)) return;
       if (u?.id !== user?.id) {
-        // The session ended (or changed) underneath us.
         enter(u);
         return;
       }
       setUser(u);
       if (u) {
         loadRates();
+        loadStatusSummary();
         loadMembership(u.id, stationKey);
         checkLottery();
       }
@@ -478,15 +471,12 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadTools, loadStationAndSettings, loadRates, loadMembership, checkLottery, enter, user?.id, stationKey, t]);
+  }, [loadTools, loadKeys, loadStatusSummary, loadStationAndSettings, loadRates, loadMembership, checkLottery, enter, user?.id, stationKey, t]);
 
   useEffect(() => {
-    // Once on launch; switching language must not refetch. Right after an
-    // update restarts the app the network can be briefly down; a failed check
-    // is retried rather than shown as signed out.
     let stop = false;
     (async () => {
-      let currentStationId = 'global';
+      let currentStationId = 'cn';
       try {
         const ps = await api.publicSettings();
         if (!stop) {
@@ -508,17 +498,15 @@ export function App() {
       for (let wait = 1000; !stop; wait = Math.min(wait * 2, 15000)) {
         try {
           const u = await api.me();
-          // After me(): a v0.8 session is named by then. Read before the login
-          // page mounts, so it opens on the account picker.
           const list = await api.accounts().catch(() => [] as SavedAccount[]);
           if (stop) return;
           setAccounts(list);
-          // An active account that was signed out (and has no remembered
-          // password) gets its email filled in on the login page.
           const lapsed = !u && list.find((a) => a.active && !a.signed_in && !a.has_password);
           if (lapsed) setPrefill(lapsed.email);
           setUser(u);
           if (u) {
+            void loadKeys();
+            loadStatusSummary();
             loadRates();
             loadMembership(u.id, currentStationId);
             checkLottery();
@@ -540,9 +528,6 @@ export function App() {
   activeScopeRef.current = accountScopeKey;
   const sessionGen = gen.current;
 
-  // Opening chests, redeeming, or completing online top-ups updates balance & membership.
-  // Freezes the session generation & scope at render time so a late callback from a prior
-  // account or sign-in cannot bump `meFetchGuard` and invalidate the active account's refresh.
   const refetchMeAndMembership = useCallback(async () => {
     try {
       await runScopedLatestRefresh({
@@ -591,7 +576,6 @@ export function App() {
   const ann = useAnnouncements(switchingStation ? null : accountScopeKey);
   const [annOpen, setAnnOpen] = useState(false);
   const { load: loadAnnouncements } = ann;
-  // Moving between pages re-reads them, at most every 20 minutes.
   useEffect(() => {
     loadAnnouncements();
   }, [view, loadAnnouncements]);
@@ -602,19 +586,21 @@ export function App() {
     setAnnOpen(false);
   }, [annPopup, ann.dismissPopup]);
 
-  const openUser = useCallback((u: { id: number; email: string }) => {
-    setUserFocus(u);
-    setView('adminUsers');
+  const openWalletRecharge = useCallback(() => {
+    setWalletUsageSection('wallet');
+    setWalletInitialTab('recharge');
+    setView('walletUsage');
   }, []);
 
-  const openWalletRecharge = useCallback(() => {
-    setWalletInitialTab('recharge');
-    setView('wallet');
+  const openMembershipSettings = useCallback(() => {
+    setSettingsSection('member');
+    setView('settings');
   }, []);
 
   const openCreateKeyForGroup = useCallback((groupId: number) => {
     setKeysInitialGroupId(groupId);
-    setView('keys');
+    setAgentHubTab('keys');
+    setView('agentHub');
   }, []);
 
   useEffect(() => {
@@ -623,8 +609,6 @@ export function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
-  // Retry auth capability discovery with backoff while on the login screen if
-  // an initial probe failed due to transient network/startup conditions.
   useEffect(() => {
     const onLoginScreen = user === null || adding;
     if (!onLoginScreen || authCapsReachable) return;
@@ -677,7 +661,6 @@ export function App() {
         switchingStation={switchingStation}
         regionBlocked={regionBlocked}
         onSwitchStation={handleSwitchStation}
-        // While adding, the current account is not offered; it is what 返回 goes back to.
         accounts={accounts.filter((a) => !(user && a.user_id === user.id))}
         prefill={prefill}
         form={loginOpts.form}
@@ -703,6 +686,13 @@ export function App() {
   const memberDiscount = isMembershipActive(membership)
     ? formatMembershipDiscount(membership.current_tier.discount_percent, isZh)
     : '';
+
+  const healthDotClass =
+    statusV2?.overall === 'disrupted'
+      ? 'bg-[#dc2626]'
+      : statusV2?.overall === 'degraded'
+        ? 'bg-warn'
+        : 'bg-ok';
 
   return (
     <div className={`workspace ${rail ? 'rail' : ''}`}>
@@ -736,29 +726,80 @@ export function App() {
         </div>
 
         {!rail && station?.can_switch && (
-          <div className="px-2.5">
-            <StationSwitcher station={station} busy={switchingStation} variant="sidebar" onSwitch={handleSwitchStation} />
+          <div className="flex items-center gap-1.5 px-2.5">
+            <div className="min-w-0 flex-1">
+              <StationSwitcher station={station} busy={switchingStation} variant="sidebar" onSwitch={handleSwitchStation} />
+            </div>
+            <button
+              type="button"
+              className="grid size-7 shrink-0 place-items-center rounded-lg hover:bg-black/5 dark:hover:bg-white/10"
+              title={t('agentHub.tabStatus')}
+              onClick={() => {
+                setAgentHubTab('status');
+                setView('agentHub');
+              }}
+            >
+              <span className={`size-2 rounded-full ${healthDotClass}`} />
+            </button>
           </div>
         )}
 
-        {/* Scrolls on its own when a short window cannot fit every entry, so the account stays in view. */}
+        {/* Streamlined 4-Point Primary Navigation */}
         <div className="sidebar-scroll">
           <nav className="grid gap-0.5" aria-label={t('nav.main')}>
-            <NavButton icon="newTask" label={t('nav.newTask')} hint={`${MOD}N`} rail={rail} selected={view === 'task' && !agent.currentId} onClick={newTask} />
-            <NavButton icon="search" label={t('nav.search')} hint={`${MOD}K`} rail={rail} selected={searching} onClick={() => setSearching(true)} />
-            <NavButton icon="home" label={t('nav.home')} rail={rail} selected={view === 'home'} onClick={() => setView('home')} />
-            <NavButton icon="chart" label={t('nav.usage')} rail={rail} selected={view === 'usage'} onClick={() => setView('usage')} />
-            {publicSettings?.model_plaza_enabled !== false && (
-              <NavButton icon="layers" label={t('nav.plaza')} rail={rail} selected={view === 'plaza'} onClick={() => setView('plaza')} />
-            )}
-            <NavButton icon="wallet" label={t('nav.wallet')} rail={rail} selected={view === 'wallet'} onClick={() => setView('wallet')} />
-            <NavButton icon="key" label={t('nav.keys')} rail={rail} selected={view === 'keys'} onClick={() => setView('keys')} />
-            <NavButton icon="plug" label={t('nav.agentAccess')} rail={rail} selected={view === 'agentAccess'} onClick={() => setView('agentAccess')} />
-            {user.is_partner && (
-              <NavButton icon="shield" label={t('nav.partner')} rail={rail} selected={view === 'partner'} onClick={() => setView('partner')} />
-            )}
+            <div className="flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <NavButton
+                  icon="newTask"
+                  label={t('nav.workbench')}
+                  hint={`${MOD}N`}
+                  rail={rail}
+                  selected={view === 'task' && !agent.currentId}
+                  onClick={newTask}
+                />
+              </div>
+              {!rail && (
+                <button
+                  type="button"
+                  className="sidebar-toggle"
+                  title={`${t('nav.search')} (${MOD}K)`}
+                  aria-label={t('nav.search')}
+                  onClick={() => setSearching(true)}
+                >
+                  <Icon name="search" className="size-4" />
+                </button>
+              )}
+            </div>
+
+            <NavButton
+              icon="home"
+              label={t('nav.hub')}
+              rail={rail}
+              selected={view === 'home'}
+              onClick={() => setView('home')}
+            />
+            <NavButton
+              icon="plug"
+              label={t('nav.agentHub')}
+              rail={rail}
+              selected={view === 'agentHub'}
+              onClick={() => setView('agentHub')}
+            />
+            <NavButton
+              icon="wallet"
+              label={t('nav.walletUsage')}
+              rail={rail}
+              selected={view === 'walletUsage'}
+              onClick={() => setView('walletUsage')}
+            />
             {lotteryOn && (
-              <NavButton icon="pack" label={t('nav.lottery')} rail={rail} selected={view === 'lottery'} onClick={() => setView('lottery')}>
+              <NavButton
+                icon="pack"
+                label={t('nav.lottery')}
+                rail={rail}
+                selected={view === 'lottery'}
+                onClick={() => setView('lottery')}
+              >
                 {chests > 0 && (
                   <span className="nav-badge" aria-label={t('lottery.myChests', { n: chests })}>
                     {chests > 99 ? '99+' : chests}
@@ -766,51 +807,27 @@ export function App() {
                 )}
               </NavButton>
             )}
-            <NavButton icon="pulse" label={t('nav.status')} rail={rail} selected={view === 'status'} onClick={() => setView('status')} />
-            <NavButton icon="user" label={t('nav.profile')} rail={rail} selected={view === 'profile'} onClick={() => setView('profile')} />
+            <NavButton
+              icon="settings"
+              label={t('nav.settings')}
+              rail={rail}
+              selected={view === 'settings'}
+              onClick={() => setView('settings')}
+            />
           </nav>
-
-          {isAdmin(user) && (
-            <nav className="nav-group" aria-label={t('nav.admin')}>
-              <button
-                className={`nav-group-head ${!adminOpen && view.startsWith('admin') ? 'current' : ''}`}
-                aria-expanded={adminOpen}
-                title={rail ? t('nav.admin') : undefined}
-                onClick={() => {
-                  saveFlag(ADMIN_KEY, !adminOpen);
-                  setAdminOpen(!adminOpen);
-                }}
-              >
-                <span>{t('nav.admin')}</span>
-                <Icon name="chevronDown" className="nav-group-chevron size-3" />
-              </button>
-              {adminOpen && (
-                <>
-                  <NavButton icon="gauge" label={t('nav.adminOverview')} rail={rail} selected={view === 'admin'} onClick={() => setView('admin')} />
-                  <NavButton
-                    icon="users"
-                    label={t('nav.adminUsers')}
-                    rail={rail}
-                    selected={view === 'adminUsers'}
-                    onClick={() => {
-                      setUserFocus(null);
-                      setView('adminUsers');
-                    }}
-                  />
-                  <NavButton icon="chart" label={t('nav.adminUsage')} rail={rail} selected={view === 'adminUsage'} onClick={() => setView('adminUsage')} />
-                  <NavButton icon="dice" label={t('nav.adminLottery')} rail={rail} selected={view === 'adminLottery'} onClick={() => setView('adminLottery')} />
-                </>
-              )}
-            </nav>
-          )}
         </div>
 
+        {/* Multi-Agent Project & Session Orchestration List */}
         {!rail && (
           <TaskList
             agent={agent}
             active={view === 'task' ? agent.currentId : null}
             onOpen={(id) => {
-              agent.select(id);
+              void agent.select(id);
+              setView('task');
+            }}
+            onOpenSplit={(id) => {
+              void agent.selectSplit(id);
               setView('task');
             }}
             onToast={setToast}
@@ -823,7 +840,7 @@ export function App() {
               type="button"
               className="sidebar-tier-plaque"
               data-tier={memberTierCode ?? 'L0'}
-              onClick={() => setView('profile')}
+              onClick={openMembershipSettings}
             >
               <span className="sidebar-tier-plaque__main">
                 {memberTierCode ? (
@@ -851,7 +868,7 @@ export function App() {
                 ) : membership.ineligible_reason === 'partner' ? (
                   <span className="sidebar-tier-plaque__label">{t('member.partnerBadge')}</span>
                 ) : (
-                  <span className="sidebar-tier-plaque__label">{t('nav.profile')}</span>
+                  <span className="sidebar-tier-plaque__label">{t('nav.settings')}</span>
                 )}
               </span>
               {memberDiscount && <span className="sidebar-tier-plaque__sub">{memberDiscount}</span>}
@@ -864,14 +881,13 @@ export function App() {
             updater={updater}
             membership={membership}
             passkeyEnabled={passkeyEnabled}
-            onOpenProfile={() => setView('profile')}
+            onOpenProfile={openMembershipSettings}
             onToast={setToast}
             onAbout={() => setAbout(true)}
             onSwitch={(a) => switchTo(a).catch((e) => setToast(errorText(e, t('common.genericError'))))}
             onRemove={removeAccount}
             onAdd={addAccount}
             onLogout={async () => {
-              // The account stays saved. The next signed-in account takes over; none left means the login page.
               const next = await api.logout().catch(() => null);
               setAccounts(await api.accounts().catch(() => accounts));
               enter(next);
@@ -880,7 +896,6 @@ export function App() {
         </div>
       </aside>
 
-      {/* Keyed by station + account so every page's state and caches start fresh after a switch. */}
       <main
         key={`${stationKey}:${user.id}`}
         className={`main-pane ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
@@ -894,165 +909,112 @@ export function App() {
             </div>
           </div>
         ) : (
-        <Suspense fallback={<ViewFallback />}>
-          {view === 'task' ? (
-            <TaskView
-              key={agent.currentId ?? 'new'}
-              agent={agent}
-              onSignIn={() => {
-                // Sign this account in again; it stays in the list.
-                setPrefill(user.email);
-                setLoginOpts({});
-                setAdding(true);
-              }}
-            />
-          ) : view === 'usage' ? (
-            <UsageView
-              membership={membership}
-              publicSettings={publicSettings}
-              onOpenMembership={() => setView('profile')}
-              onToast={setToast}
-            />
-          ) : view === 'plaza' ? (
-            <ModelPlazaView publicSettings={publicSettings} onCreateKeyForGroup={openCreateKeyForGroup} />
-          ) : view === 'keys' ? (
-            <KeysView
-              membership={membership}
-              publicSettings={publicSettings}
-              initialGroupId={keysInitialGroupId}
-              onInitialGroupConsumed={() => setKeysInitialGroupId(null)}
-              onUpgrade={() => setView('profile')}
-              onToast={setToast}
-            />
-          ) : view === 'agentAccess' ? (
-            <AgentAccessView membership={membership} onToast={setToast} />
-          ) : view === 'partner' && user.is_partner ? (
-            <PartnerView onToast={setToast} />
-          ) : view === 'status' ? (
-            <StatusView publicSettings={publicSettings} />
-          ) : view === 'wallet' ? (
-            <WalletView
-              scopeKey={accountScopeKey ?? `${stationKey}:${user.id}`}
-              user={user}
-              membership={membership}
-              publicSettings={publicSettings}
-              initialTab={walletInitialTab}
-              onInitialTabConsumed={() => setWalletInitialTab(null)}
-              onBalanceChanged={refetchMeAndMembership}
-              onSwitchToGlobal={station?.can_switch ? () => void handleSwitchStation('global') : undefined}
-              onOpenMembership={() => setView('profile')}
-              onToast={setToast}
-            />
-          ) : view === 'profile' ? (
-            <ProfileSettingsView
-              user={user}
-              membership={membership}
-              station={station}
-              publicSettings={publicSettings}
-              switchingStation={switchingStation}
-              onSwitchStation={(target) => void handleSwitchStation(target)}
-              onRefreshUser={refetchMeAndMembership}
-              onRefreshMembership={() => loadMembership(user.id, stationKey)}
-              onOverdraftUpdated={(nextOd) => {
-                membershipFetchGuard.current.invalidate();
-                setMembership((prev) => (prev ? { ...prev, overdraft: nextOd } : prev));
-              }}
-              onGoRecharge={openWalletRecharge}
-              onUseExclusiveGroup={openCreateKeyForGroup}
-              onToast={setToast}
-            />
-          ) : view === 'lottery' ? (
-            <LotteryView
-              key={accountScopeKey ?? 'lottery'}
-              balance={user.balance}
-              onBalance={refetchMeAndMembership}
-              onStatus={scopedLotteryStatus}
-              onReconcile={reconcileLottery}
-              statusGuard={lotteryFetchGuard.current}
-              reconciledStatus={reconciledLottery}
-            />
-          ) : view === 'admin' && isAdmin(user) ? (
-            <AdminOverview onOpenUser={openUser} onOpenLottery={() => setView('adminLottery')} />
-          ) : view === 'adminUsers' && isAdmin(user) ? (
-            <AdminUsers key={userFocus?.id ?? 'all'} focus={userFocus} onToast={setToast} />
-          ) : view === 'adminUsage' && isAdmin(user) ? (
-            <UsageRecordsView admin />
-          ) : view === 'adminLottery' && isAdmin(user) ? (
-            <AdminLottery onOpenUser={openUser} onToast={setToast} />
-          ) : (
-            <div className="main-scroll">
-              <div className="main-column">
-                {accountScopeKey && (
-                  <MemberDailyWelcomeBanner
-                    key={accountScopeKey}
-                    membership={membership}
-                    scopeKey={accountScopeKey}
-                    onOpenMembership={() => setView('profile')}
-                  />
-                )}
-
-                <div className="balance-row rise" style={{ '--i': 0 } as CSSProperties}>
-                  <div className="wallet">
-                    <span className="wallet-label">{t('home.balance')}</span>
-                    <span className={`wallet-amount ${user.balance < 0 ? 'text-err' : ''}`}>{dollars(user.balance)}</span>
-                    {membership?.overdraft && (membership.overdraft.total_due > 0 || (membership.overdraft.enabled && membership.overdraft.available_credit > 0 && user.balance <= 0)) && (
-                      <button
-                        type="button"
-                        className={`cb-credit-pill ${membership.overdraft.total_due > 0 && !membership.overdraft.in_grace_period ? 'is-warn' : ''}`}
-                        onClick={openWalletRecharge}
-                      >
-                        {membership.overdraft.total_due > 0
-                          ? t('wallet.credit.homeDue', { amount: dollars(membership.overdraft.total_due) })
-                          : t('wallet.credit.homeAvail', { amount: dollars(membership.overdraft.available_credit) })}
-                      </button>
-                    )}
-                    <button
-                      className="wallet-refresh"
-                      title={t('home.refresh')}
-                      aria-label={t('home.refresh')}
-                      disabled={refreshing}
-                      onClick={refresh}
-                    >
-                      <Icon name="refresh" className={`size-[15px] ${refreshing ? 'animate-spin' : ''}`} />
-                    </button>
-                    {canQuickRecharge && (
-                      <button className="btn btn-quiet ml-2 h-8 px-3 text-xs" onClick={openWalletRecharge}>
-                        <Icon name="wallet" className="size-3.5" />
-                        {t('wallet.quickRecharge')}
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <UpdateButton updater={updater} />
-                    <DiscountBar rates={rates} />
-                  </div>
-                </div>
-
-                <div className="rise mb-2.5 mt-7 flex items-baseline justify-between px-1" style={{ '--i': 1 } as CSSProperties}>
-                  <h2 className="text-[15px] font-semibold">{t('home.connect')}</h2>
-                  <button className="text-[13px] text-ink-3 transition-colors hover:text-ink" onClick={loadTools}>
-                    {t('home.recheck')}
-                  </button>
-                </div>
-                <div className="grid gap-2.5">
-                  {visibleTools.map((tool, i) => (
-                    <ToolCard
-                      key={tool.id}
-                      index={i + 2}
-                      tool={tool}
-                      membership={membership}
-                      onUpgrade={() => setView('profile')}
-                      onChanged={(msg) => {
-                        setToast(msg);
-                        loadTools();
-                      }}
-                    />
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-        </Suspense>
+          <Suspense fallback={<ViewFallback />}>
+            {view === 'task' ? (
+              <WorkbenchView
+                key={agent.currentId ?? 'new'}
+                agent={agent}
+                isCnStation={isCnStation}
+                onSignIn={() => {
+                  setPrefill(user.email);
+                  setLoginOpts({});
+                  setAdding(true);
+                }}
+                onToast={setToast}
+              />
+            ) : view === 'agentHub' ? (
+              <AgentHubView
+                user={user}
+                membership={membership}
+                publicSettings={publicSettings}
+                keys={keys}
+                tools={visibleTools}
+                isCnStation={isCnStation}
+                overallStatus={statusV2?.overall}
+                initialTab={agentHubTab}
+                initialGroupId={keysInitialGroupId}
+                onInitialGroupConsumed={() => setKeysInitialGroupId(null)}
+                onReloadKeys={loadKeys}
+                onReloadTools={loadTools}
+                onUpgrade={openMembershipSettings}
+                onToast={setToast}
+              />
+            ) : view === 'walletUsage' ? (
+              <WalletUsageHubView
+                scopeKey={accountScopeKey ?? `${stationKey}:${user.id}`}
+                user={user}
+                membership={membership}
+                publicSettings={publicSettings}
+                initialSection={walletUsageSection}
+                initialWalletTab={walletInitialTab}
+                onInitialTabConsumed={() => setWalletInitialTab(null)}
+                onBalanceChanged={refetchMeAndMembership}
+                onSwitchToGlobal={station?.can_switch ? () => void handleSwitchStation('global') : undefined}
+                onOpenMembership={openMembershipSettings}
+                onToast={setToast}
+              />
+            ) : view === 'settings' ? (
+              <SettingsCenterView
+                user={user}
+                membership={membership}
+                station={station}
+                publicSettings={publicSettings}
+                switchingStation={switchingStation}
+                initialSection={settingsSection}
+                onSwitchStation={(target) => void handleSwitchStation(target)}
+                onRefreshUser={refetchMeAndMembership}
+                onRefreshMembership={() => loadMembership(user.id, stationKey)}
+                onOverdraftUpdated={(nextOd) => {
+                  membershipFetchGuard.current.invalidate();
+                  setMembership((prev) => (prev ? { ...prev, overdraft: nextOd } : prev));
+                }}
+                onGoRecharge={openWalletRecharge}
+                onUseExclusiveGroup={openCreateKeyForGroup}
+                onToast={setToast}
+              />
+            ) : view === 'lottery' ? (
+              <LotteryView
+                key={accountScopeKey ?? 'lottery'}
+                balance={user.balance}
+                onBalance={refetchMeAndMembership}
+                onStatus={scopedLotteryStatus}
+                onReconcile={reconcileLottery}
+                statusGuard={lotteryFetchGuard.current}
+                reconciledStatus={reconciledLottery}
+              />
+            ) : (
+              <HomeHubView
+                accountScopeKey={accountScopeKey}
+                user={user}
+                membership={membership}
+                rates={rates}
+                tools={visibleTools}
+                keys={keys}
+                statusV2={statusV2}
+                isCnStation={isCnStation}
+                canQuickRecharge={canQuickRecharge}
+                refreshing={refreshing}
+                updater={updater}
+                agent={agent}
+                onRefresh={refresh}
+                onReloadTools={loadTools}
+                onReloadKeys={loadKeys}
+                onOpenRecharge={openWalletRecharge}
+                onOpenMembership={openMembershipSettings}
+                onLaunchWorkbench={(opts) => {
+                  if (opts?.harness) agent.setHarness(opts.harness);
+                  void selectTask(null);
+                  setView('task');
+                  if (opts?.prompt) {
+                    setTimeout(() => {
+                      void agent.send(opts.prompt!, [], { harness: opts.harness });
+                    }, 30);
+                  }
+                }}
+                onToast={setToast}
+              />
+            )}
+          </Suspense>
         )}
       </main>
 
@@ -1066,9 +1028,12 @@ export function App() {
 
       {searching && (
         <TaskSearch
-          recent={[...agent.summaries.filter((x) => !x.archived && x.pinned), ...agent.summaries.filter((x) => !x.archived && !x.pinned)].slice(0, 8)}
+          recent={[
+            ...agent.summaries.filter((x) => !x.archived && x.pinned),
+            ...agent.summaries.filter((x) => !x.archived && !x.pinned),
+          ].slice(0, 8)}
           onOpen={(id) => {
-            agent.select(id);
+            void agent.select(id);
             setView('task');
           }}
           onClose={() => setSearching(false)}
@@ -1081,7 +1046,7 @@ export function App() {
         <MemberTierUpgradeModal
           membership={celebrateMembership}
           onClose={() => setCelebrateMembership(null)}
-          onViewCard={() => setView('profile')}
+          onViewCard={openMembershipSettings}
         />
       )}
 

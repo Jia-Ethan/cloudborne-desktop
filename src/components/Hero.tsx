@@ -4,22 +4,24 @@ import { Mark } from './Mark';
 import { ToolGlyph } from './ToolGlyph';
 
 const CHIPS: { id: ToolId; name: string }[] = [
-  { id: 'codex', name: 'Codex' },
+  { id: 'dsh', name: 'DSH' },
   { id: 'claude', name: 'Claude Code' },
+  { id: 'codex', name: 'Codex' },
+  { id: 'antigravity', name: 'Antigravity' },
   { id: 'zcode', name: 'ZCode' },
   { id: 'grok', name: 'Grok Build' },
   { id: 'pi', name: 'Pi' },
-  { id: 'dsh', name: 'DSH' },
 ];
 
 // Where each chip lands before it joins the orbit.
 const START = [
   { x: -120, y: -110 },
   { x: 120, y: -110 },
-  { x: -140, y: 40 },
-  { x: 140, y: 40 },
-  { x: 0, y: 130 },
-  { x: 0, y: -150 },
+  { x: -145, y: 36 },
+  { x: 145, y: 36 },
+  { x: -85, y: 132 },
+  { x: 85, y: 132 },
+  { x: 0, y: -152 },
 ];
 
 const TAU = Math.PI * 2;

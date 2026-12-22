@@ -3,10 +3,20 @@ import type { Attachment } from '../agent';
 import { useI18n } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Icon } from './Icon';
+import { Logo, type LogoId } from './Logo';
 import { ModelMenu } from './ModelMenu';
 
 const MAX_IMAGES = 4;
 const MAX_BYTES = 8 * 1024 * 1024;
+
+const HARNESS_LOGO: Record<string, LogoId> = {
+  builtin: 'cloudborne',
+  dsh: 'dsh',
+  claude: 'claudecode',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  pi: 'pi',
+};
 
 function readImage(file: File): Promise<Attachment | null> {
   if (!file.type.startsWith('image/') || file.size > MAX_BYTES) return Promise.resolve(null);
@@ -19,14 +29,39 @@ function readImage(file: File): Promise<Attachment | null> {
 }
 
 /** The draft lives in `agent`, so it survives switching pages and tasks. */
-export function Composer({ agent, continuing }: { agent: Agent; continuing: boolean }) {
+export function Composer({
+  agent,
+  continuing,
+  slot = 'primary',
+  sessionId,
+  harnessOverride,
+  onHarnessChange,
+}: {
+  agent: Agent;
+  continuing: boolean;
+  slot?: 'primary' | 'split';
+  sessionId?: string | null;
+  harnessOverride?: string;
+  onHarnessChange?: (h: string) => void;
+}) {
   const { t } = useI18n();
-  const { text: draft, images } = agent.draft;
-  const setImages = (f: (cur: Attachment[]) => Attachment[]) => agent.setDraft((d) => ({ ...d, images: f(d.images) }));
+  const targetSessionId = sessionId !== undefined ? sessionId : slot === 'split' ? agent.splitId : agent.currentId;
+  const currentDraft = slot === 'split' ? agent.getDraftFor(targetSessionId) : agent.draft;
+  const updateDraft =
+    slot === 'split'
+      ? (f: (d: typeof currentDraft) => typeof currentDraft) => agent.setDraftFor(targetSessionId, f)
+      : agent.setDraft;
+
+  const { text: draft, images } = currentDraft;
+  const setImages = (f: (cur: Attachment[]) => Attachment[]) => updateDraft((d) => ({ ...d, images: f(d.images) }));
   const [dropping, setDropping] = useState(false);
+  const [harnessMenu, setHarnessMenu] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const running = agent.isRunning(agent.currentId);
+  const running = agent.isRunning(targetSessionId);
   const canSend = !running && !!agent.model && (draft.trim() !== '' || images.length > 0);
+
+  const activeHarness = harnessOverride ?? agent.harness;
+  const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin);
 
   const add = async (files: FileList | File[]) => {
     const read = (await Promise.all([...files].map(readImage))).filter((a): a is Attachment => !!a);
@@ -35,9 +70,19 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
 
   const submit = () => {
     if (!canSend) return;
-    agent.send(draft.trim(), images);
-    agent.setDraft(() => ({ text: '', images: [] }));
+    void agent.send(draft.trim(), images, {
+      slot,
+      sessionId: targetSessionId,
+      harness: activeHarness,
+    });
+    updateDraft(() => ({ text: '', images: [] }));
   };
+
+  const activeHarnessInfo =
+    agent.harnesses.find((h) => h.id === activeHarness) ?? {
+      id: 'builtin',
+      name: t('wb.harnessBuiltin'),
+    };
 
   return (
     <div
@@ -50,7 +95,7 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
       onDrop={(e: DragEvent) => {
         e.preventDefault();
         setDropping(false);
-        add(e.dataTransfer.files);
+        void add(e.dataTransfer.files);
       }}
     >
       {images.length > 0 && (
@@ -59,6 +104,7 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
             <div key={i} className="composer-thumb">
               <img src={a.data} alt="" />
               <button
+                type="button"
                 aria-label={t('agent.remove')}
                 onClick={() => setImages((cur) => cur.filter((_, j) => j !== i))}
               >
@@ -71,14 +117,14 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
       <textarea
         value={draft}
         rows={2}
-        autoFocus
-        placeholder={continuing ? t('agent.placeholderContinue') : t('agent.placeholder')}
-        onChange={(e) => agent.setDraft((d) => ({ ...d, text: e.target.value }))}
+        autoFocus={slot === 'primary'}
+        placeholder={continuing ? t('agent.placeholderContinue') : t('wb.placeholder')}
+        onChange={(e) => updateDraft((d) => ({ ...d, text: e.target.value }))}
         onPaste={(e: ClipboardEvent) => {
           const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
           if (files.length) {
             e.preventDefault();
-            add(files);
+            void add(files);
           }
         }}
         onKeyDown={(e) => {
@@ -89,7 +135,13 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
         }}
       />
       <div className="composer-footer">
-        <button className="icon-button" aria-label={t('agent.attach')} title={t('agent.attach')} onClick={() => fileInput.current?.click()}>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t('agent.attach')}
+          title={t('agent.attach')}
+          onClick={() => fileInput.current?.click()}
+        >
           <Icon name="paperclip" className="size-[17px]" />
         </button>
         <input
@@ -99,17 +151,66 @@ export function Composer({ agent, continuing }: { agent: Agent; continuing: bool
           multiple
           hidden
           onChange={(e) => {
-            if (e.target.files) add(e.target.files);
+            if (e.target.files) void add(e.target.files);
             e.target.value = '';
           }}
         />
+
+        {/* Multi-Agent Harness Picker Pill */}
+        <div className="relative">
+          <button
+            type="button"
+            className="model-trigger"
+            onClick={() => setHarnessMenu((v) => !v)}
+          >
+            <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+            <span>{activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}</span>
+            {availableHarnesses.length > 1 && <Icon name="chevronDown" className="size-3" />}
+          </button>
+          {harnessMenu && availableHarnesses.length > 1 && (
+            <div className="menu model-menu" role="menu">
+              <div className="menu-label">{t('wb.harnessLabel')}</div>
+              {availableHarnesses.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    if (onHarnessChange) onHarnessChange(h.id);
+                    else agent.setHarness(h.id);
+                    setHarnessMenu(false);
+                  }}
+                >
+                  <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                  <span className="flex-1">{h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}</span>
+                  {h.id === activeHarness && <Icon name="check" className="size-3.5" />}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <ModelMenu agent={agent} />
+
         {running ? (
-          <button className="send-button" aria-label={t('agent.stop')} title={t('agent.stop')} onClick={agent.stop}>
+          <button
+            type="button"
+            className="send-button"
+            aria-label={t('agent.stop')}
+            title={t('agent.stop')}
+            onClick={() => agent.stop(targetSessionId)}
+          >
             <span className="stop-square" />
           </button>
         ) : (
-          <button className="send-button" aria-label={t('agent.send')} title={t('agent.send')} disabled={!canSend} onClick={submit}>
+          <button
+            type="button"
+            className="send-button"
+            aria-label={t('agent.send')}
+            title={t('agent.send')}
+            disabled={!canSend}
+            onClick={submit}
+          >
             <Icon name="arrowUp" className="size-[18px]" />
           </button>
         )}

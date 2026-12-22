@@ -1,7 +1,8 @@
 import type { Announcement } from './announcements';
 import { invoke } from '@tauri-apps/api/core';
 
-export type ToolId = 'codex' | 'claude' | 'zcode' | 'grok' | 'pi' | 'dsh';
+export type ToolId = 'codex' | 'claude' | 'antigravity' | 'zcode' | 'grok' | 'pi' | 'dsh';
+export type ConnectScope = 'all' | 'cli' | 'desktop';
 
 export type StationId = 'global' | 'cn' | 'custom';
 
@@ -399,6 +400,24 @@ export interface ToolStatus {
   location: string | null;
   connected: boolean;
   error: string | null;
+  supports_cli?: boolean;
+  supports_desktop?: boolean;
+  cli_installed?: boolean;
+  desktop_installed?: boolean;
+  cli_location?: string | null;
+  desktop_location?: string | null;
+  cli_connected?: boolean;
+  desktop_connected?: boolean;
+  env_warning?: string | null;
+}
+
+export interface ConnectResult {
+  backups: string[];
+  models: number;
+  verified?: boolean;
+  connected_surfaces?: string[];
+  restart_hint?: string | null;
+  warning?: string | null;
 }
 
 export interface Group {
@@ -596,6 +615,8 @@ export interface UsageKey {
   name: string;
   /** Set when this client created the key for one of its tools. */
   tool: ToolId | null;
+  /** Universal all-model Omni Key (L2: 1 desktop-bound, L3+: up to 3 multi-agent). */
+  is_omni?: boolean;
 }
 
 export type UsageQuery = Record<string, string | number>;
@@ -631,6 +652,8 @@ export interface ApiKey {
   week_cost: number;
   /** Set when this client created the key for one of its tools. */
   tool: ToolId | null;
+  /** Universal all-model Omni Key (L2: 1 desktop-bound, L3+: up to 3 multi-agent). */
+  is_omni?: boolean;
 }
 
 export interface MonitorPoint {
@@ -683,6 +706,8 @@ export interface MembershipTierPerks {
   invite_link_limit: number;
   priority_support: 'standard' | 'priority' | 'concierge';
   promotion_concurrency_bonus: number;
+  max_omni_keys?: number;
+  omni_key_external_allowed?: boolean;
 }
 
 export interface MembershipIdentityPreset {
@@ -1100,7 +1125,54 @@ export interface AgentTokenAuditLogPage {
   page_size: number;
 }
 
-export type McpToolId = 'claude' | 'codex';
+export type McpToolId = 'claude' | 'codex' | 'antigravity';
+
+export interface NetworkConfig {
+  mode: 'direct' | 'system' | 'custom';
+  proxy_url?: string | null;
+}
+
+export interface GitFileDiff {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
+
+export interface GitStatusInfo {
+  is_git: boolean;
+  branch: string | null;
+  clean: boolean;
+  files: GitFileDiff[];
+  summary_diff: string;
+}
+
+export interface WorktreeCreated {
+  worktree_path: string;
+  branch: string;
+  base_workdir: string;
+}
+
+export interface WorkbenchFileEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface WorkbenchFileContent {
+  rel_path: string;
+  content: string;
+  truncated: boolean;
+}
+
+export interface WorkbenchExecResult {
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
 
 export interface McpToolStatus {
   id: McpToolId;
@@ -1142,10 +1214,37 @@ export const api = {
   removeAccount: (userId: number) => invoke<User | null>('account_remove', { userId }),
   toolsStatus: () => invoke<ToolStatus[]>('tools_status'),
   groupsFor: (tool: ToolId) => invoke<Group[]>('groups_for', { tool }),
-  connect: (tool: ToolId, groupId: number) =>
-    invoke<{ backups: string[]; models: number }>('connect_tool', { tool, groupId }),
-  disconnect: (tool: ToolId, deleteKey: boolean) => invoke<string[]>('disconnect_tool', { tool, deleteKey }),
+  connect: (
+    tool: ToolId,
+    groupId: number | null,
+    opts?: { apiKeyId?: number | null; scope?: ConnectScope | null },
+  ) =>
+    invoke<ConnectResult>('connect_tool', {
+      tool,
+      groupId: groupId ?? null,
+      apiKeyId: opts?.apiKeyId ?? null,
+      scope: opts?.scope ?? null,
+    }),
+  disconnect: (tool: ToolId, deleteKey: boolean, scope?: ConnectScope | null) =>
+    invoke<string[]>('disconnect_tool', { tool, deleteKey, scope: scope ?? null }),
   install: (tool: ToolId) => invoke<InstallStarted>('install_tool', { tool }),
+  omniKeyCreate: (name?: string) => invoke<ApiKey>('omni_key_create', { name: name ?? null }),
+  networkConfigGet: () => invoke<NetworkConfig>('network_config_get'),
+  networkConfigSet: (config: NetworkConfig) => invoke<NetworkConfig>('network_config_set', { config }),
+  workbenchPickFolder: () => invoke<string | null>('workbench_pick_folder'),
+  workbenchGitStatus: (workdir: string) => invoke<GitStatusInfo>('workbench_git_status', { workdir }),
+  workbenchCreateWorktree: (workdir: string, label?: string | null) =>
+    invoke<WorktreeCreated>('workbench_create_worktree', { workdir, label: label ?? null }),
+  workbenchRemoveWorktree: (worktreePath: string) =>
+    invoke<void>('workbench_remove_worktree', { worktreePath }),
+  workbenchListFiles: (workdir: string, relPath?: string | null) =>
+    invoke<WorkbenchFileEntry[]>('workbench_list_files', { workdir, relPath: relPath ?? null }),
+  workbenchReadFile: (workdir: string, relPath: string) =>
+    invoke<WorkbenchFileContent>('workbench_read_file', { workdir, relPath }),
+  workbenchWriteFile: (workdir: string, relPath: string, content: string) =>
+    invoke<void>('workbench_write_file', { workdir, relPath, content }),
+  workbenchExec: (workdir: string, command: string) =>
+    invoke<WorkbenchExecResult>('workbench_exec', { workdir, command }),
   rates: () => invoke<Rates>('rates'),
   usageStats: (q: UsageQuery) => usage<UsageStats>('stats', q),
   usageSnapshot: (q: UsageQuery) => usage<UsageSnapshot>('snapshot', q),

@@ -7,6 +7,9 @@ export type LogoId =
   | 'codex'
   | 'claude'
   | 'claudecode'
+  | 'antigravity'
+  | 'dsh'
+  | 'cloudborne'
   | 'zai'
   | 'grok'
   | 'openai'
@@ -34,6 +37,48 @@ const PATHS: Record<LogoId, ReactNode> = {
   claudecode: (
     <>
       <path clipRule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z" fill="#D97757" fillRule="evenodd"/>
+    </>
+  ),
+  antigravity: (
+    <>
+      <defs>
+        <linearGradient id="cb-agy-grad" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4285F4" />
+          <stop offset="52%" stopColor="#8B5CF6" />
+          <stop offset="100%" stopColor="#06B6D4" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M12 2.1c.52 0 .99.3 1.22.77l7.95 16.22a1.25 1.25 0 0 1-1.72 1.66L12 17.3l-7.45 3.45a1.25 1.25 0 0 1-1.72-1.66L10.78 2.87A1.35 1.35 0 0 1 12 2.1Zm0 4.45-4.3 9.15L12 13.7l4.3 2-4.3-9.15Z"
+        fill="url(#cb-agy-grad)"
+        fillRule="evenodd"
+      />
+      <circle cx="12" cy="10.9" r="1.55" fill="#4285F4" />
+    </>
+  ),
+  dsh: (
+    <>
+      <rect x="1.5" y="2.5" width="21" height="19" rx="5" fill="#EEF2FF" />
+      <path
+        d="M6.4 8.4a.9.9 0 0 1 1.26-.1l3.6 3a.9.9 0 0 1 0 1.38l-3.6 3a.9.9 0 1 1-1.15-1.38L9.3 12 6.5 9.68a.9.9 0 0 1-.1-1.28Zm6.3 6.3h4.6a.9.9 0 1 1 0 1.8h-4.6a.9.9 0 1 1 0-1.8Z"
+        fill="#4D6BFE"
+        fillRule="nonzero"
+      />
+    </>
+  ),
+  cloudborne: (
+    <>
+      <defs>
+        <linearGradient id="cb-mark-grad" x1="2" y1="3" x2="22" y2="21" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#7A9DFF" />
+          <stop offset="55%" stopColor="#F29CB8" />
+          <stop offset="100%" stopColor="#FF8D5C" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M7.6 18.5h9.1a4.3 4.3 0 0 0 .5-8.57A5.8 5.8 0 0 0 6.1 8.4a4.9 4.9 0 0 0 1.5 10.1Z"
+        fill="url(#cb-mark-grad)"
+      />
     </>
   ),
   zai: (

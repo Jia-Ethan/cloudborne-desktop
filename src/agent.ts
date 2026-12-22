@@ -80,9 +80,17 @@ export interface Session {
   turns: Turn[];
   pinned?: boolean;
   archived?: boolean;
+  workdir?: string | null;
+  base_workdir?: string | null;
+  worktree_branch?: string | null;
+  harness?: string | null;
+  model?: string | null;
 }
 
-export type SessionSummary = Pick<Session, 'id' | 'title' | 'updated_at' | 'pinned' | 'archived'>;
+export type SessionSummary = Pick<
+  Session,
+  'id' | 'title' | 'updated_at' | 'pinned' | 'archived' | 'workdir' | 'base_workdir' | 'worktree_branch' | 'harness' | 'model'
+>;
 
 /** A task found by search; `snippet` is the matching line when the title does not match. */
 export type SearchHit = SessionSummary & { snippet?: string };
@@ -96,13 +104,32 @@ export interface Attachment {
   data: string;
 }
 
+export interface HarnessInfo {
+  id: string;
+  name: string;
+  installed: boolean;
+  location?: string | null;
+  builtin?: boolean;
+  description?: string;
+}
+
+export interface AgentModelItem {
+  id: string;
+  vendor: string;
+  group_id?: number | null;
+  is_omni?: boolean;
+}
+
 export interface AgentModels {
   models: string[];
   default: string | null;
+  using_omni_key?: boolean;
+  items?: AgentModelItem[];
 }
 
 export const agentApi = {
-  models: () => invoke<AgentModels>('agent_models'),
+  harnesses: () => invoke<HarnessInfo[]>('agent_harnesses'),
+  models: (harness?: string | null) => invoke<AgentModels>('agent_models', { harness: harness ?? null }),
   sessions: () => invoke<SessionSummary[]>('agent_sessions'),
   session: (id: string) => invoke<Session>('agent_session', { id }),
   search: (query: string) => invoke<SearchHit[]>('agent_search', { query }),
@@ -110,7 +137,17 @@ export const agentApi = {
   deleteSession: (id: string) => invoke<void>('agent_delete_session', { id }),
   /** Starts a turn; returns the session id (new when `session` is null). */
   send: (
-    opts: { session: string | null; prompt: string; images: Attachment[]; model: string; effort: Effort; lang: string },
+    opts: {
+      session: string | null;
+      prompt: string;
+      images: Attachment[];
+      model: string;
+      effort: Effort;
+      lang: string;
+      harness?: string | null;
+      workdir?: string | null;
+      use_worktree?: boolean;
+    },
     onEvent: (e: AgentEvent) => void,
   ) => {
     const channel = new Channel<AgentEvent>();
