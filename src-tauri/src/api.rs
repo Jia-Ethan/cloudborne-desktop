@@ -439,7 +439,8 @@ impl From<WireEnvelope> for Envelope {
 }
 
 pub struct Client {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
+    pub network: crate::station::NetworkConfig,
     no_redirect_http: reqwest::Client,
     origin: String,
     admin_config: AdminConfig,
@@ -460,9 +461,18 @@ impl Client {
         Self::with_admin(origin, AdminConfig::from_origin(admin_origin), device_id)
     }
 
+    #[cfg(test)]
     pub fn with_admin(origin: &str, admin_config: AdminConfig, device_id: &str) -> Result<Self> {
+        Self::configured(origin, admin_config, device_id, Default::default())
+    }
+
+    pub fn reconfigure(&self, device: &str, network: crate::station::NetworkConfig) -> Result<Self> {
+        Self::configured(&self.origin, self.admin_config.clone(), device, network)
+    }
+
+    pub fn configured(origin: &str, admin_config: AdminConfig, device_id: &str, network: crate::station::NetworkConfig) -> Result<Self> {
         let ua = user_agent(device_id);
-        let http = reqwest::Client::builder()
+        let http = network.builder()?
             // A 307/308 can replay JSON credentials or a custom API key
             // header. Only follow redirects within this station's origin.
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -478,7 +488,7 @@ impl Client {
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
         // Admin calls and desktop exchange both carry secrets that must stay at the original URL.
-        let no_redirect_http = reqwest::Client::builder()
+        let no_redirect_http = network.builder()?
             .user_agent(ua.clone())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -488,6 +498,7 @@ impl Client {
         Ok(Self {
             http,
             no_redirect_http,
+            network,
             origin: origin.trim_end_matches('/').to_string(),
             admin_config: admin_config.normalized(),
             user_agent: ua,

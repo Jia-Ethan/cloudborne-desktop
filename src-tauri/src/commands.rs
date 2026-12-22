@@ -26,6 +26,16 @@ fn key_name(tool: ToolId) -> String {
 }
 
 #[tauri::command]
+pub async fn network_config_get(s: State<'_, Session>) -> Result<crate::station::NetworkConfig> {
+    Ok(s.current().await.client.network.clone())
+}
+
+#[tauri::command]
+pub async fn network_config_set(s: State<'_, Session>, config: crate::station::NetworkConfig) -> Result<crate::station::NetworkConfig> {
+    s.set_network(config).await
+}
+
+#[tauri::command]
 pub async fn station_get(s: State<'_, Session>) -> Result<crate::station::StationInfo> {
     Ok(s.current().await.station.clone())
 }

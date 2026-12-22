@@ -11,7 +11,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(any(target_os = "macos", test))]
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -20,7 +19,7 @@ use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
 use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User};
 use crate::desktop_auth::{Attempt, SharedDesktopAuth};
-use crate::station::{StationInfo, PREFERENCE};
+use crate::station::{NetworkConfig, StationInfo, NETWORK, PREFERENCE};
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
 
@@ -48,12 +47,10 @@ pub trait Store: Send + Sync {
 }
 
 /// One owner-only file per name. The macOS store, and the one tests use.
-#[cfg(any(target_os = "macos", test))]
 pub struct FileStore {
     dir: PathBuf,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl FileStore {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -64,7 +61,6 @@ impl FileStore {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl Store for FileStore {
     fn get(&self, name: &str) -> Result<Option<String>> {
         let s = crate::fsx::read_or_empty(&self.path(name))?;
@@ -202,7 +198,11 @@ pub struct StationSession {
 impl Session {
     pub fn new() -> Result<Self> {
         let custom = std::env::var("CLOUDBORNE_ORIGIN").ok();
-        Self::start(os_store().into(), custom.as_deref())
+        let store: Box<dyn Store> = match std::env::var_os("CLOUDBORNE_HOME") {
+            Some(home) => Box::new(FileStore::new(PathBuf::from(home).join(".cloudborne-desktop/store"))),
+            None => os_store(),
+        };
+        Self::start(store.into(), custom.as_deref())
     }
 
     fn start(store: Arc<dyn Store>, custom: Option<&str>) -> Result<Self> {
@@ -214,6 +214,16 @@ impl Session {
 
     pub async fn current(&self) -> RwLockReadGuard<'_, Arc<StationSession>> {
         self.current.read().await
+    }
+
+    pub async fn set_network(&self, config: NetworkConfig) -> Result<NetworkConfig> {
+        let mut current = self.current.write().await;
+        // Passkey login can outlive the read guard. Keep its session and pending auth intact.
+        let session = Arc::get_mut(&mut current).ok_or_else(|| Error::Other("Sign-in in progress, retry shortly".into()))?;
+        let client = session.client.reconfigure(&self.device, config.clone())?;
+        self.store.set(NETWORK, &serde_json::to_string(&config).map_err(|e| Error::Config(e.to_string()))?)?;
+        session.client = client;
+        Ok(config)
     }
 
     pub async fn switch_station(
@@ -273,7 +283,7 @@ impl StationSession {
             )
         };
         Ok(Self {
-            client: Client::with_admin(&station.origin, admin, device)?,
+            client: Client::configured(&station.origin, admin, device, NetworkConfig::load(base.as_ref()))?,
             station,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
             assistant_pat: Mutex::new(()),
@@ -768,9 +778,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_cn_preserves_global_upgrades_and_network_across_restarts() {
+        use crate::station::NetworkMode;
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
+        let session = Session::start(store.clone(), None).unwrap();
+        assert_eq!(session.current().await.client.origin(), crate::station::CN);
+        let direct = NetworkConfig { mode: NetworkMode::Direct, proxy_url: None };
+        session.set_network(direct.clone()).await.unwrap();
+        assert!(session.set_network(NetworkConfig { mode: NetworkMode::Custom, proxy_url: Some("bad".into()) }).await.is_err());
+        store.set(accounts::INDEX, "{}").unwrap();
+        let upgrade = Session::start(store.clone(), None).unwrap();
+        assert_eq!(upgrade.current().await.station.id, "global");
+        assert_eq!(upgrade.current().await.client.network, direct);
+        store.set(PREFERENCE, "cn").unwrap();
+        assert_eq!(StationInfo::initial(store.as_ref(), None).id, "cn");
+    }
+
+    #[tokio::test]
     async fn switching_cancels_passkey_and_2fa_and_restores_station_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
+        store.set(PREFERENCE, "global").unwrap();
         let session = Session::start(store.clone(), None).unwrap();
         let auth = SharedDesktopAuth::default();
         let mut attempt = auth.begin(Some("en"));

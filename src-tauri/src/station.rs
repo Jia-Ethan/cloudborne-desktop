@@ -1,6 +1,6 @@
 //! Only built-in station IDs can come from IPC. A custom origin is a
 //! process-local override and never changes the saved built-in preference.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
@@ -41,8 +41,12 @@ impl StationInfo {
             };
         }
         let saved = store.get(PREFERENCE).ok().flatten();
-        Self::builtin(saved.as_deref().unwrap_or("global"))
-            .unwrap_or_else(|_| Self::builtin("global").unwrap())
+        saved.as_deref().and_then(|id| Self::builtin(id).ok()).unwrap_or_else(|| {
+            // Pre-account-index releases only had the legacy global session.
+            let existing = [crate::accounts::INDEX, crate::accounts::LEGACY].iter()
+                .any(|name| store.get(name).ok().flatten().is_some());
+            Self::builtin(if existing { "global" } else { "cn" }).unwrap()
+        })
     }
 
     /// Paths must never contain user-supplied URL components.
@@ -51,6 +55,46 @@ impl StationInfo {
             "global" => String::new(),
             "cn" => "cn".into(),
             _ => format!("custom-{:x}", Sha256::digest(self.origin.as_bytes())),
+        }
+    }
+}
+
+pub const NETWORK: &str = "network_config";
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    Direct,
+    #[default]
+    System,
+    Custom,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    pub mode: NetworkMode,
+    pub proxy_url: Option<String>,
+}
+
+impl NetworkConfig {
+    pub fn load(store: &dyn Store) -> Self {
+        store.get(NETWORK).ok().flatten()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn builder(&self) -> Result<reqwest::ClientBuilder> {
+        let builder = reqwest::Client::builder();
+        match self.mode {
+            NetworkMode::System => Ok(builder),
+            NetworkMode::Direct => Ok(builder.no_proxy()),
+            NetworkMode::Custom => {
+                let invalid = || Error::Config(tr("请输入有效的 HTTP(S) 代理地址", "Invalid HTTP(S) proxy URL").into());
+                let url = reqwest::Url::parse(self.proxy_url.as_deref().unwrap_or("").trim()).map_err(|_| invalid())?;
+                if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                    return Err(invalid());
+                }
+                Ok(builder.proxy(reqwest::Proxy::all(url).map_err(|_| invalid())?))
+            }
         }
     }
 }

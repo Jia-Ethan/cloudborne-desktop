@@ -33,6 +33,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             update::update_install,
+            commands::network_config_get,
+            commands::network_config_set,
             commands::station_get,
             commands::station_switch,
             commands::login,
