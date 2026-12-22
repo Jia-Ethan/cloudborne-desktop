@@ -1,4 +1,4 @@
-//! Cloudborne MCP entries in the local Claude Code and Codex configs.
+//! Cloudborne MCP entries in Claude Code, Codex and Antigravity.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -142,31 +142,34 @@ fn hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn claude_json(text: &str) -> Result<Map<String, Value>> {
+fn server_json(text: &str) -> Result<Map<String, Value>> {
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
     let object: Map<String, Value> = serde_json::from_str(text)
-        .map_err(|_| Error::Config("~/.claude.json must be a JSON object".into()))?;
+        .map_err(|_| Error::Config("MCP config must be a JSON object".into()))?;
     if object
         .get("mcpServers")
         .is_some_and(|servers| !servers.is_object())
     {
         return Err(Error::Config(
-            "mcpServers in ~/.claude.json must be an object".into(),
+            "mcpServers must be an object".into(),
         ));
     }
     Ok(object)
 }
 
-fn claude_entry(config: &Map<String, Value>) -> Option<&Value> {
+fn server_entry(config: &Map<String, Value>) -> Option<&Value> {
     config.get("mcpServers")?.get(SERVER)
 }
 
-fn is_claude_managed(entry: &Value, origin: &str, authorization_hash: &str) -> bool {
-    entry.as_object().is_some_and(|entry| entry.len() == 3)
-        && entry.get("type").and_then(Value::as_str) == Some("http")
-        && entry.get("url").and_then(Value::as_str) == Some(url(origin).as_str())
+fn managed_server(tool: McpTool, entry: &Value, origin: &str, authorization_hash: &str) -> bool {
+    let correct_endpoint = match tool {
+        McpTool::Claude => entry["type"] == "http" && entry["url"] == url(origin),
+        McpTool::Antigravity => entry["disabled"] == false && entry["serverUrl"] == url(origin),
+        McpTool::Codex => false,
+    };
+    correct_endpoint && entry.as_object().is_some_and(|entry| entry.len() == 3)
         && entry.get("headers").and_then(Value::as_object).is_some_and(|headers| headers.len() == 1)
         && entry
             .pointer("/headers/Authorization")
@@ -185,18 +188,19 @@ fn has_sensitive_keys(value: &Value) -> bool {
     }
 }
 
-fn connect_claude(
+fn connect_json(
+    tool: McpTool,
     raw: &str,
     origin: &str,
     token: &str,
     metadata: Option<&McpMetadata>,
 ) -> Result<(String, McpRestore)> {
-    let mut config = claude_json(raw)?;
-    let prior = claude_entry(&config);
+    let mut config = server_json(raw)?;
+    let prior = server_entry(&config);
     let (previous, had_entry, had_servers) = match metadata {
         Some(McpMetadata {
             restore:
-                McpRestore::Claude {
+                McpRestore::Json {
                     previous,
                     had_entry,
                     had_servers,
@@ -205,7 +209,7 @@ fn connect_claude(
             origin,
             ..
         }) if prior.is_none()
-            || prior.is_some_and(|entry| is_claude_managed(entry, origin, authorization_hash)) =>
+            || prior.is_some_and(|entry| managed_server(tool, entry, origin, authorization_hash)) =>
         {
             (previous.clone(), *had_entry, *had_servers)
         }
@@ -217,19 +221,23 @@ fn connect_claude(
     };
     if has_sensitive_keys(&previous) {
         return Err(Error::Config(tr(
-            "Claude 的 cloudborne MCP 条目包含凭据配置，无法覆盖",
-            "The existing Claude cloudborne MCP entry contains credential settings and cannot be overwritten",
+            "已有的 cloudborne MCP 条目包含凭据配置，无法覆盖",
+            "The existing cloudborne MCP entry contains credential settings and cannot be overwritten",
         ).into()));
     }
     let auth = format!("Bearer {token}");
-    let entry = json!({"type": "http", "url": url(origin), "headers": {"Authorization": auth}});
+    let entry = if matches!(tool, McpTool::Antigravity) {
+        json!({"disabled": false, "serverUrl": url(origin), "headers": {"Authorization": auth}})
+    } else {
+        json!({"type": "http", "url": url(origin), "headers": {"Authorization": auth}})
+    };
     config
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .expect("mcpServers validated")
         .insert(SERVER.into(), entry);
-    let restore = McpRestore::Claude {
+    let restore = McpRestore::Json {
         previous,
         had_entry,
         had_servers,
@@ -238,10 +246,10 @@ fn connect_claude(
     Ok((fsx::render_json_like(&Value::Object(config), raw), restore))
 }
 
-fn disconnect_claude(raw: &str, metadata: Option<&McpMetadata>) -> Result<String> {
+fn disconnect_json(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Result<String> {
     let Some(McpMetadata {
         restore:
-            McpRestore::Claude {
+            McpRestore::Json {
                 previous,
                 had_entry,
                 had_servers,
@@ -253,10 +261,10 @@ fn disconnect_claude(raw: &str, metadata: Option<&McpMetadata>) -> Result<String
     else {
         return Ok(raw.into());
     };
-    let mut config = claude_json(raw)?;
+    let mut config = server_json(raw)?;
     // A replacement written by Claude Code or the user belongs to them.
-    if claude_entry(&config)
-        .is_some_and(|entry| !is_claude_managed(entry, origin, authorization_hash))
+    if server_entry(&config)
+        .is_some_and(|entry| !managed_server(tool, entry, origin, authorization_hash))
     {
         return Ok(raw.into());
     }
@@ -557,11 +565,11 @@ fn is_connected(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Res
     match (tool, &meta.restore) {
         (
             McpTool::Claude | McpTool::Antigravity,
-            McpRestore::Claude {
+            McpRestore::Json {
                 authorization_hash, ..
             },
-        ) => Ok(claude_entry(&claude_json(raw)?)
-            .is_some_and(|entry| is_claude_managed(entry, &meta.origin, authorization_hash))),
+        ) => Ok(server_entry(&server_json(raw)?)
+            .is_some_and(|entry| managed_server(tool, entry, &meta.origin, authorization_hash))),
         (
             McpTool::Codex,
             McpRestore::Codex {
@@ -628,7 +636,7 @@ fn install(
     let raw = snapshot.text();
     let previous = state.mcp.get(tool.id());
     let (new, restore) = match tool {
-        McpTool::Claude | McpTool::Antigravity => connect_claude(raw, origin, &created.token, previous)?,
+        McpTool::Claude | McpTool::Antigravity => connect_json(tool, raw, origin, &created.token, previous)?,
         McpTool::Codex => connect_codex(raw, origin, &created.token, previous)?,
     };
     let token = &created.agent_token;
@@ -789,7 +797,7 @@ fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMe
     let raw = snapshot.text();
     let metadata = state.mcp.get(tool.id());
     let new = match tool {
-        McpTool::Claude | McpTool::Antigravity => disconnect_claude(raw, metadata)?,
+        McpTool::Claude | McpTool::Antigravity => disconnect_json(tool, raw, metadata)?,
         McpTool::Codex => disconnect_codex(raw, metadata)?,
     };
     let removed = metadata.cloned();
@@ -1218,6 +1226,10 @@ mod tests {
         fsx::write_atomic(&path, &format!("\u{feff}{original}")).unwrap();
         connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
         assert!(statuses(home).unwrap()[2].connected);
+        let doc = server_json(&fsx::read_or_empty(&path).unwrap()).unwrap();
+        assert_eq!(doc["mcpServers"]["cloudborne"]["serverUrl"], url(ORIGIN));
+        assert_eq!(doc["mcpServers"]["cloudborne"]["disabled"], false);
+        connect(home, tool, 3, ORIGIN, &created(8, "replacement")).unwrap();
         assert!(fs::read_dir(path.parent().unwrap()).unwrap().flatten().any(|p|p.file_name().to_string_lossy().contains(fsx::BACKUP_MARKER)));
         disconnect(home,tool).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&fsx::read_or_empty(&path).unwrap()).unwrap(),original);
@@ -1248,7 +1260,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let tool = McpTool::Claude;
-        let (new, restore) = connect_claude("", ORIGIN, "dummy-pat", None).unwrap();
+        let (new, restore) = connect_json(McpTool::Claude, "", ORIGIN, "dummy-pat", None).unwrap();
         let state = state::State {
             pending_mcp: Some(McpChange {
                 tool: tool.id().into(),
@@ -1274,7 +1286,7 @@ mod tests {
         disconnect(home, tool).unwrap();
         assert!(state::load(home).unwrap().pending_mcp.is_none());
         assert_eq!(
-            claude_json(&fs::read_to_string(tool.path(home)).unwrap()).unwrap(),
+            server_json(&fs::read_to_string(tool.path(home)).unwrap()).unwrap(),
             Map::new()
         );
     }

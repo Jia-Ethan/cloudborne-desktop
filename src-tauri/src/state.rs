@@ -43,7 +43,9 @@ pub struct McpExpiry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "lowercase")]
 pub enum McpRestore {
-    Claude {
+    // Older releases serialized this restore shape as "claude".
+    #[serde(rename = "claude")]
+    Json {
         previous: Value,
         had_entry: bool,
         had_servers: bool,
@@ -86,5 +88,5 @@ pub fn load(home: &Path) -> Result<State> {
 
 pub fn save(home: &Path, state: &State) -> Result<()> {
     let text = serde_json::to_string_pretty(state).map_err(|e| Error::Other(e.to_string()))?;
-    fsx::write_atomic(&path(home), &text)
+    fsx::write_private(&path(home), &text)
 }
