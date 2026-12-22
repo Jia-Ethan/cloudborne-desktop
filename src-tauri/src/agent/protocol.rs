@@ -141,9 +141,9 @@ impl Wire {
         prep: &Prepared,
         opts: &SendOptions,
         history: &[Value],
+        system: &str,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
-        let system=format!("You are a coding agent working in {}. Inspect files before editing. Use the provided tools for all changes. Stay within the project unless the user explicitly names an outside path. Never access credentials or print secrets. Answer in {}.",opts.workdir.as_deref().unwrap_or("."),opts.lang);
         let tools = specs(self);
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {

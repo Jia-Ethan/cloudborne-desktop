@@ -56,6 +56,8 @@ pub struct SendOptions {
     pub effort: String,
     #[serde(default)]
     pub lang: String,
+    #[serde(default)]
+    pub clarify: Option<bool>,
 }
 
 type RunKey = (store::Owner, String);
@@ -490,7 +492,7 @@ async fn drive_exec(
         .arg("-c")
         .arg(format!(
             "developer_instructions={}",
-            toml_string(&instructions::for_work(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some()))
+            toml_string(&instructions::for_work(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some(), opts.clarify))
         ));
     if let Some(thread) = &session.thread_id {
         cmd.arg("resume");
@@ -712,10 +714,10 @@ mod tests {
     fn codex_project_instructions_do_not_probe_dotfiles() {
         let dir = tempfile::tempdir().unwrap();
         crate::fsx::write_atomic(&dir.path().join(".codex/config.toml"), "bad = [").unwrap();
-        let prompt = instructions::for_work("zh", dir.path(), "https://relay.example", false);
+        let prompt = instructions::for_work("zh", dir.path(), "https://relay.example", false, None);
         assert!(prompt.contains("coding agent") && prompt.contains("Simplified Chinese"));
         assert!(!prompt.contains("config.toml") && !prompt.contains("MCP"));
-        assert!(instructions::for_work("zh", dir.path(), "https://relay.example", true).contains("Read-only Cloudborne MCP"));
+        assert!(instructions::for_work("zh", dir.path(), "https://relay.example", true, None).contains("Read-only Cloudborne MCP"));
     }
 
     #[tokio::test]

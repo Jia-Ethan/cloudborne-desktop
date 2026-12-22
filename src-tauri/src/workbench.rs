@@ -69,6 +69,46 @@ pub fn directory(dir: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn sensitive(path: &Path) -> bool {
+    path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy().to_lowercase();
+        name.starts_with(".env")
+            || matches!(
+                name.as_str(),
+                ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".cloudborne-desktop"
+                    | "keys"
+                    | "auth.json"
+                    | "credentials"
+                    | "credentials.json"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".git"
+            )
+    })
+}
+
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+pub(crate) fn project_root(path: &Path) -> Result<PathBuf> {
+    let meta = path.symlink_metadata().map_err(|e| Error::io(path, e))?;
+    if !meta.is_dir() || linked(&meta) {
+        return Err(fail("Expected a project directory without links"));
+    }
+    canonical(path)
+}
+
 fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
     let root = strip_windows_verbatim(root.to_owned());
     let mut p = root.clone();
@@ -86,15 +126,8 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
         p.push(name);
         match p.symlink_metadata() {
             Ok(meta) => {
-                if meta.is_symlink() || !canonical(&p)?.starts_with(&root) {
+                if linked(&meta) || !canonical(&p)?.starts_with(&root) {
                     return Err(fail("Linked path outside project"));
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if meta.file_attributes() & 0x400 != 0 {
-                        return Err(fail("Linked path"));
-                    }
                 }
             }
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
@@ -126,7 +159,7 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
         let p = e.path();
         let meta = fs::symlink_metadata(&p).map_err(|e| Error::io(&p, e))?;
         let name = e.file_name().to_string_lossy().into_owned();
-        if meta.is_symlink()
+        if linked(&meta)
             || name.eq_ignore_ascii_case(".git")
             || !(meta.is_file() || meta.is_dir())
         {
@@ -143,16 +176,20 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
     Ok(entries)
 }
 pub fn read(root: &Path, rel: &str) -> Result<WorkbenchFileContent> {
+    read_limited(root, rel, FILE_LIMIT)
+}
+
+pub(crate) fn read_limited(root: &Path, rel: &str, limit: usize) -> Result<WorkbenchFileContent> {
     let p = resolve(root, rel, false)?;
     if !p.is_file() {
         return Err(fail("Expected a regular file"));
     }
     let mut bytes = vec![];
     fs::File::open(&p)
-        .and_then(|f| f.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes))
+        .and_then(|f| f.take((limit + 1) as u64).read_to_end(&mut bytes))
         .map_err(|e| Error::io(&p, e))?;
-    let truncated = bytes.len() > FILE_LIMIT;
-    bytes.truncate(FILE_LIMIT);
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
     if bytes.contains(&0) {
         return Err(fail("Binary file"));
     }

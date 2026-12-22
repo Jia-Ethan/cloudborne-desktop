@@ -1,11 +1,11 @@
 use super::{
     appserver::{self, emit, Answer},
     protocol::{Call, Wire},
-    store, Event, Outcome, Prepared, SendOptions,
+    instructions, store, Event, Outcome, Prepared, SendOptions,
 };
 use crate::{
     error::{Error, Result},
-    workbench,
+    workbench::{self, sensitive},
 };
 use serde_json::{json, Value};
 use std::{
@@ -27,26 +27,6 @@ fn bounded(mut s: String) -> String {
         s.push_str("\n[truncated]");
     }
     s
-}
-fn sensitive(path: &Path) -> bool {
-    path.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with(".env")
-            || matches!(
-                name.as_str(),
-                ".ssh"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".cloudborne-desktop"
-                    | "keys"
-                    | "auth.json"
-                    | "credentials"
-                    | "credentials.json"
-                    | ".netrc"
-                    | ".npmrc"
-                    | ".git"
-            )
-    })
 }
 
 // Only an exact absolute reference in the current user's prompt can grant
@@ -176,12 +156,13 @@ impl Turn<'_> {
     }
     async fn run(&mut self, opts: &SendOptions, prep: &Prepared) -> Result<Outcome> {
         let wire = Wire::for_vendor(&prep.vendor);
+        let system = instructions::for_builtin(&opts.lang, self.work, opts.clarify);
         let mut history = wire.history(self.session, opts)?;
         for _ in 0..32 {
             let reasoning = uid();
             let message = uid();
             let reply = wire
-                .stream(prep, opts, &history, |kind, text| {
+                .stream(prep, opts, &history, &system, |kind, text| {
                     let id = if kind == "reasoning" {
                         &reasoning
                     } else {

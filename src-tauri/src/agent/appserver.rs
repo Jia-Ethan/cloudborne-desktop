@@ -323,7 +323,7 @@ async fn follow(
     conn.call("initialize", initialize_params()).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
-    let text = instructions::for_work(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some());
+    let text = instructions::for_work(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some(), opts.clarify);
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
     let started = conn.call(method, params).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
@@ -570,7 +570,7 @@ mod tests {
             model: "gpt-5.6-sol".into(),
             effort: "low".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
             s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None })
@@ -668,7 +668,7 @@ mod tests {
             model: env("CLOUDBORNE_TEST_MODEL"),
             effort: "medium".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None,
         };
         session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
