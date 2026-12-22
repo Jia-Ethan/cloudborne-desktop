@@ -19,7 +19,7 @@ use crate::lang::tr;
 use crate::mcp::{self, McpConnectResult, McpDisconnectResult, McpTool, McpToolStatus};
 use crate::accounts::AccountInfo;
 use crate::session::{Pending2fa, Session, StationSession, StationSwitchResult, SwitchOutcome};
-use crate::tools::{self, detect, Connection, ToolId};
+use crate::tools::{self, detect, Connection, ConnectScope, ToolId};
 
 fn key_name(tool: ToolId) -> String {
     format!("Cloudborne Desktop · {}", tool.display_name())
@@ -619,6 +619,15 @@ pub struct ToolStatus {
     installed: bool,
     location: Option<String>,
     connected: bool,
+    supports_cli: bool,
+    supports_desktop: bool,
+    cli_installed: bool,
+    desktop_installed: bool,
+    cli_location: Option<String>,
+    desktop_location: Option<String>,
+    cli_connected: bool,
+    desktop_connected: bool,
+    env_warning: Option<String>,
     /// Set when the config file exists but cannot be parsed.
     error: Option<String>,
 }
@@ -641,18 +650,18 @@ pub async fn tools_status() -> Result<Vec<ToolStatus>> {
     Ok(ToolId::ALL
         .into_iter()
         .map(|id| {
-            let location = detect::locate(id, &home);
-            let (connected, error) = match tools::is_connected(id, &home) {
+            let cli_location = detect::locate_cli(id, &home).map(|p| p.display().to_string());
+            let desktop_location = detect::locate_desktop(id, &home).map(|p| p.display().to_string());
+            let location = cli_location.clone().or_else(||desktop_location.clone());
+            let ((cli_connected,desktop_connected), error) = match tools::surfaces(id, &home) {
                 Ok(c) => (c, None),
-                Err(e) => (false, Some(e.to_string())),
+                Err(e) => ((false,false), Some(e.to_string())),
             };
             ToolStatus {
-                id,
-                name: id.display_name(),
-                installed: location.is_some(),
-                location: location.map(|p| p.display().to_string()),
-                connected,
-                error,
+                id, name: id.display_name(), installed: location.is_some(), location,
+                connected: cli_connected || desktop_connected, error, supports_cli: true,
+                supports_desktop: id.desktop(), cli_installed: cli_location.is_some(), desktop_installed: desktop_location.is_some(),
+                cli_location, desktop_location, cli_connected, desktop_connected, env_warning: env_warning(id),
             }
         })
         .collect())
@@ -719,66 +728,110 @@ pub async fn groups_for(s: State<'_, Session>, tool: ToolId) -> Result<Vec<Group
     fetch_groups_for(s, tool).await
 }
 
-async fn ensure_key(s: &StationSession, tool: ToolId, group_id: i64) -> Result<ApiKey> {
-    let name = key_name(tool);
-    let c = &s.client;
-    let keys = s.authed(|a| async move { c.keys(&a).await }).await?;
-    if let Some(k) = keys
-        .into_iter()
-        .find(|k| k.name == name && k.group_id == Some(group_id) && k.status == "active")
-    {
-        return Ok(k);
-    }
-    let name = &name;
-    s.authed(|a| async move { c.create_key(&a, name, group_id).await }).await
-}
-
-async fn group_platform(s: &StationSession, group_id: i64) -> Result<String> {
-    let c = &s.client;
-    let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
-    groups
-        .into_iter()
-        .find(|g| g.id == group_id)
-        .map(|g| g.platform)
-        .ok_or_else(|| Error::Other(tr("找不到这个分组", "Group not found").into()))
+fn env_warning(tool: ToolId) -> Option<String> {
+    if std::env::var_os("CLOUDBORNE_HOME").is_some() { return None; }
+    let vars: Vec<_> = tools::conflicts(tool).iter().copied().filter(|name| std::env::var_os(name).is_some()).collect();
+    (!vars.is_empty()).then(|| format!("{}: {}", tr("当前进程仍有可能覆盖配置的变量", "Process environment may override settings"), vars.join(", ")))
 }
 
 #[derive(Serialize)]
 pub struct ConnectResult {
     backups: Vec<String>,
     models: usize,
+    verified: bool,
+    connected_surfaces: Vec<String>,
+    restart_hint: Option<String>,
+    warning: Option<String>,
+}
+
+fn compatible_catalog(tool: ToolId, mut models: Vec<String>) -> Result<Vec<String>> {
+    models.retain(|m| {
+        let vendor = tools::vendor(m);
+        tools::chat_model(m) && (vendor.is_empty() || tool.platforms().contains(&vendor))
+    });
+    if tool == ToolId::Pi || tool == ToolId::Dsh {
+        models.sort_by_key(|id| tools::vendor(id) != "deepseek");
+    }
+    if models.is_empty() || (tool == ToolId::Codex && tools::codex::best_model(&models).is_none()) {
+        return Err(Error::Api(tools::no_models(tool.display_name())));
+    }
+    Ok(models)
+}
+
+async fn connection(s: &StationSession, uid: i64, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>) -> Result<Connection> {
+    let c = &s.client;
+    let keys = s.authed_as(uid, |a| async move { c.keys(&a).await }).await?;
+    let key = match (group_id, api_key_id) {
+        (None, Some(id)) => keys.into_iter().find(|k| k.id == id && k.status == "active")
+            .ok_or_else(|| Error::Api(tr("密钥不存在或已停用", "Key missing or inactive").into()))?,
+        (Some(group), None) => {
+            let name = key_name(tool);
+            match keys.into_iter().find(|k| k.name == name && k.group_id == Some(group) && k.status == "active") {
+                Some(k) => k,
+                None => {
+                    let name = &name;
+                    s.authed_as(uid, |a| async move { c.create_key(&a, name, group).await }).await?
+                }
+            }
+        }
+        _ => return Err(Error::Other("Specify exactly one of groupId or apiKeyId".into())),
+    };
+    let models = compatible_catalog(tool, c.probe_models(&key.key, tool == ToolId::Antigravity).await?)?;
+    let mut platform = tools::vendor(&models[0]).to_owned();
+    if platform.is_empty() && tool == ToolId::Pi {
+        if let Some(id) = key.group_id {
+            let groups = s.authed_as(uid, |a| async move { c.groups(&a).await }).await?;
+            platform = groups.into_iter().find(|g| g.id == id).map(|g| g.platform).unwrap_or_default();
+        }
+    }
+    Ok(Connection { origin: c.origin().into(), api_key: key.key, models, platform })
 }
 
 #[tauri::command]
-pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: i64) -> Result<ConnectResult> {
+pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>, scope: Option<ConnectScope>) -> Result<ConnectResult> {
     let s = &*s.current().await;
-    let key = ensure_key(s, tool, group_id).await?;
-    let models = match tool {
-        // Codex and Claude Code choose models themselves.
-        ToolId::Codex | ToolId::Claude | ToolId::Antigravity => vec![],
-        ToolId::Zcode | ToolId::Grok | ToolId::Pi | ToolId::Dsh => s.client.models(&key.key).await?,
-    };
-    let platform = if tool == ToolId::Pi { group_platform(s, group_id).await? } else { String::new() };
-    let conn = Connection { origin: s.client.origin().to_string(), api_key: key.key, models, platform };
+    let uid = s.active_identified().await?;
+    let scope = scope.unwrap_or_default();
+    let conn = connection(s, uid, tool, group_id, api_key_id).await?;
+    if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
     let home = tools::home_dir();
-    let backups = tools::connect(tool, &home, &conn)?;
+    let backups = tools::apply(tool, &home, scope, Some(&conn))?;
+    let (cli, desktop) = tools::surfaces(tool, &home)?;
+    let mut connected_surfaces = vec![];
+    if scope.cli() {
+        if !cli {return Err(Error::Config("CLI verification failed".into()));}
+        connected_surfaces.push("cli".into());
+    }
+    if scope.desktop() && tool.desktop() {
+        if !desktop {return Err(Error::Config("Desktop verification failed".into()));}
+        connected_surfaces.push("desktop".into());
+    }
+    let verified = s.client.probe_models(&conn.api_key, tool == ToolId::Antigravity).await
+        .and_then(|ids| compatible_catalog(tool, ids));
+    if let Err(error) = verified {
+        tools::apply(tool, &home, scope, None)?;
+        return Err(error);
+    }
     Ok(ConnectResult {
         backups: backups.iter().map(|p| p.display().to_string()).collect(),
-        models: conn.models.len(),
+        models: conn.models.len(), verified: true, connected_surfaces,
+        restart_hint: Some(tr("请完全退出并重新打开工具和终端", "Quit and reopen the tool and terminal").into()),
+        warning: env_warning(tool),
     })
 }
 
 #[tauri::command]
-pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool) -> Result<Vec<String>> {
+pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool, scope: Option<ConnectScope>) -> Result<Vec<String>> {
     let s = &*s.current().await;
     let home = tools::home_dir();
-    let backups = tools::disconnect(tool, &home)?;
-    if delete_key && s.is_logged_in().await {
+    let backups = tools::apply(tool, &home, scope.unwrap_or_default(), None)?;
+    if delete_key && s.is_logged_in().await && !tools::is_connected(tool, &home)? {
+        let uid = s.active_identified().await?;
         let name = key_name(tool);
         let c = &s.client;
-        let keys = s.authed(|a| async move { c.keys(&a).await }).await?;
-        for k in keys.into_iter().filter(|k| k.name == name) {
-            s.authed(|a| async move { c.delete_key(&a, k.id).await }).await?;
+        let keys = s.authed_as(uid, |a| async move { c.keys(&a).await }).await?;
+        for k in keys.into_iter().filter(|k| k.name == name && k.group_id.is_some()) {
+            s.authed_as(uid, |a| async move { c.delete_key(&a, k.id).await }).await?;
         }
     }
     Ok(backups.iter().map(|p| p.display().to_string()).collect())
@@ -899,6 +952,14 @@ pub async fn key_groups(s: State<'_, Session>) -> Result<Vec<Group>> {
     let groups = s.authed(|a| async move { c.groups(&a).await }).await?;
     let own = fetch_own_group_rates(s).await?;
     Ok(apply_own_rates(groups, &own))
+}
+
+#[tauri::command]
+pub async fn omni_key_create(s: State<'_, Session>, name: Option<String>) -> Result<Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let name = name.as_deref();
+    s.authed(|a| async move { c.omni_key_create(&a, name).await }).await
 }
 
 #[tauri::command]

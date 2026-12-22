@@ -70,6 +70,7 @@ pub fn run() {
             commands::keys_list,
             commands::key_groups,
             commands::key_create,
+            commands::omni_key_create,
             commands::key_update,
             commands::key_delete,
             commands::key_models,

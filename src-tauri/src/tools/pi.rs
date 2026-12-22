@@ -81,7 +81,10 @@ fn model(id: &str, platform: &str) -> Value {
         "contextWindow": context,
         "maxTokens": output,
     });
-    if platform == "anthropic" && adaptive_claude(id) {
+    if platform == "deepseek" {
+        m["compat"] = json!({"thinkingFormat":"deepseek","requiresReasoningContentOnAssistantMessages":true,
+            "supportsStore":false,"supportsDeveloperRole":false,"maxTokensField":"max_tokens"});
+    } else if platform == "anthropic" && adaptive_claude(id) {
         // Current Claude models only take an effort level; budget-style thinking is rejected.
         m["compat"] = json!({ "forceAdaptiveThinking": true });
         m["thinkingLevelMap"] = json!({ "xhigh": "xhigh", "max": "max" });
@@ -114,7 +117,14 @@ fn provider(conn: &Connection) -> Value {
         "baseUrl": base,
         "api": api,
         "apiKey": conn.api_key,
-        "models": conn.models.iter().map(|id| model(id, platform)).collect::<Vec<_>>(),
+        "models": conn.models.iter().map(|id| {
+            let family = super::vendor(id);
+            let family = if family.is_empty() { platform } else { family };
+            let mut item = model(id, family);
+            let (wire, url) = api_for(family, conn);
+            if wire != api { item["api"] = wire.into(); item["baseUrl"] = url.into(); }
+            item
+        }).collect::<Vec<_>>(),
     })
 }
 

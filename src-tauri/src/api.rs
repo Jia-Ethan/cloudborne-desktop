@@ -921,6 +921,12 @@ impl Client {
         Err(incomplete())
     }
 
+    pub async fn omni_key_create(&self, access: &str, name: Option<&str>) -> Result<Value> {
+        let mut body = json!({});
+        if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) { body["name"] = name.into(); }
+        self.send(self.http.post(self.url("/api/v1/keys/omni")).bearer_auth(access).json(&body)).await
+    }
+
     /// Creates a key from the relay's create body (name, group_id, quota, ...).
     pub async fn create_key_with(&self, access: &str, body: &Value) -> Result<Value> {
         self.send(self.http.post(self.url("/api/v1/keys")).bearer_auth(access).json(body)).await
@@ -992,19 +998,27 @@ impl Client {
     /// Model ids the key's group serves. All relay platforms answer with a
     /// `data: [{ id }]` list, whatever else they include.
     pub async fn models(&self, api_key: &str) -> Result<Vec<String>> {
-        let resp = self
-            .http
-            .get(self.url("/v1/models"))
-            .bearer_auth(api_key)
-            .header("x-api-key", api_key)
-            .send()
+        self.probe_models(api_key, false).await
+    }
+
+    pub async fn probe_models(&self, api_key: &str, gemini: bool) -> Result<Vec<String>> {
+        let req = if gemini {
+            self.no_redirect_http.get(self.url("/v1beta/models")).header("x-goog-api-key", api_key)
+        } else {
+            self.no_redirect_http.get(self.url("/v1/models")).bearer_auth(api_key).header("x-api-key", api_key)
+        };
+        let resp = req.send()
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::FORBIDDEN {
-            if let Err(Other(error)) = Self::read_response::<Value>(resp, false).await {
-                return Err(error);
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            let status = resp.status().as_u16();
+            if status == 403 {
+                if let Err(Other(error @ Error::Coded { .. })) = Self::read_response::<Value>(resp, false).await {
+                    return Err(error);
+                }
             }
-            return Err(Error::Api("HTTP 403".into()));
+            return Err(Error::Api(tr_fmt!("中转站拒绝了密钥（HTTP {status}），请检查密钥和分组权限",
+                "Relay authentication failed (HTTP {status}). Check the key and group permissions.")));
         }
         if !resp.status().is_success() {
             return Err(Error::Api(tr_fmt!(
@@ -1024,7 +1038,11 @@ pub fn parse_model_ids(v: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|m| m.get("id")?.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    ids.dedup();
+    if let Some(models) = v.get("models").and_then(Value::as_array) {
+        ids.extend(models.iter().filter_map(|m| m.get("name")?.as_str()).map(|m| m.trim_start_matches("models/").to_owned()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
     ids
 }
 
@@ -1369,6 +1387,25 @@ mod tests {
         let ua = user_agent("3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f");
         assert!(ua.starts_with("CloudborneDesktop/"));
         assert!(ua.ends_with("; device=3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f)"));
+    }
+
+    #[tokio::test]
+    async fn omni_and_both_probe_protocols_reject_auth_failures() {
+        let (origin, requests) = test_relay::serve(vec![
+            test_relay::ok(json!({"id":12})),
+            ("200 OK",json!({"models":[{"name":"models/gemini-pro"}]}).to_string()),
+            ("401 Unauthorized","{}".into()),("403 Forbidden","{}".into())
+        ]).await;
+        let c=Client::new(&origin,&origin,"device").unwrap();
+        assert_eq!(c.omni_key_create("test",Some(" Work ")).await.unwrap()["id"],12);
+        assert_eq!(c.probe_models("test",true).await.unwrap(),["gemini-pro"]);
+        for (gemini, code) in [(false,"401"),(true,"403")] {
+            assert!(c.probe_models("test",gemini).await.unwrap_err().to_string().contains(code));
+        }
+        let seen=requests.await.unwrap();
+        assert!(seen[0].starts_with("POST /api/v1/keys/omni ")&&seen[0].contains(r#"{"name":"Work"}"#));
+        assert!(seen[1].starts_with("GET /v1beta/models ")&&seen[1].contains("x-goog-api-key: test"));
+        assert!(seen[2].starts_with("GET /v1/models ")&&seen[2].contains("Bearer test"));
     }
 
     #[test]

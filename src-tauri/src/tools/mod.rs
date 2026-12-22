@@ -250,3 +250,71 @@ pub(crate) fn test_conn() -> Connection {
         platform: "openai".into(),
     }
 }
+
+/// Protocol family inferred for ungrouped Omni catalog entries.
+pub fn vendor(id: &str) -> &'static str {
+    let lower = id.to_ascii_lowercase();
+    let m = lower.rsplit('/').next().unwrap_or(&lower);
+    if m.starts_with("deepseek") {
+        "deepseek"
+    } else if m.starts_with("claude") {
+        "anthropic"
+    } else if m.starts_with("gpt-") || m.starts_with("o3") || m.starts_with("o4") {
+        "openai"
+    } else if m.starts_with("grok") {
+        "grok"
+    } else if m.starts_with("gemini") {
+        "gemini"
+    } else if m.starts_with("glm") {
+        "zhipu"
+    } else if m.starts_with("kimi") || m.starts_with("moonshot") {
+        "kimi"
+    } else if m.starts_with("minimax") {
+        "minimax"
+    } else {
+        ""
+    }
+}
+
+pub fn chat_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ![
+        "image",
+        "audio",
+        "tts",
+        "realtime",
+        "embed",
+        "whisper",
+        "video",
+        "moderation",
+        "transcribe",
+        "dall-e",
+        "sora",
+        "imagine",
+        "veo-",
+    ]
+    .iter()
+    .any(|x| id.contains(x))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    #[test]
+    fn zcode_scope_is_independent_and_defaults_to_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        apply(ToolId::Zcode, h, ConnectScope::Cli, Some(&test_conn())).unwrap();
+        assert_eq!(surfaces(ToolId::Zcode, h).unwrap(), (true, false));
+        apply(
+            ToolId::Zcode,
+            h,
+            ConnectScope::default(),
+            Some(&test_conn()),
+        )
+        .unwrap();
+        assert_eq!(surfaces(ToolId::Zcode, h).unwrap(), (true, true));
+        apply(ToolId::Zcode, h, ConnectScope::Cli, None).unwrap();
+        assert_eq!(surfaces(ToolId::Zcode, h).unwrap(), (false, true));
+    }
+}
