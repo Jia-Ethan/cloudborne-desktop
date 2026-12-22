@@ -82,6 +82,7 @@ fn configs(home: &Path) -> Result<BTreeSet<PathBuf>> {
         tools::claude::settings_path(&home),
         tools::antigravity::settings_path(&home),
         tools::antigravity::mcp_path(&home),
+        tools::antigravity::legacy_mcp_path(&home),
         tools::antigravity::plist_path(&home),
         home.join(".zshrc"),
         home.join(".bashrc"),

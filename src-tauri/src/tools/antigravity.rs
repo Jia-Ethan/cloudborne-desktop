@@ -13,14 +13,13 @@ const KEY: &str = "GEMINI_API_KEY";
 const CONFLICT: &str = "GOOGLE_API_KEY";
 
 pub fn mcp_path(home: &Path) -> PathBuf {
-    let v2 = home.join(".gemini/config/mcp_config.json");
-    let legacy = home.join(".gemini/antigravity/mcp_config.json");
-    if v2.exists() || home.join(".gemini/config").is_dir() || !legacy.exists() {
-        v2
-    } else {
-        legacy
-    }
+    home.join(".gemini/config/mcp_config.json")
 }
+
+pub fn legacy_mcp_path(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity/mcp_config.json")
+}
+
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join(".gemini/antigravity-cli/settings.json")
 }

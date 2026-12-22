@@ -468,12 +468,22 @@ fn load(home: &Path) -> Result<state::State> {
     let mut state = state::load(home)?;
     if let Some(change) = state.pending_mcp.take() {
         let tool = McpTool::from_id(&change.tool)?;
+        // A v1 interrupted edit may have landed at the legacy path.
         let raw = fsx::read_or_empty(&tool.path(home))?;
+        let legacy = if matches!(tool, McpTool::Antigravity) {
+            Some(fsx::read_or_empty(&tools::antigravity::legacy_mcp_path(home))?)
+        } else {
+            None
+        };
         let landed = change
             .next
             .as_ref()
             .is_some_and(|meta| is_connected(tool, &raw, Some(meta)).unwrap_or(false));
-        if hash(&raw) == change.after || landed {
+        let legacy_landed = legacy.as_deref().is_some_and(|text| {
+            !is_connected(tool, &raw, state.mcp.get(tool.id())).unwrap_or(false)
+                && (hash(text) == change.after || is_connected(tool, text, change.next.as_ref()).unwrap_or(false))
+        });
+        if hash(&raw) == change.after || landed || legacy_landed {
             set_metadata(&mut state, change.tool, change.next);
         }
     }
@@ -523,6 +533,66 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+// Only the recorded endpoint and authorization fingerprint establish ownership.
+// Never apply a legacy restore payload to an empty or unrelated v2 config.
+struct LegacyEntry {
+    path: PathBuf,
+    snapshot: Snapshot,
+}
+
+impl LegacyEntry {
+    fn find(home: &Path, tool: McpTool, meta: Option<&McpMetadata>) -> Result<Option<Self>> {
+        if !matches!(tool, McpTool::Antigravity) || meta.is_none() {
+            return Ok(None);
+        }
+        let path = tools::antigravity::legacy_mcp_path(home);
+        let snapshot = Snapshot::read(&path)?;
+        Ok(is_connected(tool, snapshot.text(), meta)?.then_some(Self { path, snapshot }))
+    }
+
+    fn clean(&self, meta: &McpMetadata, duplicate: bool) -> Result<String> {
+        let mut restore = meta.clone();
+        // If both files match, the canonical file owns the saved user entry.
+        if duplicate {
+            if let McpRestore::Json { had_entry, .. } = &mut restore.restore {
+                *had_entry = false;
+            }
+        }
+        let new = disconnect_json(McpTool::Antigravity, self.snapshot.text(), Some(&restore))?;
+        self.snapshot.check(&self.path)?;
+        fsx::backup(&self.path)?;
+        fsx::write_atomic_checked(&self.path, &new, || self.snapshot.check(&self.path))?;
+        Ok(new)
+    }
+}
+
+fn apply_with_legacy(
+    home: &Path,
+    tool: McpTool,
+    state: state::State,
+    snapshot: &Snapshot,
+    new: &str,
+    metadata: Option<McpMetadata>,
+    legacy: Option<LegacyEntry>,
+) -> Result<()> {
+    let Some(legacy) = legacy else {
+        return apply(home, tool, state, snapshot, new, metadata);
+    };
+    snapshot.check(&tool.path(home))?;
+    let old = &state.mcp[tool.id()];
+    let duplicate = is_connected(tool, snapshot.text(), Some(old))?;
+    let cleaned = legacy.clean(old, duplicate)?;
+    // Clear legacy before retiring the only metadata that can identify it.
+    // Restore it on failure, but never overwrite a concurrent user edit.
+    if let Err(error) = apply(home, tool, state, snapshot, new, metadata) {
+        fsx::write_atomic_checked(&legacy.path, legacy.snapshot.0.as_deref().unwrap(), || {
+            Snapshot(Some(cleaned)).check(&legacy.path)
+        })?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn apply(
@@ -600,7 +670,14 @@ pub fn statuses(home: &Path) -> Result<Vec<McpToolStatus>> {
         .map(|tool| {
             let metadata = state.mcp.get(tool.id());
             let raw = fsx::read_or_empty(&tool.path(home))?;
-            Ok(tool.status(home, is_connected(tool, &raw, metadata)?, metadata))
+            let mut status = tool.status(home, is_connected(tool, &raw, metadata)?, metadata);
+            if !status.connected {
+                if let Some(legacy) = LegacyEntry::find(home, tool, metadata)? {
+                    status.connected = true;
+                    status.config_path = legacy.path.display().to_string();
+                }
+            }
+            Ok(status)
         })
         .collect()
 }
@@ -635,6 +712,12 @@ fn install(
     let state = load(home)?;
     let raw = snapshot.text();
     let previous = state.mcp.get(tool.id());
+    let legacy = LegacyEntry::find(home, tool, previous)?;
+    let previous = if legacy.is_some() && !is_connected(tool, raw, previous)? {
+        None
+    } else {
+        previous
+    };
     let (new, restore) = match tool {
         McpTool::Claude | McpTool::Antigravity => connect_json(tool, raw, origin, &created.token, previous)?,
         McpTool::Codex => connect_codex(raw, origin, &created.token, previous)?,
@@ -650,7 +733,7 @@ fn install(
         restore,
     };
     let status = tool.status(home, true, Some(&metadata));
-    apply(home, tool, state, snapshot, &new, Some(metadata))?;
+    apply_with_legacy(home, tool, state, snapshot, &new, Some(metadata), legacy)?;
     Ok(status)
 }
 
@@ -673,7 +756,10 @@ pub async fn connect_tool(
         let _guard = state::lock_config()?;
         let snapshot = Snapshot::read(&tool.path(home))?;
         let state = load(home)?;
-        let connected = is_connected(tool, snapshot.text(), state.mcp.get(tool.id()))?;
+        // PATCH alone cannot migrate the config or clean a legacy duplicate.
+        let meta = state.mcp.get(tool.id());
+        let connected = is_connected(tool, snapshot.text(), meta)?
+            && LegacyEntry::find(home, tool, meta)?.is_none();
         (snapshot, state.mcp.get(tool.id()).cloned(), connected)
     };
     let user_id = session.active_identified().await?;
@@ -796,13 +882,15 @@ fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMe
     let snapshot = Snapshot::read(&tool.path(home))?;
     let raw = snapshot.text();
     let metadata = state.mcp.get(tool.id());
+    let legacy = LegacyEntry::find(home, tool, metadata)?;
     let new = match tool {
+        McpTool::Antigravity if !is_connected(tool, raw, metadata)? => raw.to_owned(),
         McpTool::Claude | McpTool::Antigravity => disconnect_json(tool, raw, metadata)?,
         McpTool::Codex => disconnect_codex(raw, metadata)?,
     };
     let removed = metadata.cloned();
     if removed.is_some() || new != raw {
-        apply(home, tool, state, &snapshot, &new, None)?;
+        apply_with_legacy(home, tool, state, &snapshot, &new, None, legacy)?;
     }
     Ok((tool.status(home, false, None), removed))
 }
@@ -1214,6 +1302,87 @@ mod tests {
         assert!(ipc.contains("~/.codex/config.toml (line 2, column "));
         assert!(!ipc.contains("dummy-sensitive"));
         assert!(!ipc.contains("Authorization"));
+    }
+
+    #[test]
+    fn antigravity_disconnect_handles_legacy_only_duplicates_and_user_replacements() {
+        for mode in ["legacy", "duplicate", "replacement"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let tool = McpTool::Antigravity;
+            let path = tool.path(home);
+            let legacy = tools::antigravity::legacy_mcp_path(home);
+            let other = r#"{"mcpServers":{"other":{"command":"keep"}}}"#;
+            fsx::write_atomic(&path, other).unwrap();
+            connect(home, tool, 3, ORIGIN, &created(7, "dummy")).unwrap();
+            fsx::write_atomic(&legacy, &fsx::read_or_empty(&path).unwrap()).unwrap();
+            if mode == "legacy" {
+                fsx::write_atomic(&path, other).unwrap();
+            } else if mode == "replacement" {
+                fsx::write_atomic(&legacy, r#"{"mcpServers":{"cloudborne":{"command":"mine"}}}"#).unwrap();
+            }
+            let status = &statuses(home).unwrap()[2];
+            assert!(status.connected);
+            assert_eq!(status.config_path, if mode == "legacy" { &legacy } else { &path }.display().to_string());
+            disconnect(home, tool).unwrap();
+            assert!(!statuses(home).unwrap()[2].connected);
+            let old = server_json(&fsx::read_or_empty(&legacy).unwrap()).unwrap();
+            if mode == "replacement" {
+                assert_eq!(old["mcpServers"]["cloudborne"]["command"], "mine");
+            } else {
+                assert_eq!(old, server_json(other).unwrap());
+            }
+            assert_eq!(server_json(&fsx::read_or_empty(&path).unwrap()).unwrap(), server_json(other).unwrap());
+        }
+    }
+
+    #[test]
+    fn antigravity_upgrade_keeps_separate_restore_values_for_each_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let tool = McpTool::Antigravity;
+        let path = tool.path(home);
+        let legacy = tools::antigravity::legacy_mcp_path(home);
+        let old = r#"{"mcpServers":{"cloudborne":{"command":"old"}}}"#;
+        let new = r#"{"mcpServers":{"cloudborne":{"command":"new"}}}"#;
+        fsx::write_atomic(&path, old).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy")).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::rename(&path, &legacy).unwrap();
+        fsx::write_atomic(&path, new).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(8, "rotated")).unwrap();
+        let status = &statuses(home).unwrap()[2];
+        assert!(status.connected);
+        assert_eq!(status.token_id, Some(8));
+        assert_eq!(status.config_path, path.display().to_string());
+        assert_eq!(server_json(&fsx::read_or_empty(&legacy).unwrap()).unwrap(), server_json(old).unwrap());
+        disconnect(home, tool).unwrap();
+        assert_eq!(server_json(&fsx::read_or_empty(&path).unwrap()).unwrap(), server_json(new).unwrap());
+    }
+
+    #[tokio::test]
+    async fn antigravity_reconnect_cleans_duplicates_even_when_patch_is_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let tool = McpTool::Antigravity;
+        let path = tool.path(home);
+        let legacy = tools::antigravity::legacy_mcp_path(home);
+        let (origin, relay) = test_relay::serve(vec![
+            test_relay::ok(json!({"token":"dummy","agent_token":relay_token(7,"readonly")})),
+            test_relay::ok(json!({"token":"rotated","agent_token":relay_token(8,"readonly")})),
+            test_relay::ok(json!({"id":7,"revoked":true})),
+        ]).await;
+        let session = crate::session::tests::session(home, &origin);
+        crate::session::tests::sign_in(&session, 3).await;
+        fsx::write_atomic(&legacy, "{}").unwrap();
+        connect_tool(&session, home, tool, "readonly", None).await.unwrap();
+        assert!(path.exists());
+        fsx::write_atomic(&legacy, &fsx::read_or_empty(&path).unwrap()).unwrap();
+        let result = connect_tool(&session, home, tool, "readonly", None).await.unwrap();
+        assert_eq!(result.previous_token_revoked, Some(true));
+        assert!(server_entry(&server_json(&fsx::read_or_empty(&legacy).unwrap()).unwrap()).is_none());
+        assert!(statuses(home).unwrap()[2].connected);
+        assert!(relay.await.unwrap()[1].starts_with("POST "));
     }
 
     #[test]
