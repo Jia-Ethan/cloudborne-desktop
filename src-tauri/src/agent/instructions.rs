@@ -3,9 +3,8 @@
 
 use std::path::Path;
 
-use crate::workbench;
-
 use crate::tools::{self, detect, ToolId};
+use crate::workbench;
 
 fn tool_lines(home: &Path) -> String {
     ToolId::ALL
@@ -62,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn project_notes_have_one_byte_budget_and_only_read_root_text_files() {
+    fn project_notes_share_a_six_kib_budget_and_only_read_root_text_files() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
         fs::create_dir(work.join("nested")).unwrap();
@@ -90,6 +89,33 @@ mod tests {
         let alias = dir.path().join("alias");
         symlink(&work, &alias).unwrap();
         assert!(project_notes(&alias).is_empty());
+    }
+
+    #[test]
+    fn explicit_project_and_legacy_diagnostics_use_distinct_contexts() {
+        use super::super::{store, Prepared, SendOptions};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        fs::write(work.join("AGENTS.md"), "root convention").unwrap();
+        let prep = Prepared {
+            owner: store::Owner { account_id: 1, origin: "https://relay.example".into() },
+            network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
+            api_key: String::new(), agent_pat: None,
+        };
+        let opts: SendOptions = serde_json::from_value(json!({
+            "session":"test", "workdir":work, "prompt":"go", "clarify":false
+        })).unwrap();
+        let mut session: store::Session = serde_json::from_value(json!({
+            "id":"test", "title":"Legacy", "thread_id":"existing", "updated_at":0
+        })).unwrap();
+        let legacy = for_codex(&opts, work, &prep, &session);
+        assert!(legacy.contains("Current state") && legacy.contains("Make reasonable assumptions"));
+        assert!(!legacy.contains("root convention"));
+        session.workdir = opts.workdir.clone();
+        let project = for_codex(&opts, work, &prep, &session);
+        assert!(project.contains("root convention") && project.contains("Make reasonable assumptions"));
+        assert!(!project.contains("config.toml") && !project.contains("Current state"));
     }
 
     #[test]
@@ -191,12 +217,23 @@ fn project_instructions(lang: &str, work: &Path, clarify: Option<bool>) -> Strin
     )
 }
 
-pub fn for_work(lang: &str, work: &Path, origin: &str, has_mcp: bool, clarify: Option<bool>) -> String {
-    let home = tools::home_dir();
-    if work == home || workbench::directory(&home.to_string_lossy()).as_deref().ok() == Some(work) {
-        // Legacy home diagnostics are separate from project discovery.
-        return text(lang, &home, origin, has_mcp, clarify);
+// Only pre-project Codex sessions have no saved workdir after prepare_work.
+// Even when the user selects home as a project, never probe its dotfiles.
+pub(super) fn for_codex(
+    opts: &super::SendOptions,
+    work: &Path,
+    prep: &super::Prepared,
+    session: &super::store::Session,
+) -> String {
+    let origin = &prep.owner.origin;
+    let has_mcp = prep.agent_pat.is_some();
+    if session.workdir.is_none() && (session.thread_id.is_some() || opts.workdir.is_none()) {
+        return text(&opts.lang, work, origin, has_mcp, opts.clarify);
     }
+    for_work(&opts.lang, work, origin, has_mcp, opts.clarify)
+}
+
+pub fn for_work(lang: &str, work: &Path, _origin: &str, has_mcp: bool, clarify: Option<bool>) -> String {
     let mut prompt = project_instructions(lang, work, clarify);
     if has_mcp {
         prompt.push_str("\nRead-only Cloudborne MCP is available for relay diagnostics.");

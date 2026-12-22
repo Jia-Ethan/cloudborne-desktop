@@ -514,7 +514,7 @@ async fn drive_exec(
         .arg("-c")
         .arg(format!(
             "developer_instructions={}",
-            toml_string(&instructions::for_work(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some(), opts.clarify))
+            toml_string(&instructions::for_codex(opts, &work, prep, session))
         ));
     if let Some(thread) = &session.thread_id {
         cmd.arg("resume");

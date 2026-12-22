@@ -323,7 +323,7 @@ async fn follow(
     conn.call("initialize", initialize_params()).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
-    let text = instructions::for_work(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some(), opts.clarify);
+    let text = instructions::for_codex(opts, work, prep, session);
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
     let started = conn.call(method, params).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
