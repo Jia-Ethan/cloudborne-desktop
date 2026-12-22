@@ -111,7 +111,10 @@ fn scrub(text: &str) -> String {
                 continue;
             }
         }
-        if let Some(key) = rest.strip_prefix("sk-") {
+        let start = text.len() - rest.len();
+        if let Some(key) = rest.strip_prefix("sk-").filter(|_| {
+            start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric()
+        }) {
             let len = key.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
             if len > 0 {
                 out.push_str("[redacted]");
@@ -642,6 +645,30 @@ mod tests {
                 "unmasked", "internal", "unanswered", "Allow for this task", "failed.rs", "old current"] {
                 assert!(!text.contains(forbidden), "{forbidden}");
             }
+        }
+    }
+
+    #[test]
+    fn history_and_relay_preserve_identifiers_but_scrub_delimited_keys() {
+        let names = "src/task-list.tsx packages/desk-app mask-image: url(icon.svg) risk-level 7sk-test";
+        let message = format!(r#"sk-mock {names} sk-123456 "sk-abc" =sk-abc 字sk-xyz Bearer opaque"#);
+        let expected = format!(r#"[redacted] {names} [redacted] "[redacted]" =[redacted] 字[redacted] [redacted]"#);
+        assert_eq!(relay_detail(&json!({"error":{"message":message}}).to_string(), ""), expected);
+        let session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"test","updated_at":1,
+            "turns":[
+                {"prompt":message,"status":"done","items":[
+                    {"type":"agent_message","text":message},
+                    {"type":"file_change","changes":[{"kind":"update","path":"src/task-list.tsx"}]}
+                ]},
+                {"prompt":"continue","status":"running"}
+            ]
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"continue"})).unwrap();
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let history = wire.history(&session, &opts).unwrap();
+            assert_eq!(history[0]["content"], expected);
+            assert_eq!(history[1]["content"], format!("{expected}\nFile change (update): src/task-list.tsx"));
         }
     }
 
