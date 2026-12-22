@@ -27,6 +27,13 @@ fn string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+// Use the same IPC spelling for directory entries and reads. Splitting
+// native components preserves literal backslashes in Unix filenames.
+fn relative_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).expect("resolved project path")
+        .iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
 pub fn directory(dir: &str) -> Result<PathBuf> {
     let p = Path::new(dir);
     if !p.is_absolute() {
@@ -108,7 +115,7 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
         }
         entries.push(WorkbenchFileEntry {
             name,
-            rel_path: string(p.strip_prefix(root).unwrap()),
+            rel_path: relative_path(root, &p),
             is_dir: meta.is_dir(),
             size: meta.len(),
         });
@@ -138,7 +145,7 @@ pub fn read(root: &Path, rel: &str) -> Result<WorkbenchFileContent> {
         }
     }
     Ok(WorkbenchFileContent {
-        rel_path: rel.into(),
+        rel_path: relative_path(root, &p),
         content: String::from_utf8(bytes).unwrap(),
         truncated,
     })
@@ -527,6 +534,11 @@ mod tests {
         write(&h, "src/a.txt", "你好").unwrap();
         assert!(list(&h, "").unwrap()[0].is_dir);
         assert_eq!(read(&h, "src/a.txt").unwrap().content, "你好");
+        let native = Path::new("src").join("a.txt");
+        let entry = &list(&h, "src").unwrap()[0];
+        assert_eq!(entry.rel_path, "src/a.txt");
+        assert_eq!(read(&h, &string(&native)).unwrap().rel_path, entry.rel_path);
+        assert_eq!(read(&h, "./src/a.txt").unwrap().rel_path, entry.rel_path);
         assert!(write(&h, "../escape", "x").is_err());
         assert!(write(&h, ".git/config", "x").is_err());
         assert!(read(&h, &string(&h.join("src/a.txt"))).is_err());
