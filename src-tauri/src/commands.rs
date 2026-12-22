@@ -1482,7 +1482,7 @@ pub async fn agent_send(
         let owner = agent_owner(s).await?;
         let user_id = owner.account_id;
         let saved = agent::store::for_turn(&agent::root(), &id, &owner)?;
-        let previous = saved.as_ref().and_then(|s| s.harness.as_deref());
+        let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
         let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
         if options.model.is_empty() && previous == Some(&harness) {
             options.model = saved.and_then(|s|s.model).unwrap_or_default();

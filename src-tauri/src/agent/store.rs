@@ -64,6 +64,12 @@ pub struct Session {
     pub model: Option<String>,
 }
 
+impl Session {
+    pub fn saved_harness(&self) -> Option<&str> {
+        self.harness.as_deref().or_else(|| self.thread_id.as_ref().map(|_| "codex"))
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Owner {
     pub account_id: i64,
@@ -142,7 +148,12 @@ fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(&text).map(Some).map_err(|e| Error::Config(format!("{}: {e}", p.display())))
+    let session: Session = serde_json::from_str(&text)
+        .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+    if session.id != id {
+        return Err(Error::Config("Session id does not match filename".into()));
+    }
+    Ok(Some(session))
 }
 
 pub fn for_turn(root:&Path,id:&str,owner:&Owner)->Result<Option<Session>>{
@@ -249,7 +260,7 @@ fn read_all(root: &Path) -> Vec<Session> {
     let Ok(rd) = fs::read_dir(dir(root)) else { return vec![] };
     rd.flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_str::<Session>(&fsx::read_or_empty(&e.path()).ok()?).ok())
+        .filter_map(|e| load(root, e.path().file_stem()?.to_str()?).ok().flatten())
         .collect()
 }
 
@@ -418,6 +429,7 @@ mod tests {
         }
         let own = begin_turn(root, &id, "follow-up".into(), &owner, turn()).unwrap();
         assert_eq!(own.thread_id.as_deref(), Some("private-thread"));
+        assert_eq!(own.saved_harness(), Some("codex"));
         assert_eq!(own.turns.len(), 2);
         assert_eq!(list(root, &owner)[0].id, id);
         assert_eq!(search(root, &owner, "private", 10)[0].task.id, id);
@@ -447,6 +459,16 @@ mod tests {
         delete(root.path(), &b, &owner()).unwrap();
         assert_eq!(list(root.path(), &owner()).len(), 1);
         assert!(load(root.path(), &b).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_mismatched_session_ids_before_selecting_a_project() {
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let raw = serde_json::to_string(&session("../foreign", 0)).unwrap();
+        fsx::write_atomic(&path(root.path(), &id).unwrap(), &raw).unwrap();
+        assert!(for_turn(root.path(), &id, &owner()).is_err());
+        assert!(list(root.path(), &owner()).is_empty());
     }
 
     #[test]

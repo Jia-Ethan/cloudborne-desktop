@@ -61,6 +61,26 @@ mod tests {
     }
 }
 
+pub fn for_work(lang: &str, work: &Path, origin: &str, has_mcp: bool) -> String {
+    let home = tools::home_dir();
+    if work == home || home.canonicalize().as_deref().ok() == Some(work) {
+        return text(lang, &home, origin, has_mcp);
+    }
+    let reply = if lang.starts_with("zh") { "Simplified Chinese" } else { "the user's language" };
+    let mcp = if has_mcp {
+        "Read-only Cloudborne MCP is available for relay diagnostics."
+    } else {
+        ""
+    };
+    format!(
+        "You are a coding agent in Cloudborne. Work in {}. Inspect the project and follow its \
+         conventions, preserve unrelated user edits and verify your changes. Stay inside the project \
+         unless the user explicitly requests another path. Never access credentials or print secrets. \
+         Use request_user_input for clarification and before destructive operations. {mcp} Reply in {reply}.",
+        work.display()
+    )
+}
+
 pub fn text(lang: &str, home: &Path, origin: &str, has_cloudborne_mcp: bool) -> String {
     let reply = if lang.starts_with("zh") { "Simplified Chinese" } else { "English" };
     let os = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);

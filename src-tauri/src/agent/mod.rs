@@ -212,38 +212,50 @@ pub struct Prepared {
     pub agent_pat: Option<String>,
 }
 
-async fn prepare_work(root: &Path, opts:&mut SendOptions, session:&mut store::Session)->Result<()> {
+async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::Session) -> Result<()> {
     use crate::workbench;
-    let requested = opts.workdir.as_deref().filter(|s|!s.trim().is_empty());
+    let requested = opts.workdir.as_deref().filter(|s| !s.trim().is_empty());
+    let legacy = session.thread_id.is_some() && session.harness.is_none()
+        && session.workdir.is_none() && opts.harness.as_deref() == Some("codex");
     let mut work = match requested.or(session.workdir.as_deref()) {
         Some(dir) => workbench::directory(dir)?,
+        None if legacy => workbench::directory(&tools::home_dir().to_string_lossy())?,
         None => {
-            let dir=root.join("projects").join(&session.id);
-            std::fs::create_dir_all(&dir).map_err(|e|Error::io(&dir,e))?;
+            let dir = root.join("projects").join(&session.id);
+            std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
             workbench::directory(&dir.to_string_lossy())?
         }
     };
     if session.worktree_branch.is_some() {
-        let path=session.workdir.as_deref().ok_or_else(||Error::Config("Missing worktree".into()))?;
-        if requested.is_none() || requested==session.base_workdir.as_deref() || requested==Some(path) {
-            work=workbench::directory(path)?;
+        let path = session.workdir.as_deref().ok_or_else(|| Error::Config("Missing worktree".into()))?;
+        // Compare normalized paths even when the picker returns a symlink or an alias.
+        let same_base = session.base_workdir.as_deref().and_then(|p| workbench::directory(p).ok())
+            .is_some_and(|base| base == work);
+        if requested.is_none() || same_base || work == Path::new(path) {
+            work = workbench::directory(path)?;
         } else {
-            session.base_workdir=None;
-            session.worktree_branch=None;
+            session.base_workdir = None;
+            session.worktree_branch = None;
         }
     }
-    if opts.use_worktree==Some(true) && session.worktree_branch.is_none() {
-        let created=workbench::create(&work,Some(&session.title)).await?;
-        work=PathBuf::from(created.worktree_path);
-        session.base_workdir=Some(created.base_workdir);
-        session.worktree_branch=Some(created.branch);
+    if opts.use_worktree == Some(true) && session.worktree_branch.is_none() {
+        let created = workbench::create(&work, Some(&session.title)).await?;
+        work = PathBuf::from(created.worktree_path);
+        session.base_workdir = Some(created.base_workdir);
+        session.worktree_branch = Some(created.branch);
     }
-    opts.workdir=Some(work.to_string_lossy().into_owned());
-    if session.harness!=opts.harness || session.workdir!=opts.workdir {session.thread_id=None;}
-    session.workdir=opts.workdir.clone();
-    session.model=Some(opts.model.clone());
-    session.harness=opts.harness.clone();
-    store::save_if_present(root,session)
+    let resume_legacy = legacy && requested.is_none() && session.worktree_branch.is_none();
+    opts.workdir = Some(work.to_string_lossy().into_owned());
+    if !resume_legacy && (session.harness != opts.harness || session.workdir != opts.workdir) {
+        session.thread_id = None;
+    }
+    if opts.harness.as_deref() == Some("codex") && opts.effort.is_empty() {
+        opts.effort = "medium".into();
+    }
+    session.workdir = opts.workdir.clone();
+    session.model = Some(opts.model.clone());
+    session.harness = opts.harness.clone();
+    store::save_if_present(root, session)
 }
 
 /// Runs one turn to completion, streaming events to `ch` and recording the
@@ -342,8 +354,15 @@ async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>) -> Result<Pa
 /// The Codex process for one turn, before its subcommand: our Codex home
 /// (config rewritten each time), the agent's key, the user's usual PATH and
 /// piped stdio.
-fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path) -> Result<tokio::process::Command> {
-    let home = codex_home(root, &prep.owner);
+fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path, session: Option<&store::Session>) -> Result<tokio::process::Command> {
+    let mut home = codex_home(root, &prep.owner);
+    if let Some(session) = session {
+        let isolated = codex_home(&root.join("sessions").join(&session.id), &prep.owner);
+        // A thread from the single-agent release lives in the owner's original Codex home.
+        if session.thread_id.is_none() || isolated.is_dir() {
+            home = isolated;
+        }
+    }
     write_config(&home, &prep.owner.origin, work, prep.agent_pat.is_some())?;
     let mut cmd = tokio::process::Command::new(bin);
     // A GUI app's PATH is minimal; give the agent the user's usual tool dirs,
@@ -412,7 +431,7 @@ async fn drive_exec(
     let tmp = root.join("tmp").join(&opts.session);
     let images = save_images(&tmp, &opts.images)?;
 
-    let mut cmd = codex_command(&root.join("sessions").join(&opts.session), bin, prep, &work)?;
+    let mut cmd = codex_command(root, bin, prep, &work, Some(session))?;
     cmd.arg("exec")
         .arg("--json")
         .arg("--skip-git-repo-check")
@@ -429,7 +448,7 @@ async fn drive_exec(
         .arg("-c")
         .arg(format!(
             "developer_instructions={}",
-            toml_string(&instructions::text(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some()))
+            toml_string(&instructions::for_work(&opts.lang, &work, &prep.owner.origin, prep.agent_pat.is_some()))
         ));
     if let Some(thread) = &session.thread_id {
         cmd.arg("resume");
@@ -607,6 +626,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_project_instructions_do_not_probe_dotfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::fsx::write_atomic(&dir.path().join(".codex/config.toml"), "bad = [").unwrap();
+        let prompt = instructions::for_work("zh", dir.path(), "https://relay.example", false);
+        assert!(prompt.contains("coding agent") && prompt.contains("Simplified Chinese"));
+        assert!(!prompt.contains("config.toml") && !prompt.contains("MCP"));
+        assert!(instructions::for_work("zh", dir.path(), "https://relay.example", true).contains("Read-only Cloudborne MCP"));
+    }
+
+    #[tokio::test]
+    async fn worktree_and_model_survive_reopen_and_harness_change() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "start"],
+        ] {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = store::Owner { account_id: 1, origin: "https://example.invalid".into() };
+        let begin = || store::begin_turn(root, &id, "work".into(), &owner,
+            serde_json::from_value(json!({"prompt":"test","status":"running"})).unwrap()).unwrap();
+        let mut first = begin();
+        let mut opts: SendOptions = serde_json::from_value(json!({
+            "session":id, "prompt":"test", "harness":"codex", "model":"gpt-5.4",
+            "workdir":repo, "useWorktree":true
+        })).unwrap();
+        prepare_work(root, &mut opts, &mut first).await.unwrap();
+        assert_eq!(opts.effort, "medium");
+        first.thread_id = Some("saved-thread".into());
+        store::save_if_present(root, &first).unwrap();
+        let mut next = begin();
+        opts.workdir = Some(repo.join("../repo").display().to_string());
+        prepare_work(root, &mut opts, &mut next).await.unwrap();
+        assert_eq!(next.workdir, first.workdir);
+        assert_eq!(next.thread_id, first.thread_id);
+        assert!(next.worktree_branch.is_some());
+        let sum = &store::list(root, &owner)[0];
+        assert_eq!(sum.workdir, first.workdir);
+        assert_eq!(sum.base_workdir, Some(repo.canonicalize().unwrap().display().to_string()));
+        assert_eq!(sum.worktree_branch, first.worktree_branch);
+        assert_eq!(sum.harness.as_deref(), Some("codex"));
+        assert_eq!(sum.model.as_deref(), Some("gpt-5.4"));
+        opts.harness = Some("builtin".into());
+        opts.model = "deepseek-chat".into();
+        prepare_work(root, &mut opts, &mut next).await.unwrap();
+        assert!(next.thread_id.is_none());
+        assert_eq!(next.workdir, first.workdir);
+        crate::workbench::remove(Path::new(next.workdir.as_ref().unwrap())).await.unwrap();
+    }
+
+    #[test]
     fn classifies_relay_failures() {
         assert_eq!(classify("unexpected status 402 Payment Required: Insufficient balance, url: x"), "balance");
         assert_eq!(classify("Quota exceeded. Check your plan and billing details."), "balance");
@@ -662,7 +739,7 @@ mod tests {
             agent_pat: Some("dummy-pat".into()),
         };
         let cfg = codex_home(root, &prep.owner).join("config.toml");
-        let cmd = codex_command(root, Path::new("codex"), &prep, &work).unwrap();
+        let cmd = codex_command(root, Path::new("codex"), &prep, &work, None).unwrap();
         let env = cmd.as_std().get_envs().find(|(k, _)| *k == PAT_ENV).unwrap().1;
         assert_eq!(env.and_then(|v| v.to_str()), Some("dummy-pat"));
         assert!(cmd.as_std().get_args().all(|arg| !arg.to_string_lossy().contains("dummy-pat")));
@@ -676,7 +753,7 @@ mod tests {
         assert_eq!(exclude.get(0).and_then(toml_edit::Value::as_str), Some(PAT_ENV));
 
         prep.agent_pat = None;
-        let cmd = codex_command(root, Path::new("codex"), &prep, &work).unwrap();
+        let cmd = codex_command(root, Path::new("codex"), &prep, &work, None).unwrap();
         assert!(matches!(cmd.as_std().get_envs().find(|(k, _)| *k == PAT_ENV), Some((_, None))));
         let doc: toml_edit::DocumentMut = std::fs::read_to_string(&cfg).unwrap().parse().unwrap();
         assert!(doc.get("mcp_servers").is_none());

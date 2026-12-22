@@ -221,8 +221,10 @@ pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str
             items.len() - 1
         }
     };
-    let cur = items[i].get(field).and_then(Value::as_str).unwrap_or("").to_string();
-    items[i][field] = format!("{cur}{text}").into();
+    match &mut items[i][field] {
+        Value::String(cur) => cur.push_str(text),
+        slot => *slot = Value::String(text.to_owned()),
+    }
     let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: text.to_string() });
 }
 
@@ -253,7 +255,7 @@ pub(super) async fn drive(
     let tmp = root.join("tmp").join(&opts.session);
     let images = super::save_images(&tmp, &opts.images)?;
 
-    let mut cmd = super::codex_command(&root.join("sessions").join(&opts.session), bin, prep, &work)?;
+    let mut cmd = super::codex_command(root, bin, prep, &work, Some(session))?;
     cmd.arg("app-server");
     let mut child = cmd.spawn().map_err(|e| Error::io(bin, e))?;
     let stderr = child.stderr.take().expect("piped stderr");
@@ -321,7 +323,7 @@ async fn follow(
     conn.call("initialize", initialize_params()).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
-    let text = instructions::text(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some());
+    let text = instructions::for_work(&opts.lang, work, &prep.owner.origin, prep.agent_pat.is_some());
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
     let started = conn.call(method, params).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
