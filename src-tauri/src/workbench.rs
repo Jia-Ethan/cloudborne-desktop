@@ -972,8 +972,8 @@ mod tests {
             fs::write(dir.join("a.rs"), "A.*[B]").unwrap();
             assert!(grep(&root, &format!("lib/{name}"), "A", false).is_err());
         }
-        fs::write(root.join("nul"), b"A.*[B]\0").unwrap();
-        fs::write(root.join("bad"), b"A.*[B]\xff").unwrap();
+        fs::write(root.join("null_byte.bin"), b"A.*[B]\0").unwrap();
+        fs::write(root.join("invalid_utf8.bin"), b"A.*[B]\xff").unwrap();
         assert_eq!(glob(&root, "lib", "**/?.rs").unwrap(), ["lib/a.rs", "lib/sub/猫.rs"]);
         assert_eq!(glob(&root, "", "lib/*/*.rs").unwrap(), ["lib/sub/ab.rs", "lib/sub/猫.rs"]);
         assert_eq!(glob(&root, "", "*.rs").unwrap().len(), 4);
