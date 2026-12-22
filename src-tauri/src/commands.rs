@@ -1484,8 +1484,9 @@ pub async fn agent_send(
     let mut options = opts.or(options).ok_or_else(|| Error::Other("Missing opts".into()))?;
     let channel: Channel<agent::Event> = on_event.or(channel).ok_or_else(|| Error::Other("Missing onEvent".into()))?.channel_on(webview);
     let id = options.session.clone();
-    let prepared = async {
-        let owner = agent_owner(s).await?;
+    let owner = agent_owner(s).await?;
+    let mut registered = agent::reserve(runs.inner().clone(), &owner, &id)?;
+    let prepare = async {
         let user_id = owner.account_id;
         let saved = agent::store::for_turn(&agent::root(), &id, &owner)?;
         let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
@@ -1502,7 +1503,16 @@ pub async fn agent_send(
             return Err(Error::Unauthorized);
         }
         Ok(agent::Prepared { network: s.client.network.clone(), api_key: key.key, owner, agent_pat, http: s.client.http.clone(), vendor: selected.vendor })
-    }.await;
+    };
+    let prepared = tokio::select! {
+        biased;
+        _ = &mut registered.stop => {
+            drop(registered);
+            let _ = channel.send(agent::Event::Stopped);
+            return Ok(id);
+        }
+        result = prepare => result,
+    };
     let prep = match prepared {
         Ok(prep) => prep,
         Err(e @ Error::Coded { .. }) => return Err(e),
@@ -1512,10 +1522,9 @@ pub async fn agent_send(
             return Ok(id);
         }
     };
-    let runs = runs.inner().clone();
     tauri::async_runtime::spawn(async move {
         let ch = channel.clone();
-        if let Err(e) = agent::run_turn(runs, options, prep, channel).await {
+        if let Err(e) = agent::run_turn(registered, options, prep, channel).await {
             let _ = ch.send(agent::Event::Failed { kind: "other", message: e.to_string() });
         }
     });

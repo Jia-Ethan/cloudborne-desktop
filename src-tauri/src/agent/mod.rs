@@ -80,16 +80,55 @@ struct RunningTurn {
 /// Running turns by owner and session id.
 #[derive(Default)]
 pub struct Runs {
-    turns: Mutex<HashMap<RunKey, RunningTurn>>,
+    turns: std::sync::Mutex<HashMap<RunKey, RunningTurn>>,
     /// Serialises runtime downloads.
     install: Mutex<()>,
 }
 
 pub type SharedRuns = Arc<Runs>;
 
+impl Runs {
+    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<RunKey, RunningTurn>> {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// Register before the first catalog request. A dropped IPC future, a failed
+// preparation or a finished worker must all release the same reservation.
+struct Reservation {
+    runs: SharedRuns,
+    key: RunKey,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.runs.turns().remove(&self.key);
+    }
+}
+
+pub struct Registered {
+    reservation: Reservation,
+    pub stop: oneshot::Receiver<()>,
+    answers: mpsc::UnboundedReceiver<appserver::Answer>,
+}
+
+pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Registered> {
+    let key = (owner.clone(), id.to_owned());
+    let (stop_tx, stop) = oneshot::channel();
+    let (answer_tx, answers) = mpsc::unbounded_channel();
+    {
+        let mut turns = runs.turns();
+        if turns.contains_key(&key) {
+            return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
+        }
+        turns.insert(key.clone(), RunningTurn { stop: Some(stop_tx), answers: answer_tx });
+    }
+    Ok(Registered { reservation: Reservation { runs, key }, stop, answers })
+}
+
 /// Whether the given owner's session currently has an active turn in flight.
 pub async fn is_running(runs: &Runs, owner: &store::Owner, id: &str) -> bool {
-    runs.turns.lock().await.contains_key(&(owner.clone(), id.to_owned()))
+    runs.turns().contains_key(&(owner.clone(), id.to_owned()))
 }
 
 /// `<app data>/agent`, holding the runtime, Codex's home and our sessions.
@@ -261,9 +300,9 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
 
 /// Runs one turn to completion, streaming events to `ch` and recording the
 /// result in the session file.
-pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
+pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let root = root();
-    let key = (prep.owner.clone(), opts.session.clone());
+    let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
     let turn = store::Turn {
         prompt: opts.prompt.clone(),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
@@ -272,16 +311,19 @@ pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, c
         failure: None,
     };
 
-    let (stop_tx, mut stop_rx) = oneshot::channel();
-    let (answer_tx, answer_rx) = mpsc::unbounded_channel();
-    let mut session = {
-        let mut turns = runs.turns.lock().await;
-        if turns.contains_key(&key) {
-            return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
+    let session = {
+        // Hold the turn lock through begin_turn so delete cannot race task creation.
+        let turns = reservation.runs.turns();
+        if turns.get(&reservation.key).is_some_and(|t| t.stop.is_some()) {
+            Some(store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?)
+        } else {
+            None
         }
-        let session = store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?;
-        turns.insert(key.clone(), RunningTurn { stop: Some(stop_tx), answers: answer_tx });
-        session
+    };
+    let Some(mut session) = session else {
+        drop(reservation);
+        let _ = ch.send(Event::Stopped);
+        return Ok(());
     };
     let outcome = async {
         prepare_work(&root, &mut opts, &mut session).await?;
@@ -290,7 +332,7 @@ pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, c
             "codex" => {
                 let bin = tokio::select! {
                     _ = &mut stop_rx => return Ok(Outcome::Stopped),
-                    bin = runtime_bin(&runs, &root, &ch, &prep.network) => bin?,
+                    bin = runtime_bin(&reservation.runs, &root, &ch, &prep.network) => bin?,
                 };
                 if std::env::var("CLOUDBORNE_AGENT_RUNNER").is_ok_and(|v| v=="exec") {
                     drive_exec(&root,&bin,&opts,&prep,&mut session,&ch,stop_rx).await
@@ -326,7 +368,7 @@ pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, c
     };
     session.updated_at = chrono::Utc::now().timestamp();
     let saved = store::save_if_present(&root, &session);
-    runs.turns.lock().await.remove(&key);
+    drop(reservation);
     saved?;
     let _ = ch.send(event);
     Ok(())
@@ -572,11 +614,11 @@ fn signal_stop(turn: Option<&mut RunningTurn>) {
 }
 
 pub async fn stop(runs: &Runs, owner: store::Owner, id: String) {
-    signal_stop(runs.turns.lock().await.get_mut(&(owner, id)));
+    signal_stop(runs.turns().get_mut(&(owner, id)));
 }
 
 pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
-    let mut turns = runs.turns.lock().await;
+    let mut turns = runs.turns();
     store::delete(&root(), &id, &owner)?;
     signal_stop(turns.get_mut(&(owner, id)));
     Ok(())
@@ -584,7 +626,7 @@ pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> 
 
 /// Passes the user's answer to a question to the turn that asked it.
 pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
-    match runs.turns.lock().await.get(&(owner, session)) {
+    match runs.turns().get(&(owner, session)) {
         Some(turn) if turn.answers.send((request, answers)).is_ok() => Ok(()),
         _ => Err(Error::Other(tr("这个问题已经失效", "This question is no longer open").into())),
     }
@@ -625,6 +667,25 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_during_preparation_is_scoped_and_releases_the_reservation() {
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 3, origin: "https://relay.example".into() };
+        let other = store::Owner { account_id: 4, ..owner.clone() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut active = reserve(runs.clone(), &owner, &id).unwrap();
+        assert!(reserve(runs.clone(), &owner, &id).is_err());
+        stop(&runs, other, id.clone()).await;
+        assert!(matches!(active.stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        stop(&runs, owner.clone(), id.clone()).await;
+        assert!(active.stop.try_recv().is_ok());
+        drop(active);
+        assert!(!is_running(&runs, &owner, &id).await);
+        let retry = reserve(runs.clone(), &owner, &id).unwrap();
+        drop(retry);
+        assert!(!is_running(&runs, &owner, &id).await);
+    }
 
     #[test]
     fn codex_project_instructions_do_not_probe_dotfiles() {
