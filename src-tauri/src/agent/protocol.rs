@@ -46,7 +46,7 @@ pub(super) enum Wire {
     Messages,
 }
 
-fn specs(wire: Wire) -> Vec<Value> {
+fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
     let path = json!({"type":"string","description":"Path relative to project root"});
     let line = json!({"type":"integer","minimum":1,"description":"1-based inclusive line number"});
     let questions = json!({
@@ -80,7 +80,9 @@ fn specs(wire: Wire) -> Vec<Value> {
         ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"}}),vec!["command"]),
         ("request_user_input","When clarification is enabled, inspect relevant files first. If product behavior, visual style, UI/UX flow, scope, trade-offs or edge cases are ambiguous, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
             json!({"questions":questions}),vec!["questions"]),
-    ].into_iter().map(|(name,description,properties,required)|{
+    ].into_iter()
+    .filter(|(name, ..)| clarify != Some(false) || *name != "request_user_input")
+    .map(|(name,description,properties,required)|{
         let schema=json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
         match wire{
             Wire::Chat=>json!({"type":"function","function":{"name":name,"description":description,"parameters":schema}}),
@@ -264,7 +266,7 @@ impl Wire {
         system: &str,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
-        let tools = specs(self);
+        let tools = specs(self, opts.clarify);
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {
             Self::Chat => {
@@ -719,7 +721,14 @@ mod tests {
         let mut reference = None;
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let mut tools = BTreeMap::new();
-            for tool in specs(wire) {
+            let default_tools = specs(wire, None);
+            assert_eq!(default_tools, specs(wire, Some(true)));
+            let direct: Vec<_> = default_tools.iter().filter(|tool| {
+                let function = if wire == Wire::Chat { &tool["function"] } else { tool };
+                function["name"] != "request_user_input"
+            }).cloned().collect();
+            assert_eq!(specs(wire, Some(false)), direct);
+            for tool in default_tools {
                 let (function, schema) = match wire {
                     Wire::Chat => (&tool["function"], &tool["function"]["parameters"]),
                     Wire::Responses => (&tool, &tool["parameters"]),

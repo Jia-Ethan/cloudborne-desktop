@@ -162,6 +162,9 @@ impl Turn<'_> {
     }
 
     async fn tool(&mut self, call: &Call) -> Result<String> {
+        if self.opts.clarify == Some(false) && call.name == "request_user_input" {
+            return Ok("Direct execution mode is active: choose the most reasonable default and proceed without asking the user".into());
+        }
         let args: Value =
             serde_json::from_str(&call.args).map_err(|_| fail("Invalid tool arguments"))?;
         let id = uid();
@@ -700,6 +703,29 @@ mod tests {
             .any(|e| e["type"] == "delta" && e["text"] == "完成"));
     }
     #[tokio::test]
+    async fn direct_mode_continues_after_an_unadvertised_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, seen) = serve(vec![
+            stream(vec![json!({"choices":[{"delta":{"tool_calls":[{"id":"q","function":{
+                "name":"request_user_input","arguments":json!({"questions":[{"id":"q","question":"Pick?"}]}).to_string()
+            }}]},"finish_reason":"tool_calls"}]})]),
+            stream(vec![json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]})]),
+        ]).await;
+        let (mut session, mut opts, prep) = test_session(dir.path(), origin, "deepseek");
+        opts.clarify = Some(false);
+        let (_tx, stop) = oneshot::channel();
+        let (_, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(|_| Ok(()));
+        let result = drive(&opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, answers).await.unwrap();
+        assert!(matches!(result, Outcome::Done));
+        assert!(session.turns[0].items.iter().all(|item| item["type"] != "question"));
+        let requests = seen.await.unwrap();
+        assert!(!body(&requests[0])["tools"].to_string().contains("request_user_input"));
+        assert_eq!(body(&requests[1])["messages"][3]["content"],
+            "Direct execution mode is active: choose the most reasonable default and proceed without asking the user");
+    }
+
+    #[tokio::test]
     async fn responses_and_messages_replay_tool_ids_and_stream_text() {
         let dir = tempfile::tempdir().unwrap();
         for vendor in ["openai", "anthropic"] {
@@ -744,7 +770,10 @@ mod tests {
             let request = body(&requests[0]);
             let instructions = if vendor == "openai" { &request["instructions"] } else { &request["system"] };
             assert!(instructions.as_str().unwrap().contains("Make reasonable assumptions"));
-            assert_eq!(request["tools"].as_array().unwrap().len(), 8);
+            let tools = request["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 7);
+            assert!(tools.iter().all(|tool| tool["name"] != "request_user_input"));
+            assert!(tools.iter().any(|tool| tool["name"] == "exec"));
             assert_eq!(session.turns[0].items[0]["kind"], "list");
             if vendor == "openai" {
                 assert!(requests[0].starts_with("POST /v1/responses "));
