@@ -193,6 +193,14 @@ pub(crate) fn read_limited(root: &Path, rel: &str, limit: usize) -> Result<Workb
     if bytes.contains(&0) {
         return Err(fail("Binary file"));
     }
+    Ok(WorkbenchFileContent {
+        rel_path: relative_path(root, &p),
+        content: utf8_text(bytes, truncated)?,
+        truncated,
+    })
+}
+
+fn utf8_text(mut bytes: Vec<u8>, truncated: bool) -> Result<String> {
     if let Err(e) = std::str::from_utf8(&bytes) {
         if truncated && e.error_len().is_none() {
             bytes.truncate(e.valid_up_to());
@@ -200,11 +208,7 @@ pub(crate) fn read_limited(root: &Path, rel: &str, limit: usize) -> Result<Workb
             return Err(fail("Expected UTF-8 text"));
         }
     }
-    Ok(WorkbenchFileContent {
-        rel_path: relative_path(root, &p),
-        content: String::from_utf8(bytes).unwrap(),
-        truncated,
-    })
+    Ok(String::from_utf8(bytes).unwrap())
 }
 pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
     let p = resolve(root, rel, true)?;
@@ -212,6 +216,253 @@ pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
         return Err(fail("Expected a regular file"));
     }
     fsx::write_atomic(&p, content)
+}
+
+fn check_agent_path(rel: &str) -> Result<()> {
+    if sensitive(Path::new(rel)) {
+        return Err(fail("Restricted project path"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct LineWindow {
+    pub rel_path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub total_lines: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+// Count the entire file even for windows beyond the inspector's preview.
+// Bound retained bytes even for a single very long line.
+pub(crate) fn read_lines(
+    root: &Path,
+    rel: &str,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> Result<LineWindow> {
+    let first = start.unwrap_or(1);
+    let last = end.unwrap_or(usize::MAX);
+    if first == 0 || last < first {
+        return Err(fail("Expected a 1-based inclusive line range"));
+    }
+    check_agent_path(rel)?;
+    let path = resolve(root, rel, false)?;
+    if !path.is_file() {
+        return Err(fail("Expected a regular file"));
+    }
+    let mut file = fs::File::open(&path).map_err(|e| Error::io(&path, e))?;
+    let mut buffer = [0; 16384];
+    let mut bytes = Vec::new();
+    let mut complete = 0;
+    let mut partial = false;
+    let mut end_line = 0;
+    let mut truncated = false;
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| Error::io(&path, e))?;
+        if n == 0 {
+            break;
+        }
+        if buffer[..n].contains(&0) {
+            return Err(fail("Binary file"));
+        }
+        for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
+            let line = complete + 1;
+            if (first..=last).contains(&line) {
+                let take = part.len().min(FILE_LIMIT - bytes.len());
+                if take > 0 {
+                    bytes.extend_from_slice(&part[..take]);
+                    end_line = line;
+                }
+                truncated |= take < part.len();
+            }
+            partial = !part.ends_with(b"\n");
+            complete += usize::from(!partial);
+        }
+    }
+    let total_lines = complete + usize::from(partial);
+    if first > total_lines && (start.is_some() || total_lines != 0) {
+        return Err(fail("start_line is past the end of the file"));
+    }
+    let mut content = utf8_text(bytes, truncated)?;
+    if (start.is_some() || end.is_some()) && content.ends_with('\n') {
+        content.pop();
+        if content.ends_with('\r') {
+            content.pop();
+        }
+    }
+    Ok(LineWindow {
+        rel_path: relative_path(root, &path),
+        content,
+        truncated,
+        total_lines,
+        start_line: first,
+        end_line,
+    })
+}
+
+pub(crate) fn edit(
+    root: &Path,
+    rel: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<()> {
+    check_agent_path(rel)?;
+    if old.is_empty() {
+        return Err(fail("old_string must not be empty"));
+    }
+    let file = read(root, rel)?;
+    if file.truncated {
+        return Err(fail("Cannot safely edit a truncated file"));
+    }
+    let at = file.content.find(old).ok_or_else(|| fail("old_string was not found"))?;
+    if !replace_all && file.content[at + old.chars().next().unwrap().len_utf8()..].contains(old) {
+        return Err(fail("Multiple matches. Supply more context or set replace_all"));
+    }
+    write(root, rel, &file.content.replace(old, new))
+}
+
+fn skipped(name: &str) -> bool {
+    ["node_modules", "target", "dist", ".next"]
+        .iter()
+        .any(|skip| name.eq_ignore_ascii_case(skip))
+}
+
+// list resolves every directory (including an explicit search base) and
+// excludes links and special files. Re-resolve each grep file before opening.
+fn visit_files(
+    root: &Path,
+    rel: &str,
+    mut visit: impl FnMut(&WorkbenchFileEntry) -> bool,
+) -> Result<()> {
+    check_agent_path(rel)?;
+    if Path::new(rel).iter().any(|part| skipped(&part.to_string_lossy())) {
+        return Err(fail("Excluded search directory"));
+    }
+    let mut pending = list(root, rel)?;
+    pending.reverse();
+    while let Some(entry) = pending.pop() {
+        if sensitive(Path::new(&entry.name)) || skipped(&entry.name) {
+            continue;
+        }
+        if entry.is_dir {
+            if let Ok(children) = list(root, &entry.rel_path) {
+                pending.extend(children.into_iter().rev());
+            }
+        } else if !visit(&entry) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// Match '*' within a component, or '**' across whole components. Only
+// backtrack to the last wildcard, even for patterns with many stars.
+fn wildcard<T: PartialEq>(
+    pattern: &[T],
+    input: &[T],
+    star: T,
+    matches: impl Fn(&T, &T) -> bool,
+) -> bool {
+    let (mut p, mut i) = (0, 0);
+    let mut retry = None;
+    while i < input.len() {
+        if pattern.get(p) == Some(&star) {
+            p += 1;
+            retry = Some((p, i));
+        } else if pattern.get(p).is_some_and(|part| matches(part, &input[i])) {
+            p += 1;
+            i += 1;
+        } else if let Some((next, consumed)) = retry {
+            p = next;
+            i = consumed + 1;
+            retry = Some((p, i));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|part| part == &star)
+}
+
+pub(crate) fn glob(root: &Path, rel: &str, pattern: &str) -> Result<Vec<String>> {
+    if pattern.is_empty() || pattern.starts_with('/') || pattern.contains(['\\', ':'])
+        || pattern.split('/').any(|part| part == "..") || sensitive(Path::new(pattern))
+    {
+        return Err(fail("Expected a relative project glob"));
+    }
+    let parts: Vec<_> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    check_agent_path(rel)?;
+    let base = resolve(root, rel, false)?;
+    let mut found = std::collections::BTreeSet::new();
+    visit_files(root, rel, |entry| {
+        let relative = relative_path(&base, &root.join(&entry.rel_path));
+        let path = if parts.len() == 1 {
+            vec![entry.name.as_str()]
+        } else {
+            relative.split('/').collect()
+        };
+        if wildcard(&parts, &path, "**", |pat, name| {
+            if !pat.contains(['*', '?']) {
+                return pat == name;
+            }
+            let pat: Vec<_> = pat.chars().collect();
+            let name: Vec<_> = name.chars().collect();
+            wildcard(&pat, &name, '*', |p, c| *p == '?' || p == c)
+        }) {
+            found.insert(entry.rel_path.clone());
+            if found.len() > 200 {
+                found.pop_last();
+            }
+        }
+        true
+    })?;
+    Ok(found.into_iter().collect())
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SearchHit {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+pub(crate) fn grep(root: &Path, rel: &str, query: &str, case_sensitive: bool) -> Result<Vec<SearchHit>> {
+    if query.is_empty() {
+        return Err(fail("Expected a non-empty search query"));
+    }
+    let needle = if case_sensitive { query.to_owned() } else { query.to_lowercase() };
+    let mut hits = Vec::new();
+    visit_files(root, rel, |entry| {
+        if entry.size > FILE_LIMIT as u64 {
+            return true;
+        }
+        let Ok(file) = read(root, &entry.rel_path) else { return true };
+        if file.truncated {
+            return true;
+        }
+        for (index, line) in file.content.lines().enumerate() {
+            let matches = if case_sensitive {
+                line.contains(&needle)
+            } else {
+                line.to_lowercase().contains(&needle)
+            };
+            if matches {
+                hits.push(SearchHit {
+                    path: entry.rel_path.clone(),
+                    line: index + 1,
+                    text: line.chars().take(240).collect(),
+                });
+                if hits.len() == 100 {
+                    return false;
+                }
+            }
+        }
+        true
+    })?;
+    Ok(hits)
 }
 
 #[derive(Serialize, Debug)]
@@ -599,6 +850,121 @@ mod tests {
             PathBuf::from(r"\\srv\share\repo")
         );
     }
+    #[test]
+    fn read_windows_are_inclusive_and_edits_preserve_nonmatching_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let original = "alpha\r\n猫\r\nalpha\r\n";
+        write(&root, "a", original).unwrap();
+        let full = read_lines(&root, "a", None, None).unwrap();
+        assert_eq!(full.content, original);
+        assert_eq!((full.total_lines, full.start_line, full.end_line), (3, 1, 3));
+        let range = read_lines(&root, "a", Some(2), Some(9)).unwrap();
+        assert_eq!(range.content, "猫\r\nalpha");
+        assert_eq!((range.start_line, range.end_line), (2, 3));
+        assert_eq!(read_lines(&root, "a", None, Some(1)).unwrap().content, "alpha");
+        for (first, last) in [(0, 2), (3, 2), (4, 5)] {
+            assert!(read_lines(&root, "a", Some(first), Some(last)).is_err());
+        }
+        for old in ["", "missing", "alpha"] {
+            assert!(edit(&root, "a", old, "new", false).is_err());
+            assert_eq!(fs::read_to_string(root.join("a")).unwrap(), original);
+        }
+        edit(&root, "a", "猫", "", false).unwrap();
+        edit(&root, "a", "alpha", "new", true).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "new\r\n\r\nnew\r\n");
+        write(&root, "a", "aaa").unwrap();
+        assert!(edit(&root, "a", "aa", "b", false).is_err());
+    }
+
+    #[test]
+    fn windows_reach_past_preview_and_edits_never_write_partial_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let content = format!("begin\n{}\nlast\n", "字".repeat(FILE_LIMIT));
+        write(&root, "big", &content).unwrap();
+        let last = read_lines(&root, "big", Some(3), None).unwrap();
+        assert_eq!((last.content.as_str(), last.total_lines), ("last", 3));
+        assert!(!last.truncated);
+        let preview = read_lines(&root, "big", None, None).unwrap();
+        assert!(preview.truncated && preview.content.len() <= FILE_LIMIT);
+        assert_eq!((preview.total_lines, preview.end_line), (3, 2));
+        assert!(edit(&root, "big", "begin", "changed", true).is_err());
+        assert_eq!(fs::read_to_string(root.join("big")).unwrap(), content);
+        assert!(grep(&root, "", "begin", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recursive_search_filters_before_open_and_uses_project_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for path in ["lib/a.rs", "lib/sub/猫.rs", "lib/sub/ab.rs", "main.rs"] {
+            write(&root, path, "start\nA.*[B]\n").unwrap();
+        }
+        for name in ["node_modules", "target", "dist", ".next", ".cloudborne-desktop", ".GiT"] {
+            let dir = root.join("lib").join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("a.rs"), "A.*[B]").unwrap();
+            assert!(grep(&root, &format!("lib/{name}"), "A", false).is_err());
+        }
+        fs::write(root.join("nul"), b"A.*[B]\0").unwrap();
+        fs::write(root.join("bad"), b"A.*[B]\xff").unwrap();
+        assert_eq!(glob(&root, "lib", "**/?.rs").unwrap(), ["lib/a.rs", "lib/sub/猫.rs"]);
+        assert_eq!(glob(&root, "", "lib/*/*.rs").unwrap(), ["lib/sub/ab.rs", "lib/sub/猫.rs"]);
+        assert_eq!(glob(&root, "", "*.rs").unwrap().len(), 4);
+        assert!(grep(&root, "", "a.*[b]", true).unwrap().is_empty());
+        let hits = grep(&root, "", "a.*[b]", false).unwrap();
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().all(|h| h.line == 2 && h.text == "A.*[B]" && h.path.ends_with(".rs")));
+        assert_eq!(grep(&root, "lib", ".*", true).unwrap().len(), 3);
+        for path in ["../escape", ".git", ".cloudborne-desktop", "nested/.ENV.test", "keys"] {
+            assert!(glob(&root, path, "**").is_err());
+            assert!(grep(&root, path, "start", false).is_err());
+            assert!(read_lines(&root, path, None, None).is_err());
+            assert!(edit(&root, path, "start", "new", true).is_err());
+        }
+        for pat in ["", "../**", "/**", ".git/*", r"..\**"] {
+            assert!(glob(&root, "", pat).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_and_edit_never_follow_files_or_linked_directories() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("file");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, root.join("alias")).unwrap();
+        symlink(tmp.path(), root.join("dir")).unwrap();
+        assert!(glob(&root, "", "**").unwrap().is_empty());
+        assert!(grep(&root, "", "outside", true).unwrap().is_empty());
+        assert!(glob(&root, "dir", "*").is_err());
+        assert!(grep(&root, "dir", "outside", true).is_err());
+        for path in ["alias", "dir/file"] {
+            assert!(read_lines(&root, path, None, None).is_err());
+            assert!(edit(&root, path, "outside", "new", true).is_err());
+        }
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+    }
+
+    #[test]
+    fn search_limits_are_sorted_and_count_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for i in (0..205).rev() {
+            fs::write(root.join(format!("{i:03}")), "字".repeat(250)).unwrap();
+        }
+        let paths = glob(&root, "", "*").unwrap();
+        assert_eq!(paths.len(), 200);
+        assert_eq!((&paths[0][..], &paths[199][..]), ("000", "199"));
+        let hits = grep(&root, "", "字", false).unwrap();
+        assert_eq!(hits.len(), 100);
+        assert!(hits.iter().all(|h| h.text.chars().count() == 240));
+    }
+
     #[test]
     fn file_checks_and_truncation() {
         let tmp = tempfile::tempdir().unwrap();
