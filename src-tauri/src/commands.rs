@@ -1802,3 +1802,45 @@ mod agent_tests {
         assert_eq!(m.default.as_deref(), Some("gpt-5.6-sol"));
     }
 }
+
+use crate::workbench::{self, GitStatusInfo, WorktreeCreated, WorkbenchFileEntry, WorkbenchFileContent, WorkbenchExecResult};
+
+#[tauri::command]
+pub async fn workbench_pick_folder() -> Result<Option<String>> {
+    workbench::pick().await
+}
+
+#[tauri::command]
+pub async fn workbench_git_status(workdir: String) -> Result<GitStatusInfo> {
+    workbench::status(&workbench::directory(&workdir)?).await
+}
+
+#[tauri::command]
+pub async fn workbench_create_worktree(workdir: String, label: Option<String>) -> Result<WorktreeCreated> {
+    workbench::create(&workbench::directory(&workdir)?, label.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn workbench_remove_worktree(worktree_path: String) -> Result<()> {
+    workbench::remove(&workbench::directory(&worktree_path)?).await
+}
+
+#[tauri::command]
+pub async fn workbench_list_files(workdir: String, rel_path: Option<String>) -> Result<Vec<WorkbenchFileEntry>> {
+    workbench::list(&workbench::directory(&workdir)?, rel_path.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+pub async fn workbench_read_file(workdir: String, rel_path: String) -> Result<WorkbenchFileContent> {
+    workbench::read(&workbench::directory(&workdir)?, &rel_path)
+}
+
+#[tauri::command]
+pub async fn workbench_write_file(workdir: String, rel_path: String, content: String) -> Result<()> {
+    workbench::write(&workbench::directory(&workdir)?, &rel_path, &content)
+}
+
+#[tauri::command]
+pub async fn workbench_exec(workdir: String, command: String) -> Result<WorkbenchExecResult> {
+    workbench::exec(&workbench::directory(&workdir)?, &command).await
+}

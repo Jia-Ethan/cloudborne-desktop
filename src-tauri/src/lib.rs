@@ -11,6 +11,7 @@ mod install;
 mod lang;
 mod mcp;
 mod window;
+mod workbench;
 mod session;
 mod state;
 mod station;
@@ -143,6 +144,14 @@ pub fn run() {
             commands::admin_lottery_draws,
             commands::relay_origin,
             commands::set_language,
+            commands::workbench_pick_folder,
+            commands::workbench_git_status,
+            commands::workbench_create_worktree,
+            commands::workbench_remove_worktree,
+            commands::workbench_list_files,
+            commands::workbench_read_file,
+            commands::workbench_write_file,
+            commands::workbench_exec,
             commands::agent_models,
             commands::agent_sessions,
             commands::agent_session,

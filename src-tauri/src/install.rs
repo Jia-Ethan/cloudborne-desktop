@@ -105,7 +105,7 @@ fn run_in_terminal(tool: ToolId, script: &str) -> Result<()> {
 }
 
 #[cfg(any(windows, test))]
-fn encoded(script: &str) -> String {
+pub(crate) fn encoded(script: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(
         script
