@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item};
 
-use super::Connection;
+use super::{managed, ConnectScope, Connection};
 use crate::error::{Error, Result};
-use crate::lang::tr;
 use crate::fsx;
+use crate::lang::tr;
+use crate::state;
+use serde_json::json;
 
 pub const PROVIDER_ID: &str = "cloudborne";
 const PREV_KEY: &str = "# cloudborne-desktop previous model_provider: ";
@@ -30,13 +32,25 @@ pub fn is_connected(home: &Path) -> Result<bool> {
         return Ok(false);
     }
     let doc = parse(&text)?;
-    Ok(doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID))
+    let provider = doc.get("model_providers").and_then(|p| p.get(PROVIDER_ID));
+    Ok(
+        doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID)
+            && doc.get("disable_response_storage").and_then(Item::as_bool) == Some(true)
+            && provider.is_some_and(|p| {
+                p.get("wire_api").and_then(Item::as_str) == Some("responses")
+                    && ["base_url", "experimental_bearer_token"].iter().all(|k| {
+                        p.get(k)
+                            .and_then(Item::as_str)
+                            .is_some_and(|v| !v.is_empty())
+                    })
+            }),
+    )
 }
 
 fn provider_block(conn: &Connection) -> String {
     let base = conn.v1();
     format!(
-        "[model_providers.{PROVIDER_ID}]\nname = \"Cloudborne\"\nbase_url = {base}\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = {key}",
+        "[model_providers.{PROVIDER_ID}]\nname = \"Cloudborne\"\nbase_url = {base}\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = {key}\nhttp_headers = {{ 'x-openai-actor-authorization' = 'local-image-extension' }}",
         base = toml_str(&base),
         key = toml_str(&conn.api_key),
     )
@@ -59,12 +73,110 @@ fn set_provider(doc: &mut DocumentMut, provider: &str) {
 /// Sets the top-level `model_provider` to ours, returning the previous value.
 fn set_top_level_provider(text: &str) -> Result<(String, Option<String>)> {
     let mut doc = parse(text)?;
-    let prev = doc.get("model_provider").and_then(Item::as_str).map(str::to_string);
+    let prev = doc
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .map(str::to_string);
     if prev.as_deref() == Some(PROVIDER_ID) {
         return Ok((text.to_string(), None));
     }
     set_provider(&mut doc, PROVIDER_ID);
     Ok((doc.to_string(), prev))
+}
+
+pub fn auth_path(home: &Path) -> PathBuf {
+    home.join(".codex/auth.json")
+}
+
+pub fn best_model(models: &[String]) -> Option<&str> {
+    let valid = |id: &&String| {
+        id.starts_with("gpt-")
+            && !["image", "audio", "realtime", "transcribe", "tts"]
+                .iter()
+                .any(|part| id.contains(part))
+    };
+    ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.4"]
+        .into_iter()
+        .find(|id| models.iter().any(|m| m == id))
+        .or_else(|| {
+            models
+                .iter()
+                .filter(valid)
+                .find(|m| !m.contains("mini") && !m.contains("nano"))
+                .map(String::as_str)
+        })
+        .or_else(|| models.iter().find(valid).map(String::as_str))
+}
+
+const SHARED: &str = "codex.shared";
+const AUTH: &str = "codex.auth";
+
+pub fn status(home: &Path) -> Result<(bool, bool)> {
+    if !is_connected(home)? {
+        return Ok((false, false));
+    }
+    let st = state::load(home)?;
+    let cli = st
+        .previous
+        .get(SHARED)
+        .and_then(|p| p.get("cli"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let desktop = if st.previous.contains_key(AUTH) {
+        let doc = parse(&fsx::read_or_empty(&config_path(home))?)?;
+        managed::read(&auth_path(home))?["OPENAI_API_KEY"].as_str()
+            == doc["model_providers"][PROVIDER_ID]["experimental_bearer_token"].as_str()
+    } else {
+        false
+    };
+    Ok((cli, desktop))
+}
+
+pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+    let mut st = state::load(home)?;
+    let had_cli = st
+        .previous
+        .get(SHARED)
+        .and_then(|p| p.get("cli"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(fsx::has_block(&fsx::read_or_empty(&config_path(home))?)?);
+    let had_desktop = st.previous.contains_key(AUTH);
+    let cli = if scope.cli() { conn.is_some() } else { had_cli };
+    let desktop = if scope.desktop() {
+        conn.is_some()
+    } else {
+        had_desktop
+    };
+    let mut backups = vec![];
+    if let Some(c) = conn {
+        // Both clients read the same provider. Keep an already managed auth file in sync.
+        if desktop && auth_path(home).exists() {
+            managed::read(&auth_path(home))?;
+        }
+        backups.extend(connect(home, c)?);
+        if desktop {
+            let auth = json!({"OPENAI_API_KEY":c.api_key}).to_string();
+            backups.extend(managed::file(home, AUTH, &auth_path(home), Some(&auth))?);
+        }
+    } else {
+        if scope.desktop() {
+            backups.extend(managed::file(home, AUTH, &auth_path(home), None)?);
+        }
+        if !cli && !desktop {
+            backups.extend(disconnect(home)?);
+        }
+    }
+    st = state::load(home)?;
+    if cli || desktop {
+        st.previous
+            .entry(SHARED.into())
+            .or_default()
+            .insert("cli".into(), json!(cli));
+    } else {
+        st.previous.remove(SHARED);
+    }
+    state::save(home, &st)?;
+    Ok(backups)
 }
 
 pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
@@ -75,6 +187,19 @@ pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
     let without = fsx::strip_block(&original)?;
     let (with_provider, prev) = set_top_level_provider(&without)?;
     let prev = recorded_prev.or(prev);
+    let mut doc = parse(&with_provider)?;
+    let mut st = state::load(home)?;
+    let saved = st.previous.entry(SHARED.into()).or_default();
+    for name in ["model", "disable_response_storage"] {
+        saved
+            .entry(name.into())
+            .or_insert_with(|| json!(doc.get(name).map(ToString::to_string)));
+    }
+    doc["disable_response_storage"] = toml_edit::value(true);
+    if let Some(model) = best_model(&conn.models) {
+        doc["model"] = toml_edit::value(model);
+    }
+    let with_provider = doc.to_string();
 
     let mut body = String::new();
     if let Some(p) = &prev {
@@ -85,6 +210,8 @@ pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
     body.push_str(&provider_block(conn));
     let new = fsx::append_block(&with_provider, &body)?;
 
+    parse(&new)?;
+    state::save(home, &st)?;
     let bak = fsx::replace_verified(&path, &new, |t| {
         let doc = parse(t)?;
         let ok = doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID)
@@ -96,7 +223,13 @@ pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
         if ok {
             Ok(())
         } else {
-            Err(Error::Config(tr("写入后校验失败：model_provider 未指向 cloudborne", "Check after writing failed: model_provider does not point to cloudborne").into()))
+            Err(Error::Config(
+                tr(
+                    "写入后校验失败：model_provider 未指向 cloudborne",
+                    "Check after writing failed: model_provider does not point to cloudborne",
+                )
+                .into(),
+            ))
         }
     })?;
     Ok(bak.into_iter().collect())
@@ -128,14 +261,36 @@ pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
             }
         }
     }
+    let mut st = state::load(home)?;
+    if let Some(prev) = st.previous.remove(SHARED) {
+        for name in ["model", "disable_response_storage"] {
+            if let Some(old) = prev.get(name) {
+                if let Some(raw) = old.as_str() {
+                    let mut saved = parse(&format!("{name} ={raw}"))?;
+                    if let Some(item) = saved.remove(name) {
+                        doc[name] = item;
+                    }
+                } else {
+                    doc.remove(name);
+                }
+            }
+        }
+    }
     let new = doc.to_string();
     let bak = fsx::replace_verified(&path, &new, |t| {
         let d = parse(t)?;
         if d.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID) {
-            return Err(Error::Config(tr("断开后 model_provider 仍指向 cloudborne", "model_provider still points to cloudborne after disconnecting").into()));
+            return Err(Error::Config(
+                tr(
+                    "断开后 model_provider 仍指向 cloudborne",
+                    "model_provider still points to cloudborne after disconnecting",
+                )
+                .into(),
+            ));
         }
         Ok(())
     })?;
+    state::save(home, &st)?;
     Ok(bak.into_iter().collect())
 }
 
@@ -186,9 +341,14 @@ mod tests {
         assert!(t.contains("# my settings"));
         assert!(t.contains("[model_providers.keysmith-relay]"));
         assert!(t.contains("image_generation = false"));
-        assert_eq!(parse(&t).unwrap()["model_provider"].as_str(), Some("cloudborne"));
+        assert_eq!(
+            parse(&t).unwrap()["model_provider"].as_str(),
+            Some("cloudborne")
+        );
         // features table must not swallow our provider
-        assert!(parse(&t).unwrap()["features"].get("model_providers").is_none());
+        assert!(parse(&t).unwrap()["features"]
+            .get("model_providers")
+            .is_none());
 
         // reconnect keeps the first recorded previous value
         connect(h.path(), &test_conn()).unwrap();
@@ -206,6 +366,37 @@ mod tests {
         let t = read(&h);
         assert_eq!(t.matches(fsx::BLOCK_BEGIN).count(), 1);
         assert!(t.contains("sk-new") && !t.contains("sk-test-123"));
+    }
+
+    #[test]
+    fn shared_config_and_desktop_auth_roundtrip() {
+        let original =
+            "model = \"other\"\ndisable_response_storage = false\n[features]\na = true\n";
+        let tmp = home_with(Some(original));
+        let h = tmp.path();
+        let auth = r#"{"old":"previous"}"#;
+        fsx::write_atomic(&auth_path(h), auth).unwrap();
+        let mut c = test_conn();
+        c.models = ["gpt-5.4", "gpt-6.3-mini", "gpt-6.3-astra"]
+            .map(String::from)
+            .to_vec();
+        apply(h, ConnectScope::Cli, Some(&c)).unwrap();
+        assert_eq!(fsx::read_or_empty(&auth_path(h)).unwrap(), auth);
+        apply(h, ConnectScope::Desktop, Some(&c)).unwrap();
+        let d = parse(&read(&tmp)).unwrap();
+        assert_eq!(d["model"].as_str(), Some("gpt-6.3-astra"));
+        assert_eq!(d["disable_response_storage"].as_bool(), Some(true));
+        assert_eq!(
+            d["model_providers"][PROVIDER_ID]["http_headers"]["x-openai-actor-authorization"]
+                .as_str(),
+            Some("local-image-extension")
+        );
+        assert_eq!(status(h).unwrap(), (true, true));
+        apply(h, ConnectScope::Cli, None).unwrap();
+        assert_eq!(status(h).unwrap(), (false, true));
+        apply(h, ConnectScope::Desktop, None).unwrap();
+        assert_eq!(read(&tmp), original);
+        assert_eq!(fsx::read_or_empty(&auth_path(h)).unwrap(), auth);
     }
 
     #[test]

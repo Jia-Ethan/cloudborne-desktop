@@ -141,42 +141,104 @@ pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn surfaces(tool: ToolId, home: &Path) -> Result<(bool, bool)> {
+    Ok(match tool {
+        ToolId::Codex => codex::status(home)?,
+        ToolId::Claude => (
+            claude::is_connected(home)?,
+            claude::desktop_connected(home)?,
+        ),
+        ToolId::Antigravity => antigravity::status(home)?,
+        ToolId::Zcode => zcode::status(home)?,
+        ToolId::Grok => (grok::is_connected(home)?, false),
+        ToolId::Pi => (pi::is_connected(home)?, false),
+        ToolId::Dsh => (dsh::is_connected(home)?, false),
+    })
+}
+
 pub fn is_connected(tool: ToolId, home: &Path) -> Result<bool> {
-    match tool {
-        ToolId::Codex => codex::is_connected(home),
-        ToolId::Claude => claude::is_connected(home),
-        ToolId::Antigravity => antigravity::status(home).map(|(cli, desktop)| cli || desktop),
-        ToolId::Zcode => zcode::is_connected(home),
-        ToolId::Grok => grok::is_connected(home),
-        ToolId::Pi => pi::is_connected(home),
-        ToolId::Dsh => dsh::is_connected(home),
-    }
+    surfaces(tool, home).map(|(a, b)| a || b)
 }
 
 pub fn connect(tool: ToolId, home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
-    let _guard = crate::state::lock_config()?;
-    match tool {
-        ToolId::Codex => codex::connect(home, conn),
-        ToolId::Claude => claude::connect(home, conn),
-        ToolId::Antigravity => antigravity::apply(home, ConnectScope::All, Some(conn)),
-        ToolId::Zcode => zcode::connect(home, conn),
-        ToolId::Grok => grok::connect(home, conn),
-        ToolId::Pi => pi::connect(home, conn),
-        ToolId::Dsh => dsh::connect(home, conn),
-    }
+    apply(tool, home, ConnectScope::All, Some(conn))
 }
 
 pub fn disconnect(tool: ToolId, home: &Path) -> Result<Vec<PathBuf>> {
-    let _guard = crate::state::lock_config()?;
+    apply(tool, home, ConnectScope::All, None)
+}
+
+pub fn conflicts(tool: ToolId) -> &'static [&'static str] {
     match tool {
-        ToolId::Codex => codex::disconnect(home),
-        ToolId::Claude => claude::disconnect(home),
-        ToolId::Antigravity => antigravity::apply(home, ConnectScope::All, None),
-        ToolId::Zcode => zcode::disconnect(home),
-        ToolId::Grok => grok::disconnect(home),
-        ToolId::Pi => pi::disconnect(home),
-        ToolId::Dsh => dsh::disconnect(home),
+        ToolId::Claude => &[
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ],
+        ToolId::Codex => &["OPENAI_BASE_URL", "OPENAI_API_KEY"],
+        ToolId::Antigravity => &["GOOGLE_API_KEY"],
+        _ => &[],
     }
+}
+
+pub fn apply(
+    tool: ToolId,
+    home: &Path,
+    scope: ConnectScope,
+    conn: Option<&Connection>,
+) -> Result<Vec<PathBuf>> {
+    let _guard = crate::state::lock_config()?;
+    if scope == ConnectScope::Desktop && !tool.desktop() {
+        return Err(crate::error::Error::Other("CLI only".into()));
+    }
+    let backups = match tool {
+        ToolId::Codex => codex::apply(home, scope, conn)?,
+        ToolId::Claude => {
+            let mut b = vec![];
+            if scope.cli() {
+                b.extend(if let Some(c) = conn {
+                    claude::connect(home, c)?
+                } else {
+                    claude::disconnect(home)?
+                });
+            }
+            if scope.desktop() {
+                b.extend(claude::desktop(home, conn)?);
+            }
+            b
+        }
+        ToolId::Antigravity => antigravity::apply(home, scope, conn)?,
+        ToolId::Zcode => zcode::apply(home, scope, conn)?,
+        ToolId::Grok => {
+            if let Some(c) = conn {
+                grok::connect(home, c)?
+            } else {
+                grok::disconnect(home)?
+            }
+        }
+        ToolId::Pi => {
+            if let Some(c) = conn {
+                pi::connect(home, c)?
+            } else {
+                pi::disconnect(home)?
+            }
+        }
+        ToolId::Dsh => {
+            if let Some(c) = conn {
+                dsh::connect(home, c)?
+            } else {
+                dsh::disconnect(home)?
+            }
+        }
+    };
+    #[cfg(windows)]
+    if matches!(tool, ToolId::Codex | ToolId::Claude)
+        && (conn.is_some() || !is_connected(tool, home)?)
+    {
+        let vars: Vec<_> = conflicts(tool).iter().map(|k| (*k, None)).collect();
+        managed::windows_env(home, &format!("{tool:?}.env"), &vars, conn.is_some())?;
+    }
+    Ok(backups)
 }
 
 #[cfg(test)]

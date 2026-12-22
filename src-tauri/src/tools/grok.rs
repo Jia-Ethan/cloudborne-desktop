@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::DocumentMut;
 
-use super::Connection;
 use super::no_models;
+use super::Connection;
 use crate::error::{Error, Result};
 use crate::lang::tr;
-use crate::fsx;
+use crate::{fsx, state};
 
 pub const PREFIX: &str = "cloudborne/";
 
@@ -49,7 +49,16 @@ fn block(conn: &Connection) -> String {
 }
 
 pub fn is_connected(home: &Path) -> Result<bool> {
-    fsx::has_block(&fsx::read_or_empty(&config_path(home))?)
+    let text = fsx::read_or_empty(&config_path(home))?;
+    let doc = parse(&text)?;
+    let selected = doc
+        .get("models")
+        .and_then(|v| v.get("default"))
+        .and_then(|v| v.as_str());
+    Ok(fsx::has_block(&text)?
+        && selected.is_some_and(|m| {
+            m.starts_with(PREFIX) && doc.get("model").and_then(|t| t.get(m)).is_some()
+        }))
 }
 
 pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
@@ -58,8 +67,35 @@ pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
     }
     let path = config_path(home);
     let original = fsx::read_or_empty(&path)?;
-    parse(&original)?;
-    let new = fsx::append_block(&original, &block(conn))?;
+    let mut doc = parse(&fsx::strip_block(&original)?)?;
+    let mut st = state::load(home)?;
+    let prev = st.previous.entry("grok".into()).or_default();
+    prev.entry("had_models".into())
+        .or_insert_with(|| doc.contains_key("models").into());
+    if !doc.contains_key("models") {
+        doc["models"] = toml_edit::table();
+    }
+    let table = doc["models"]
+        .as_table_like_mut()
+        .ok_or_else(|| Error::Config("Grok models must be a table".into()))?;
+    prev.entry("default".into())
+        .or_insert_with(|| serde_json::json!(table.get("default").map(ToString::to_string)));
+    let best = conn
+        .models
+        .iter()
+        .filter(|m| m.starts_with("grok-"))
+        .max_by_key(|m| {
+            let nums: Vec<u32> = m
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            (!m.contains("mini") && !m.contains("fast"), nums)
+        })
+        .unwrap_or(&conn.models[0]);
+    table.insert("default", toml_edit::value(format!("{PREFIX}{best}")));
+    let new = fsx::append_block(&doc.to_string(), &block(conn))?;
+    parse(&new)?;
+    state::save(home, &st)?;
     let bak = fsx::replace_verified(&path, &new, |t| {
         let doc = parse(t)?;
         let ours = doc
@@ -70,7 +106,13 @@ pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
         if ours == conn.models.len() {
             Ok(())
         } else {
-            Err(Error::Config(tr("写入后校验失败：cloudborne 模型条目数不对", "Check after writing failed: wrong number of cloudborne models").into()))
+            Err(Error::Config(
+                tr(
+                    "写入后校验失败：cloudborne 模型条目数不对",
+                    "Check after writing failed: wrong number of cloudborne models",
+                )
+                .into(),
+            ))
         }
     })?;
     Ok(bak.into_iter().collect())
@@ -82,8 +124,29 @@ pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
     if !fsx::has_block(&original)? {
         return Ok(vec![]);
     }
-    let new = fsx::strip_block(&original)?;
-    let bak = fsx::replace_verified(&path, &new, |t| parse(t).map(|_| ()))?;
+    let mut doc = parse(&fsx::strip_block(&original)?)?;
+    let mut st = state::load(home)?;
+    if let Some(prev) = st.previous.remove("grok") {
+        if let Some(table) = doc.get_mut("models").and_then(|v| v.as_table_like_mut()) {
+            if table
+                .get("default")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.starts_with(PREFIX))
+            {
+                if let Some(raw) = prev.get("default").and_then(|v| v.as_str()) {
+                    let mut saved = parse(&format!("default ={raw}"))?;
+                    table.insert("default", saved.remove("default").unwrap());
+                } else {
+                    table.remove("default");
+                }
+            }
+            if table.is_empty() && prev.get("had_models") == Some(&serde_json::Value::Bool(false)) {
+                doc.remove("models");
+            }
+        }
+    }
+    let bak = fsx::replace_verified(&path, &doc.to_string(), |t| parse(t).map(|_| ()))?;
+    state::save(home, &st)?;
     Ok(bak.into_iter().collect())
 }
 
@@ -124,7 +187,16 @@ base_url = "http://127.0.0.1:1/t/x"
         let h = home_with(USER);
         connect(h.path(), &c).unwrap();
         let t = read(&h);
-        assert!(t.starts_with(USER));
+        let expected = USER.replacen(
+            "default = \"grok-4.6\"",
+            "default = \"cloudborne/grok-4.7\"",
+            1,
+        );
+        assert!(t.starts_with(&expected));
+        assert_eq!(
+            parse(&t).unwrap()["models"]["default"].as_str(),
+            Some("cloudborne/grok-4.7")
+        );
         let doc = parse(&t).unwrap();
         let m = &doc["model"]["cloudborne/grok-4.6"];
         assert_eq!(m["model"].as_str(), Some("grok-4.6"));
@@ -132,7 +204,10 @@ base_url = "http://127.0.0.1:1/t/x"
         assert_eq!(m["api_key"].as_str(), Some("sk-test-123"));
         assert_eq!(m["api_backend"].as_str(), Some("responses"));
         // the user's same-named built-in override is untouched
-        assert_eq!(doc["model"]["grok-4.6"]["base_url"].as_str(), Some("http://127.0.0.1:1/t/x"));
+        assert_eq!(
+            doc["model"]["grok-4.6"]["base_url"].as_str(),
+            Some("http://127.0.0.1:1/t/x")
+        );
         assert!(is_connected(h.path()).unwrap());
 
         disconnect(h.path()).unwrap();
@@ -147,7 +222,12 @@ base_url = "http://127.0.0.1:1/t/x"
         let h = home_with("");
         connect(h.path(), &c).unwrap();
         let doc = parse(&read(&h)).unwrap();
-        let names: Vec<_> = doc["model"].as_table_like().unwrap().iter().map(|(k, _)| k.to_string()).collect();
+        let names: Vec<_> = doc["model"]
+            .as_table_like()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .collect();
         assert_eq!(names, ["cloudborne/grok-4.7"]);
     }
 

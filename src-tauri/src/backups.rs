@@ -91,6 +91,8 @@ fn configs(home: &Path) -> Result<BTreeSet<PathBuf>> {
         tools::pi::settings_path(&home),
         tools::dsh::env_path(&home),
     ]);
+    configs.extend(tools::claude::desktop_paths(&home));
+    configs.insert(tools::codex::auth_path(&home));
     configs.extend(tools::zcode::config_paths(&home));
     let profiles = tools::dsh::dsh_home(&home).join("profiles");
     for profile in entries(&profiles)? {
