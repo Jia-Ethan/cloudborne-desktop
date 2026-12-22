@@ -1,5 +1,5 @@
 import { useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import type { Attachment } from '../agent';
+import type { AgentModels, Attachment } from '../agent';
 import { useI18n } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Icon } from './Icon';
@@ -36,6 +36,9 @@ export function Composer({
   sessionId,
   harnessOverride,
   onHarnessChange,
+  modelsOverride,
+  modelOverride,
+  onModelChange,
 }: {
   agent: Agent;
   continuing: boolean;
@@ -43,9 +46,22 @@ export function Composer({
   sessionId?: string | null;
   harnessOverride?: string;
   onHarnessChange?: (h: string) => void;
+  modelsOverride?: AgentModels | null;
+  modelOverride?: string;
+  onModelChange?: (m: string) => void;
 }) {
   const { t } = useI18n();
   const targetSessionId = sessionId !== undefined ? sessionId : slot === 'split' ? agent.splitId : agent.currentId;
+  const targetSession =
+    slot === 'split'
+      ? agent.splitSession?.id === targetSessionId
+        ? agent.splitSession
+        : null
+      : agent.current?.id === targetSessionId
+        ? agent.current
+        : null;
+  const targetSummary = targetSessionId ? agent.summaries.find((s) => s.id === targetSessionId) ?? null : null;
+
   const currentDraft = slot === 'split' ? agent.getDraftFor(targetSessionId) : agent.draft;
   const updateDraft =
     slot === 'split'
@@ -58,10 +74,19 @@ export function Composer({
   const [harnessMenu, setHarnessMenu] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const running = agent.isRunning(targetSessionId);
-  const canSend = !running && !!agent.model && (draft.trim() !== '' || images.length > 0);
 
-  const activeHarness = harnessOverride ?? agent.harness;
-  const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin);
+  const slotModels = modelsOverride !== undefined ? modelsOverride : slot === 'split' ? agent.splitModels : agent.models;
+  const slotModel = modelOverride !== undefined ? modelOverride : slot === 'split' ? agent.splitModel : agent.model;
+  const selectSlotModel = onModelChange ?? (slot === 'split' ? agent.setSplitModel : agent.setModel);
+
+  const activeHarness =
+    harnessOverride ??
+    targetSession?.harness ??
+    targetSummary?.harness ??
+    (slot === 'split' ? agent.splitHarness : agent.harness);
+
+  const canSend = !running && !!slotModel && (draft.trim() !== '' || images.length > 0);
+  const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin || h.id === activeHarness);
 
   const add = async (files: FileList | File[]) => {
     const read = (await Promise.all([...files].map(readImage))).filter((a): a is Attachment => !!a);
@@ -70,12 +95,21 @@ export function Composer({
 
   const submit = () => {
     if (!canSend) return;
-    void agent.send(draft.trim(), images, {
-      slot,
-      sessionId: targetSessionId,
-      harness: activeHarness,
-    });
+    const promptText = draft.trim();
+    const promptImages = images;
     updateDraft(() => ({ text: '', images: [] }));
+    void agent
+      .send(promptText, promptImages, {
+        slot,
+        sessionId: targetSessionId,
+        harness: activeHarness,
+        model: slotModel,
+      })
+      .then((accepted) => {
+        if (!accepted) {
+          updateDraft((cur) => (cur.text || cur.images.length ? cur : { text: promptText, images: promptImages }));
+        }
+      });
   };
 
   const activeHarnessInfo =
@@ -170,27 +204,34 @@ export function Composer({
           {harnessMenu && availableHarnesses.length > 1 && (
             <div className="menu model-menu" role="menu">
               <div className="menu-label">{t('wb.harnessLabel')}</div>
-              {availableHarnesses.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    if (onHarnessChange) onHarnessChange(h.id);
-                    else agent.setHarness(h.id);
-                    setHarnessMenu(false);
-                  }}
-                >
-                  <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-                  <span className="flex-1">{h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}</span>
-                  {h.id === activeHarness && <Icon name="check" className="size-3.5" />}
-                </button>
-              ))}
+              {availableHarnesses
+                .filter((h) => h.installed || h.builtin)
+                .map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      if (onHarnessChange) onHarnessChange(h.id);
+                      else agent.setSessionHarness(targetSessionId, slot, h.id);
+                      setHarnessMenu(false);
+                    }}
+                  >
+                    <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                    <span className="flex-1">{h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}</span>
+                    {h.id === activeHarness && <Icon name="check" className="size-3.5" />}
+                  </button>
+                ))}
             </div>
           )}
         </div>
 
-        <ModelMenu agent={agent} />
+        <ModelMenu
+          agent={agent}
+          modelsOverride={slotModels}
+          modelOverride={slotModel}
+          onModelChange={selectSlotModel}
+        />
 
         {running ? (
           <button
@@ -211,7 +252,7 @@ export function Composer({
             disabled={!canSend}
             onClick={submit}
           >
-            <Icon name="arrowUp" className="size-[18px]" />
+            <Icon name="arrowUp" className="size-4" />
           </button>
         )}
       </div>

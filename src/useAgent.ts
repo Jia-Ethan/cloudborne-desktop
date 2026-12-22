@@ -14,7 +14,9 @@ import {
 import { errorCode, errorText } from './api';
 
 const MODEL_KEY = 'cloudborne.agent.model';
+const SPLIT_MODEL_KEY = 'cloudborne.agent.splitModel';
 const HARNESS_KEY = 'cloudborne.agent.harness';
+const SPLIT_HARNESS_KEY = 'cloudborne.agent.splitHarness';
 const WORKDIR_KEY = 'cloudborne.agent.workdir';
 const EFFORT_KEY = 'cloudborne.agent.effort';
 const NEW_TASK = '';
@@ -48,13 +50,44 @@ function stationOf(accountKey: string | number | null): string {
   return 'cn';
 }
 
-function pickPreferredDefaultModel(m: AgentModels): string {
+export function pickPreferredDefaultModel(m: AgentModels, preferred?: string | null): string {
+  if (preferred && m.models.includes(preferred)) return preferred;
   if (m.default && m.models.includes(m.default)) return m.default;
   const ds = m.models.find((id) => id.toLowerCase().startsWith('deepseek') && !id.includes('lite'));
   if (ds) return ds;
   const anyDs = m.models.find((id) => id.toLowerCase().startsWith('deepseek'));
   if (anyDs) return anyDs;
   return m.models[0] ?? '';
+}
+
+/** Resolves effective harness & workdir for continuing vs creating a session (preserves legacy null workdir). */
+export function resolveTurnRouting(opts: {
+  existingSession: Pick<Session, 'harness' | 'workdir'> | null;
+  defaultHarness: string;
+  defaultWorkdir: string | null;
+  overrides?: { harness?: string; workdir?: string | null };
+}): { effectiveHarness: string; effectiveWorkdir: string | null } {
+  const { existingSession, defaultHarness, defaultWorkdir, overrides } = opts;
+  const effectiveHarness = overrides?.harness ?? existingSession?.harness ?? defaultHarness;
+  const effectiveWorkdir =
+    overrides?.workdir !== undefined
+      ? overrides.workdir
+      : existingSession
+        ? (existingSession.workdir ?? null)
+        : defaultWorkdir;
+  return { effectiveHarness, effectiveWorkdir };
+}
+
+/** Merges refreshed disk session without wiping local failed turns that failed before disk persistence. */
+export function mergeRefreshedSession(local: Session | undefined, fresh: Session): Session {
+  if (!local) return fresh;
+  if (fresh.turns.length < local.turns.length) {
+    return {
+      ...fresh,
+      turns: local.turns,
+    };
+  }
+  return fresh;
 }
 
 export interface PendingAgentStepUp {
@@ -67,6 +100,7 @@ export interface PendingAgentStepUp {
   workdir: string | null;
   useWorktree: boolean;
   accountKey: string | number | null;
+  slot: 'primary' | 'split';
 }
 
 export function useAgent(lang: string, accountKey: string | number | null) {
@@ -79,12 +113,23 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>(FALLBACK_HARNESSES);
   const [harness, setHarnessState] = useState<string>(() => localStorage.getItem(`${HARNESS_KEY}.${st}`) || 'builtin');
+  const [splitHarness, setSplitHarnessState] = useState<string>(
+    () => localStorage.getItem(`${SPLIT_HARNESS_KEY}.${st}`) || localStorage.getItem(`${HARNESS_KEY}.${st}`) || 'builtin',
+  );
   const [workdir, setWorkdirState] = useState<string | null>(() => localStorage.getItem(`${WORKDIR_KEY}.${st}`) || null);
   const [useWorktree, setUseWorktree] = useState(false);
+  const [pendingWorktrees, setPendingWorktrees] = useState<ReadonlySet<string>>(new Set());
 
   const [models, setModels] = useState<AgentModels | null>(null);
   const [modelsError, setModelsError] = useState('');
   const [model, setModelState] = useState(() => localStorage.getItem(`${MODEL_KEY}.${st}`) ?? localStorage.getItem(MODEL_KEY) ?? '');
+
+  const [splitModels, setSplitModels] = useState<AgentModels | null>(null);
+  const [splitModelsError, setSplitModelsError] = useState('');
+  const [splitModel, setSplitModelState] = useState(
+    () => localStorage.getItem(`${SPLIT_MODEL_KEY}.${st}`) ?? localStorage.getItem(`${MODEL_KEY}.${st}`) ?? '',
+  );
+
   const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) as Effort) || 'medium');
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [pendingStepUp, setPendingStepUp] = useState<PendingAgentStepUp | null>(null);
@@ -94,6 +139,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const viewing = useRef<string | null>(null);
   const summariesRef = useRef(summaries);
   summariesRef.current = summaries;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const harnessRef = useRef(harness);
+  harnessRef.current = harness;
+  const splitHarnessRef = useRef(splitHarness);
+  splitHarnessRef.current = splitHarness;
   const accountKeyRef = useRef(accountKey);
   accountKeyRef.current = accountKey;
 
@@ -105,6 +156,16 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       return next;
     });
 
+  const setWorktreePendingFlag = useCallback((id: string, pending: boolean) => {
+    setPendingWorktrees((prev) => {
+      if (pending === prev.has(id)) return prev;
+      const next = new Set(prev);
+      if (pending) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
   /** The task on screen right now (null when the task page is not showing). */
   const setViewing = useCallback((id: string | null) => {
     viewing.current = id;
@@ -113,9 +174,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const genRef = useRef(0);
   const modelReqRef = useRef(0);
+  const splitModelReqRef = useRef(0);
 
   const reloadModels = useCallback(
-    (forHarness: string, stationKey: string) => {
+    (forHarness: string, stationKey: string, preferredModel?: string | null) => {
       const reqId = ++modelReqRef.current;
       setModelsError('');
       agentApi
@@ -123,8 +185,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         .then((m) => {
           if (reqId !== modelReqRef.current) return;
           setModels(m);
-          const saved = localStorage.getItem(`${MODEL_KEY}.${stationKey}`) ?? '';
+          const saved = localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ?? localStorage.getItem(`${MODEL_KEY}.${stationKey}`) ?? '';
           setModelState((cur) => {
+            if (preferredModel && m.models.includes(preferredModel)) return preferredModel;
             if (saved && m.models.includes(saved)) return saved;
             if (cur && m.models.includes(cur)) return cur;
             return pickPreferredDefaultModel(m);
@@ -137,10 +200,38 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [],
   );
 
+  const reloadSplitModels = useCallback(
+    (forHarness: string, stationKey: string, preferredModel?: string | null) => {
+      const reqId = ++splitModelReqRef.current;
+      setSplitModelsError('');
+      agentApi
+        .models(forHarness)
+        .then((m) => {
+          if (reqId !== splitModelReqRef.current) return;
+          setSplitModels(m);
+          const saved =
+            localStorage.getItem(`${SPLIT_MODEL_KEY}.${stationKey}.${forHarness}`) ??
+            localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ??
+            '';
+          setSplitModelState((cur) => {
+            if (preferredModel && m.models.includes(preferredModel)) return preferredModel;
+            if (saved && m.models.includes(saved)) return saved;
+            if (cur && m.models.includes(cur)) return cur;
+            return pickPreferredDefaultModel(m);
+          });
+        })
+        .catch((e) => {
+          if (reqId === splitModelReqRef.current) setSplitModelsError(errorText(e, ''));
+        });
+    },
+    [],
+  );
+
   useEffect(() => {
     const gen = ++genRef.current;
     const nextStation = stationOf(accountKey);
     const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${nextStation}`) || 'builtin';
+    const savedSplitHarness = localStorage.getItem(`${SPLIT_HARNESS_KEY}.${nextStation}`) || savedHarness;
     const savedWorkdir = localStorage.getItem(`${WORKDIR_KEY}.${nextStation}`) || null;
 
     setSummaries([]);
@@ -149,11 +240,15 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setSplitId(null);
     setSplitOpen(false);
     setUnread(new Set());
+    setPendingWorktrees(new Set());
     setModels(null);
     setModelsError('');
+    setSplitModels(null);
+    setSplitModelsError('');
     setDrafts({});
     setPendingStepUp(null);
     setHarnessState(savedHarness);
+    setSplitHarnessState(savedSplitHarness);
     setWorkdirState(savedWorkdir);
     setUseWorktree(false);
 
@@ -167,6 +262,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         const valid = list.find((h) => h.id === savedHarness && (h.installed || h.builtin));
         if (!valid) {
           setHarnessState('builtin');
+          reloadModels('builtin', nextStation);
+        }
+        const validSplit = list.find((h) => h.id === savedSplitHarness && (h.installed || h.builtin));
+        if (!validSplit) {
+          setSplitHarnessState('builtin');
+          reloadSplitModels('builtin', nextStation);
         }
       })
       .catch(() => {});
@@ -179,17 +280,28 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       .catch(() => {});
 
     reloadModels(savedHarness, nextStation);
-  }, [accountKey, reloadModels]);
+    reloadSplitModels(savedSplitHarness, nextStation);
+  }, [accountKey, reloadModels, reloadSplitModels]);
 
   const setModel = useCallback(
     (m: string) => {
       const sKey = stationOf(accountKeyRef.current);
+      const hKey = harnessRef.current;
+      localStorage.setItem(`${MODEL_KEY}.${sKey}.${hKey}`, m);
       localStorage.setItem(`${MODEL_KEY}.${sKey}`, m);
       localStorage.setItem(MODEL_KEY, m);
       setModelState(m);
     },
     [],
   );
+
+  const setSplitModel = useCallback((m: string) => {
+    const sKey = stationOf(accountKeyRef.current);
+    const hKey = splitHarnessRef.current;
+    localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}`, m);
+    localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}`, m);
+    setSplitModelState(m);
+  }, []);
 
   const setEffort = useCallback((e: Effort) => {
     localStorage.setItem(EFFORT_KEY, e);
@@ -206,6 +318,28 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [reloadModels],
   );
 
+  const setSplitHarness = useCallback(
+    (next: string) => {
+      const sKey = stationOf(accountKeyRef.current);
+      localStorage.setItem(`${SPLIT_HARNESS_KEY}.${sKey}`, next);
+      setSplitHarnessState(next);
+      reloadSplitModels(next, sKey);
+    },
+    [reloadSplitModels],
+  );
+
+  const setSessionHarness = useCallback(
+    (sessionId: string | null, slot: 'primary' | 'split', next: string) => {
+      if (slot === 'split') setSplitHarness(next);
+      else setHarness(next);
+      if (sessionId) {
+        setOpen((o) => (o[sessionId] ? { ...o, [sessionId]: { ...o[sessionId], harness: next } } : o));
+        setSummaries((list) => list.map((x) => (x.id === sessionId ? { ...x, harness: next } : x)));
+      }
+    },
+    [setHarness, setSplitHarness],
+  );
+
   const setWorkdir = useCallback((dir: string | null) => {
     const sKey = stationOf(accountKeyRef.current);
     if (dir) localStorage.setItem(`${WORKDIR_KEY}.${sKey}`, dir);
@@ -213,37 +347,56 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setWorkdirState(dir);
   }, []);
 
-  const loadSessionIfNeeded = useCallback(
-    async (id: string) => {
-      if (!open[id]) {
-        const s = await agentApi.session(id).catch(() => null);
-        if (s) setOpen((o) => ({ ...o, [id]: o[id] ?? s }));
-        return s;
-      }
-      return open[id];
-    },
-    [open],
-  );
+  const setSessionWorkdir = useCallback((sessionId: string, dir: string | null) => {
+    setOpen((o) => (o[sessionId] ? { ...o, [sessionId]: { ...o[sessionId], workdir: dir } } : o));
+    setSummaries((list) => list.map((x) => (x.id === sessionId ? { ...x, workdir: dir } : x)));
+  }, []);
+
+  const loadSessionIfNeeded = useCallback(async (id: string) => {
+    const cached = openRef.current[id];
+    if (cached) return cached;
+    const s = await agentApi.session(id).catch(() => null);
+    if (s) setOpen((o) => ({ ...o, [id]: o[id] ?? s }));
+    return s;
+  }, []);
 
   const select = useCallback(
     async (id: string | null) => {
       setCurrentId(id);
+      const sKey = stationOf(accountKeyRef.current);
       if (id) {
         const s = await loadSessionIfNeeded(id);
-        if (s?.workdir) setWorkdirState(s.workdir);
-        if (s?.harness) setHarnessState(s.harness);
+        const nextHarness = s?.harness ?? summariesRef.current.find((x) => x.id === id)?.harness ?? null;
+        if (nextHarness) {
+          setHarnessState(nextHarness);
+          reloadModels(nextHarness, sKey, s?.model ?? null);
+        }
+      } else {
+        const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${sKey}`) || 'builtin';
+        if (savedHarness !== harnessRef.current) {
+          setHarnessState(savedHarness);
+          reloadModels(savedHarness, sKey);
+        }
       }
     },
-    [loadSessionIfNeeded],
+    [loadSessionIfNeeded, reloadModels],
   );
 
   const selectSplit = useCallback(
     async (id: string | null) => {
       setSplitId(id);
       setSplitOpen(true);
-      if (id) await loadSessionIfNeeded(id);
+      const sKey = stationOf(accountKeyRef.current);
+      if (id) {
+        const s = await loadSessionIfNeeded(id);
+        const nextHarness = s?.harness ?? summariesRef.current.find((x) => x.id === id)?.harness ?? null;
+        if (nextHarness) {
+          setSplitHarnessState(nextHarness);
+          reloadSplitModels(nextHarness, sKey, s?.model ?? null);
+        }
+      }
     },
-    [loadSessionIfNeeded],
+    [loadSessionIfNeeded, reloadSplitModels],
   );
 
   const draftKey = currentId ?? NEW_TASK;
@@ -296,9 +449,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       wantWorktree: boolean,
       existingTurn: boolean,
       targetSlot: 'primary' | 'split' = 'primary',
-    ) => {
+    ): Promise<boolean> => {
+      if (running.current.has(id)) return false;
       const scope = accountKeyRef.current;
       const now = Math.floor(Date.now() / 1000);
+      if (wantWorktree) {
+        setWorktreePendingFlag(id, true);
+      }
       if (!existingTurn) {
         const turn: Turn = { prompt, images: images.map((a) => a.data), items: [], status: 'running' };
         setOpen((o) => {
@@ -316,7 +473,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             [id]: {
               ...s,
               updated_at: now,
-              workdir: s.workdir ?? targetWorkdir,
+              workdir: s.workdir !== undefined ? s.workdir : targetWorkdir,
               harness: useHarness,
               model: useModel,
               turns: [...s.turns, turn],
@@ -331,7 +488,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               id,
               title: prev?.title ?? titleOf(prompt),
               updated_at: now,
-              workdir: prev?.workdir ?? targetWorkdir,
+              workdir: prev ? prev.workdir : targetWorkdir,
               harness: useHarness,
               model: useModel,
             },
@@ -345,14 +502,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       bump((n) => n + 1);
       const finish = () => {
         running.current.delete(id);
+        setWorktreePendingFlag(id, false);
         if (viewing.current !== id) setUnread((u) => new Set(u).add(id));
         bump((n) => n + 1);
-        // Refresh session metadata (e.g. newly created worktree_branch & workdir)
         agentApi
           .session(id)
           .then((fresh) => {
             if (accountKeyRef.current !== scope || !fresh) return;
-            setOpen((o) => ({ ...o, [id]: fresh }));
+            setOpen((o) => ({ ...o, [id]: mergeRefreshedSession(o[id], fresh) }));
             setSummaries((list) =>
               list.map((x) =>
                 x.id === id
@@ -386,18 +543,54 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           },
           (e) => {
             if (accountKeyRef.current !== scope) return;
+            if (e.type === 'session') {
+              setWorktreePendingFlag(id, false);
+              setOpen((o) => {
+                const s = o[id];
+                if (!s) return o;
+                return {
+                  ...o,
+                  [id]: {
+                    ...s,
+                    workdir: e.workdir !== undefined ? e.workdir : s.workdir,
+                    base_workdir: e.base_workdir !== undefined ? e.base_workdir : s.base_workdir,
+                    worktree_branch: e.worktree_branch !== undefined ? e.worktree_branch : s.worktree_branch,
+                    harness: e.harness ?? s.harness,
+                    model: e.model ?? s.model,
+                  },
+                };
+              });
+              setSummaries((list) =>
+                list.map((x) =>
+                  x.id === id
+                    ? {
+                        ...x,
+                        workdir: e.workdir !== undefined ? e.workdir : x.workdir,
+                        base_workdir: e.base_workdir !== undefined ? e.base_workdir : x.base_workdir,
+                        worktree_branch: e.worktree_branch !== undefined ? e.worktree_branch : x.worktree_branch,
+                        harness: e.harness ?? x.harness,
+                        model: e.model ?? x.model,
+                      }
+                    : x,
+                ),
+              );
+              return;
+            }
             patchLast(id, (t) => applyEvent(t, e));
             if (e.type === 'done' || e.type === 'stopped' || e.type === 'failed') finish();
           },
         );
+        return true;
       } catch (e) {
         if (accountKeyRef.current !== scope) {
           running.current.delete(id);
-          return;
+          setWorktreePendingFlag(id, false);
+          return true;
         }
         const code = errorCode(e);
         if (code === 'STEP_UP_REQUIRED') {
           running.current.delete(id);
+          setWorktreePendingFlag(id, false);
           bump((n) => n + 1);
           setPendingStepUp({
             sessionId: id,
@@ -409,32 +602,55 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             workdir: targetWorkdir,
             useWorktree: wantWorktree,
             accountKey: scope,
+            slot: targetSlot,
           });
-          return;
+          return true;
         }
         const kind = code === 'STEP_UP_TOTP_NOT_ENABLED' ? 'auth' : 'other';
         patchLast(id, (t) => applyEvent(t, { type: 'failed', kind, message: errorText(e, '') }));
         finish();
+        return true;
       }
     },
-    [lang, update],
+    [lang, update, setWorktreePendingFlag],
   );
 
   const send = useCallback(
     async (
       prompt: string,
       images: Attachment[],
-      overrides?: { harness?: string; model?: string; workdir?: string | null; useWorktree?: boolean; slot?: 'primary' | 'split'; sessionId?: string | null },
-    ) => {
+      overrides?: {
+        harness?: string;
+        model?: string;
+        workdir?: string | null;
+        useWorktree?: boolean;
+        slot?: 'primary' | 'split';
+        sessionId?: string | null;
+      },
+    ): Promise<boolean> => {
       const slot = overrides?.slot ?? 'primary';
       const baseId = overrides?.sessionId !== undefined ? overrides.sessionId : slot === 'split' ? splitId : currentId;
+      if (baseId && running.current.has(baseId)) return false;
+
+      if (baseId && !openRef.current[baseId]) {
+        await loadSessionIfNeeded(baseId);
+      }
+
       const id = baseId ?? crypto.randomUUID();
-      const existingSession = baseId ? open[baseId] : null;
-      const effectiveWorkdir = overrides?.workdir !== undefined ? overrides.workdir : (existingSession?.workdir ?? workdir);
-      const effectiveHarness = overrides?.harness ?? existingSession?.harness ?? harness;
-      const effectiveModel = overrides?.model ?? model;
-      const effectiveWorktree = !baseId && (overrides?.useWorktree ?? useWorktree);
-      await dispatchSend(
+      const existingSession = baseId
+        ? (openRef.current[baseId] ?? summariesRef.current.find((x) => x.id === baseId) ?? null)
+        : null;
+      const slotHarness = slot === 'split' ? splitHarness : harness;
+      const slotModel = slot === 'split' ? splitModel : model;
+      const { effectiveHarness, effectiveWorkdir } = resolveTurnRouting({
+        existingSession,
+        defaultHarness: slotHarness,
+        defaultWorkdir: workdir,
+        overrides,
+      });
+      const effectiveModel = overrides?.model ?? slotModel;
+      const effectiveWorktree = !baseId && Boolean(effectiveWorkdir) && (overrides?.useWorktree ?? useWorktree);
+      const accepted = await dispatchSend(
         id,
         prompt,
         images,
@@ -446,9 +662,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         false,
         slot,
       );
-      if (effectiveWorktree) setUseWorktree(false);
+      if (accepted && effectiveWorktree) setUseWorktree(false);
+      return accepted;
     },
-    [currentId, splitId, open, dispatchSend, model, effort, harness, workdir, useWorktree],
+    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree],
   );
 
   const retryStepUp = useCallback(async () => {
@@ -465,6 +682,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       req.workdir,
       req.useWorktree,
       true,
+      req.slot,
     );
   }, [pendingStepUp, dispatchSend]);
 
@@ -509,11 +727,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       setSummaries((l) => l.filter((x) => x.id !== id));
       setOpen(({ [id]: _, ...rest }) => rest);
       setDrafts(({ [id]: _, ...rest }) => rest);
+      setWorktreePendingFlag(id, false);
       markRead(id);
       if (currentId === id) setCurrentId(null);
       if (splitId === id) setSplitId(null);
     },
-    [currentId, splitId],
+    [currentId, splitId, setWorktreePendingFlag],
   );
 
   const reloadModelsNow = useCallback(() => {
@@ -530,6 +749,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setSplitOpen,
     selectSplit,
     isRunning: (id: string | null) => !!id && running.current.has(id),
+    isWorktreePending: (id: string | null) => !!id && pendingWorktrees.has(id),
     isUnread: (id: string) => unread.has(id),
     setViewing,
     update,
@@ -540,16 +760,24 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     harnesses,
     harness,
     setHarness,
+    splitHarness,
+    setSplitHarness,
+    setSessionHarness,
     workdir,
     setWorkdir,
+    setSessionWorkdir,
     useWorktree,
     setUseWorktree,
     models,
     modelsError,
     reloadModels: reloadModelsNow,
     model,
-    effort,
     setModel,
+    splitModels,
+    splitModelsError,
+    splitModel,
+    setSplitModel,
+    effort,
     setEffort,
     select,
     send,

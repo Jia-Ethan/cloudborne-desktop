@@ -34,21 +34,30 @@ export function WorkbenchView({
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
-  const [splitHarness, setSplitHarness] = useState<string>(agent.harness);
 
-  const effectiveWorkdir = session?.workdir ?? agent.workdir;
+  // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
+  const effectiveWorkdir = session ? (session.workdir ?? null) : agent.workdir;
   const primaryRunning = agent.isRunning(agent.currentId);
+  const worktreePending = agent.isWorktreePending(agent.currentId);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  // Refresh Git diff automatically whenever a turn finishes.
+  // Refresh Git diff automatically whenever a turn finishes or worktree resolves.
   useEffect(() => {
     if (!primaryRunning) setRefreshTick((n) => n + 1);
-  }, [primaryRunning, session?.turns.length]);
+  }, [primaryRunning, session?.turns.length, effectiveWorkdir]);
 
   async function pickFolder() {
+    if (primaryRunning) return;
     const chosen = await api.workbenchPickFolder().catch(() => null);
-    if (chosen) {
-      agent.setWorkdir(chosen);
+    if (!chosen) return;
+    agent.setWorkdir(chosen);
+    if (session) {
+      if (session.turns.length === 0) {
+        agent.setSessionWorkdir(session.id, chosen);
+      } else if (session.workdir !== chosen) {
+        // Start a clean task in the newly selected project folder while keeping the prior session intact.
+        void agent.select(null);
+      }
     }
   }
 
@@ -73,6 +82,7 @@ export function WorkbenchView({
           <button
             type="button"
             className="cb-wb-folder-btn"
+            disabled={primaryRunning}
             title={effectiveWorkdir ?? t('wb.noFolder')}
             onClick={() => void pickFolder()}
           >
@@ -82,8 +92,13 @@ export function WorkbenchView({
             </span>
           </button>
 
-          {/* Worktree Isolation Toggle (new session) or Active Worktree Badge */}
-          {session?.worktree_branch ? (
+          {/* Worktree Isolation Toggle (new session) or Active/Preparing Worktree Badge */}
+          {worktreePending ? (
+            <span className="cb-wb-chip is-active">
+              <Icon name="gitBranch" className="size-3 animate-pulse" />
+              {t('wb.worktreePreparing')}
+            </span>
+          ) : session?.worktree_branch ? (
             <span className="cb-wb-chip is-active" title={session.workdir ?? undefined}>
               <Icon name="gitBranch" className="size-3" />
               {t('wb.worktreeActive', { branch: session.worktree_branch })}
@@ -229,14 +244,7 @@ export function WorkbenchView({
                         ))}
                     </div>
                   )}
-                  <Composer
-                    agent={agent}
-                    continuing={false}
-                    slot="split"
-                    sessionId={null}
-                    harnessOverride={splitHarness}
-                    onHarnessChange={setSplitHarness}
-                  />
+                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} />
                 </div>
               </div>
             ) : (
@@ -257,14 +265,7 @@ export function WorkbenchView({
                   onAnswer={(req, ans) => agent.answer(req, ans, splitSession.id)}
                 />
                 <div className="composer-dock">
-                  <Composer
-                    agent={agent}
-                    continuing
-                    slot="split"
-                    sessionId={splitSession.id}
-                    harnessOverride={splitSession.harness ?? splitHarness}
-                    onHarnessChange={setSplitHarness}
-                  />
+                  <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} />
                 </div>
               </div>
             )}
@@ -274,13 +275,13 @@ export function WorkbenchView({
         {/* COLLAPSIBLE RIGHT INSPECTOR DRAWER (Diff + Files + Terminal) */}
         {inspectorOpen && (
           <InspectorDrawer
-            workdir={effectiveWorkdir}
+            workdir={worktreePending ? null : effectiveWorkdir}
+            worktreePending={worktreePending}
+            agentBusy={primaryRunning}
             tab={inspectorTab}
             onTabChange={setInspectorTab}
             onClose={() => setInspectorOpen(false)}
-            onSendReviewToAgent={(reviewPrompt) => {
-              void agent.send(reviewPrompt, [], { slot: 'primary' });
-            }}
+            onSendReviewToAgent={(reviewPrompt) => agent.send(reviewPrompt, [], { slot: 'primary' })}
             onMentionFile={(relPath) => {
               agent.setDraft((d) => ({
                 ...d,

@@ -400,12 +400,13 @@ export function ToolCard({
             <button
               className="btn btn-primary h-8 px-3 text-xs"
               onClick={() =>
-                void run(
-                  async () => (
-                    await api.disconnect(tool.id, true, hasDualSurface ? scope : 'all'),
-                    t('toast.disconnectedDeleted', { tool: tool.name })
-                  ),
-                )
+                void run(async () => {
+                  const res = await api.disconnect(tool.id, true, hasDualSurface ? scope : 'all');
+                  const keyDeleted = Array.isArray(res) ? true : Boolean(res?.key_deleted);
+                  return keyDeleted
+                    ? t('toast.disconnectedDeleted', { tool: tool.name })
+                    : t('hub.disconnectedKeyRetained', { tool: tool.name });
+                })
               }
             >
               {t('tool.disconnectAndDelete')}

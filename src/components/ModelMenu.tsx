@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import type { AgentModels } from '../agent';
 import { EFFORTS } from '../agent';
 import { vendorOf } from '../brands';
 import { useI18n } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Icon } from './Icon';
 import { Logo } from './Logo';
+import { useEffect, useRef, useState } from 'react';
 
 /** Human-friendly display label for any relay model id (DeepSeek, Claude, GPT, Gemini, Grok, etc.). */
 export function modelName(id: string): string {
@@ -21,11 +22,24 @@ export function modelName(id: string): string {
     .join(' ');
 }
 
-export function ModelMenu({ agent }: { agent: Agent }) {
+export function ModelMenu({
+  agent,
+  modelsOverride,
+  modelOverride,
+  onModelChange,
+}: {
+  agent: Agent;
+  modelsOverride?: AgentModels | null;
+  modelOverride?: string;
+  onModelChange?: (m: string) => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
-  const { models, model, effort } = agent;
+  const models = modelsOverride !== undefined ? modelsOverride : agent.models;
+  const model = modelOverride !== undefined ? modelOverride : agent.model;
+  const selectModel = onModelChange ?? agent.setModel;
+  const { effort } = agent;
   const activeVendor = vendorOf(model);
 
   useEffect(() => {
@@ -97,7 +111,7 @@ export function ModelMenu({ agent }: { agent: Agent }) {
                   role="menuitemradio"
                   aria-checked={m === model}
                   onClick={() => {
-                    agent.setModel(m);
+                    selectModel(m);
                     setOpen(false);
                   }}
                 >
