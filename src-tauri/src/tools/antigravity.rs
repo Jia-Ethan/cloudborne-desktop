@@ -80,30 +80,62 @@ fn shell(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
-    use std::process::Command;
+fn set_launch_var(name: &str, value: Option<&str>) -> Result<()> {
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    if let Some(v) = value {
+        cmd.args(["setenv", name, v]);
+    } else {
+        cmd.args(["unsetenv", name]);
+    }
+    let out = cmd.output().map_err(|e| Error::Other(e.to_string()))?;
+    if !out.status.success() {
+        return Err(Error::Other(format!("launchctl failed for {name}")));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launch(
+    home: &Path,
+    conn: Option<&Connection>,
+    undo: &mut managed::EnvironmentUndo,
+) -> Result<Vec<PathBuf>> {
     if managed::sandbox() {
         return Ok(vec![]);
     }
     let mut st = state::load(home)?;
     let id = "antigravity.launch";
-    let names = [BASE, KEY, CONFLICT];
-    if conn.is_some() && !st.previous.contains_key(id) {
-        for name in names {
-            let out = Command::new("/bin/launchctl")
-                .args(["getenv", name])
-                .output()
-                .map_err(|e| Error::Other(e.to_string()))?;
-            let value = out.status.success().then(|| {
-                String::from_utf8_lossy(&out.stdout)
-                    .trim_end_matches('\n')
-                    .to_string()
-            });
+    if conn.is_none() && !st.previous.contains_key(id) {
+        return Ok(vec![]);
+    }
+    let mut originals = Vec::new();
+    for name in [BASE, KEY, CONFLICT] {
+        let out = std::process::Command::new("/bin/launchctl")
+            .args(["getenv", name])
+            .output()
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let value = match out.status.code() {
+            Some(0) => {
+                let mut text = String::from_utf8(out.stdout)
+                    .map_err(|_| Error::Config(format!("Invalid environment value for {name}")))?;
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                Some(text)
+            }
+            Some(1) if out.stderr.is_empty() => None,
+            _ => return Err(Error::Other(format!("launchctl getenv failed for {name}"))),
+        };
+        if conn.is_some() {
             st.previous
                 .entry(id.into())
                 .or_default()
-                .insert(name.into(), json!(value));
+                .entry(name.into())
+                .or_insert_with(|| json!(value));
         }
+        originals.push((name, value));
+    }
+    if conn.is_some() {
         state::save(home, &st)?;
     }
     let Some(prev) = st.previous.get(id) else {
@@ -117,29 +149,22 @@ fn launch(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
 <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{script}</string></array>
 <key>RunAtLoad</key><true/></dict></plist>"#)
     });
+    undo.track_file(plist_path(home))?;
     let backups = managed::file(
         home,
         "antigravity.plist",
         &plist_path(home),
         plist.as_deref(),
     )?;
-    for name in names {
+    for (name, old) in originals {
         let value = match conn {
             Some(c) if name == BASE => Some(c.origin.trim_end_matches('/')),
             Some(c) if name == KEY => Some(c.api_key.as_str()),
             Some(_) => None,
             None => prev.get(name).and_then(|v| v.as_str()),
         };
-        let mut cmd = Command::new("/bin/launchctl");
-        if let Some(v) = value {
-            cmd.args(["setenv", name, v]);
-        } else {
-            cmd.args(["unsetenv", name]);
-        }
-        let out = cmd.output().map_err(|e| Error::Other(e.to_string()))?;
-        if !out.status.success() {
-            return Err(Error::Other(format!("launchctl failed for {name}")));
-        }
+        set_launch_var(name, value)?;
+        undo.push(move || set_launch_var(name, old.as_deref()));
     }
     if conn.is_none() {
         let mut st = state::load(home)?;
@@ -210,6 +235,7 @@ pub(super) fn files(
 
 pub(super) fn environment(
     home: &Path,
+    undo: &mut managed::EnvironmentUndo,
     scope: ConnectScope,
     conn: Option<&Connection>,
 ) -> Result<Vec<PathBuf>> {
@@ -219,7 +245,7 @@ pub(super) fn environment(
     let mut backups = backups;
     if scope.desktop() {
         #[cfg(target_os = "macos")]
-        backups.extend(launch(home, conn)?);
+        backups.extend(launch(home, conn, undo)?);
         #[cfg(not(any(target_os = "macos", windows)))]
         if !managed::sandbox() {
             let path = home.join(".config/environment.d/90-cloudborne-antigravity.conf");
@@ -230,6 +256,7 @@ pub(super) fn environment(
                     quote(&c.api_key)
                 )
             });
+            undo.track_file(path.clone())?;
             backups.extend(managed::file(
                 home,
                 "antigravity.linux",
@@ -252,6 +279,7 @@ pub(super) fn environment(
             managed::windows_env(
                 home,
                 "antigravity.env",
+                undo,
                 &[
                     (BASE, conn.map(|c| c.origin.trim_end_matches('/'))),
                     (KEY, conn.map(|c| c.api_key.as_str())),

@@ -1,5 +1,6 @@
 //! A failed probe must undo this attempt, including a key rotation. A normal
 //! disconnect instead restores the state before the *first* connection.
+use super::managed::EnvironmentUndo;
 use super::{antigravity, claude, codex, dsh, grok, pi, zcode, ConnectScope, Connection, ToolId};
 use crate::{
     error::{Error, Result},
@@ -15,6 +16,37 @@ struct Edit {
     path: PathBuf,
     original: Option<String>,
     installed: Option<[u8; 32]>,
+}
+
+impl Edit {
+    fn check(&self, current: &Option<String>) -> Result<()> {
+        if fingerprint(current) != self.installed {
+            return Err(Error::Config(format!(
+                "{} changed during verification. Retry to preserve the edit.",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn restore(&self, verified_write: bool) -> Result<()> {
+        let current = read(&self.path)?;
+        if current == self.original {
+            return Ok(());
+        }
+        if verified_write {
+            self.check(&current)?;
+        }
+        match &self.original {
+            Some(original) => fsx::write_atomic_checked(&self.path, original, || {
+                if verified_write {
+                    self.check(&read(&self.path)?)?;
+                }
+                Ok(())
+            }),
+            None => fs::remove_file(&self.path).map_err(|e| Error::io(&self.path, e)),
+        }
+    }
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -123,38 +155,29 @@ impl<'a> Pending<'a> {
         Ok(pending)
     }
 
-    fn check(&self) -> Result<()> {
-        for edit in &self.edits {
-            if fingerprint(&read(&edit.path)?) != edit.installed {
-                return Err(Error::Config(format!(
-                    "{} changed during verification. Retry to preserve the edit.",
-                    edit.path.display()
-                )));
-            }
-        }
-        Ok(())
-    }
-
     fn restore(&self, verified_write: bool) -> Result<()> {
-        if verified_write {
-            self.check()?;
-        }
+        let mut errors = Vec::new();
         for edit in &self.edits {
-            if read(&edit.path)? == edit.original {
-                continue;
-            }
-            match &edit.original {
-                Some(original) => fsx::write_atomic(&edit.path, original)?,
-                None => fs::remove_file(&edit.path).map_err(|e| Error::io(&edit.path, e))?,
+            if let Err(e) = edit.restore(verified_write) {
+                errors.push(e.to_string());
             }
         }
-        let mut st = state::load(self.home)?;
-        // An MCP operation may have completed while the probe was in flight.
-        if st.previous != self.previous.previous {
-            st.previous = self.previous.previous.clone();
-            state::save(self.home, &st)?;
+        // Reload so an MCP operation completed during the probe survives.
+        let restored = state::load(self.home).and_then(|mut st| {
+            if st.previous != self.previous.previous {
+                st.previous = self.previous.previous.clone();
+                state::save(self.home, &st)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = restored {
+            errors.push(e.to_string());
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Other(errors.join(", ")))
+        }
     }
 
     pub fn rollback(self) -> Result<()> {
@@ -163,21 +186,50 @@ impl<'a> Pending<'a> {
     }
 
     pub fn finish(
-        mut self,
+        self,
         conn: &Connection,
         update: impl FnOnce(&mut state::State),
     ) -> Result<Vec<PathBuf>> {
+        let (tool, home, scope) = (self.tool, self.home, self.scope);
+        self.finish_with(
+            |undo| super::apply_environment(tool, home, scope, Some(conn), undo),
+            |mut st| {
+                update(&mut st);
+                state::save(home, &st)
+            },
+        )
+    }
+
+    fn finish_with(
+        mut self,
+        apply: impl FnOnce(&mut EnvironmentUndo) -> Result<Vec<PathBuf>>,
+        commit: impl FnOnce(state::State) -> Result<()>,
+    ) -> Result<Vec<PathBuf>> {
         let _guard = state::lock_config()?;
-        self.check()?;
-        self.backups.extend(super::apply_environment(
-            self.tool,
-            self.home,
-            self.scope,
-            Some(conn),
-        )?);
-        let mut st = state::load(self.home)?;
-        update(&mut st);
-        state::save(self.home, &st)?;
+        let mut undo = EnvironmentUndo::default();
+        let result = (|| {
+            for edit in &self.edits {
+                edit.check(&read(&edit.path)?)?;
+            }
+            self.backups.extend(apply(&mut undo)?);
+            commit(state::load(self.home)?)
+        })();
+        if let Err(error) = result {
+            let mut failures = vec![];
+            for rollback in [undo.rollback(), self.restore(true)] {
+                if let Err(e) = rollback {
+                    failures.push(e.to_string());
+                }
+            }
+            return if failures.is_empty() {
+                Err(error)
+            } else {
+                Err(Error::Other(format!(
+                    "{error}. Rollback: {}",
+                    failures.join(", ")
+                )))
+            };
+        }
         Ok(self.backups)
     }
 }
@@ -236,5 +288,100 @@ mod tests {
         fsx::write_atomic(&path, edited).unwrap();
         assert!(pending.rollback().is_err());
         assert_eq!(fsx::read_or_empty(&path).unwrap(), edited);
+        assert!(!claude::settings_path(home).exists());
+        assert!(state::load(home).unwrap().previous.is_empty());
+    }
+
+    #[test]
+    fn finish_conflict_still_restores_later_files_and_keeps_mcp_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let conn = super::super::test_conn();
+        let pending = Pending::start(ToolId::Claude, home, ConnectScope::All, &conn).unwrap();
+        let path = home.join(".claude.json");
+        let edited = r#"{"hasCompletedOnboarding":true,"mcpServers":{"other":{}}}"#;
+        fsx::write_atomic(&path, edited).unwrap();
+        let mut st = state::load(home).unwrap();
+        st.pending_mcp = Some(state::McpChange {
+            tool: "claude".into(),
+            after: "changed".into(),
+            next: None,
+        });
+        state::save(home, &st).unwrap();
+        assert!(pending
+            .finish(&conn, |_| panic!("must not commit"))
+            .is_err());
+        assert_eq!(fsx::read_or_empty(&path).unwrap(), edited);
+        assert!(!claude::settings_path(home).exists());
+        assert!(claude::desktop_paths(home).iter().all(|p| !p.exists()));
+        let st = state::load(home).unwrap();
+        assert!(st.previous.is_empty());
+        assert_eq!(st.pending_mcp.unwrap().after, "changed");
+    }
+
+    #[test]
+    fn failed_environment_or_commit_undoes_rotation_in_reverse_order() {
+        use std::{cell::Cell, rc::Rc};
+        for fail_apply in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let conn = super::super::test_conn();
+            super::super::connect(ToolId::Codex, home, &conn).unwrap();
+            let before = || {
+                [
+                    codex::config_path(home),
+                    codex::auth_path(home),
+                    state::path(home),
+                ]
+                .map(|path| fs::read(path).unwrap())
+            };
+            let saved = before();
+            let mut rotated = conn.clone();
+            rotated.api_key = "rotated".into();
+            let pending = Pending::start(ToolId::Codex, home, ConnectScope::All, &rotated).unwrap();
+            let variable = Rc::new(Cell::new(1));
+            let env_file = home.join("test.plist");
+            fsx::write_atomic(&env_file, "prior").unwrap();
+            let result = pending.finish_with(
+                |undo| {
+                    #[cfg(not(windows))]
+                    {
+                        undo.track_file(env_file.clone())?;
+                        fsx::write_atomic(&env_file, "rotated")?;
+                    }
+                    let mut st = state::load(home)?;
+                    st.previous.entry("env".into()).or_default();
+                    state::save(home, &st)?;
+                    for value in [2, 3] {
+                        let var = variable.clone();
+                        let old = var.replace(value);
+                        undo.push(move || {
+                            var.set(old);
+                            Ok(())
+                        });
+                        if fail_apply {
+                            return Err(Error::Other("partial environment".into()));
+                        }
+                    }
+                    Ok(vec![])
+                },
+                |_| {
+                    assert!(!fail_apply);
+                    assert_eq!(variable.get(), 3);
+                    Err(Error::Other("save failed".into()))
+                },
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                if fail_apply {
+                    "partial environment"
+                } else {
+                    "save failed"
+                }
+            );
+            assert_eq!(variable.get(), 1);
+            assert_eq!(fs::read_to_string(env_file).unwrap(), "prior");
+            assert!(saved == before());
+        }
     }
 }

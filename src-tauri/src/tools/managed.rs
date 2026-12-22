@@ -104,10 +104,51 @@ pub fn sandbox() -> bool {
     cfg!(test) || std::env::var_os("CLOUDBORNE_HOME").is_some()
 }
 
+// Per-attempt undo is deliberately separate from State::previous, which
+// records the very first connection and must survive successful rotations.
+#[derive(Default)]
+pub(super) struct EnvironmentUndo(Vec<Box<dyn FnOnce() -> Result<()>>>);
+
+impl EnvironmentUndo {
+    pub(super) fn push(&mut self, undo: impl FnOnce() -> Result<()> + 'static) {
+        self.0.push(Box::new(undo));
+    }
+
+    pub(super) fn rollback(self) -> Result<()> {
+        let mut errors = Vec::new();
+        for undo in self.0.into_iter().rev() {
+            if let Err(e) = undo() {
+                errors.push(e.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Other(errors.join(", ")))
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn track_file(&mut self, path: PathBuf) -> Result<()> {
+        let old = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        self.push(move || match old {
+            Some(text) => fsx::write_atomic(&path, &text),
+            None if path.exists() => std::fs::remove_file(&path).map_err(|e| Error::io(&path, e)),
+            None => Ok(()),
+        });
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 pub fn windows_env(
     home: &Path,
     id: &str,
+    undo: &mut EnvironmentUndo,
     changes: &[(&str, Option<&str>)],
     connect: bool,
 ) -> Result<()> {
@@ -126,22 +167,37 @@ pub fn windows_env(
     let (reg, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey("Environment")
         .map_err(err)?;
-    if connect {
-        let prev = st.previous.entry(id.into()).or_default();
-        for &(name, _) in changes {
-            let old = match reg.get_raw_value(name) {
-                Ok(raw) if raw.vtype == REG_SZ || raw.vtype == REG_EXPAND_SZ => {
-                    json!({"expand":raw.vtype==REG_EXPAND_SZ,"bytes":raw.bytes})
-                }
-                Ok(_) => return Err(Error::Config(format!("Invalid registry string: {name}"))),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
-                Err(e) => return Err(err(e)),
-            };
-            prev.entry(name.into()).or_insert(old);
+    let reg = std::rc::Rc::new(reg);
+    let mut originals = Vec::new();
+    for &(name, _) in changes {
+        let old = match reg.get_raw_value(name) {
+            Ok(raw) if raw.vtype == REG_SZ || raw.vtype == REG_EXPAND_SZ => Some(raw),
+            Ok(_) => return Err(Error::Config(format!("Invalid registry string: {name}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err(e)),
+        };
+        if connect {
+            st.previous
+                .entry(id.into())
+                .or_default()
+                .entry(name.into())
+                .or_insert_with(|| {
+                    old.as_ref().map_or(
+                        Value::Null,
+                        |raw| json!({"expand":raw.vtype==REG_EXPAND_SZ,"bytes":raw.bytes}),
+                    )
+                });
         }
+        originals.push(old);
+    }
+    if connect {
         state::save(home, &st)?;
     }
-    for &(name, value) in changes {
+    undo.push(|| {
+        broadcast_environment();
+        Ok(())
+    });
+    for (&(name, value), old) in changes.iter().zip(originals) {
         if !connect {
             if let Some(saved) = st.previous[id].get(name).filter(|v| !v.is_null()) {
                 let raw = RegValue {
@@ -154,18 +210,39 @@ pub fn windows_env(
                         .map_err(|_| Error::Config("Invalid saved environment".into()))?,
                 };
                 reg.set_raw_value(name, &raw).map_err(err)?;
-                continue;
+            } else {
+                delete_var(&reg, name).map_err(err)?;
             }
         } else if let Some(value) = value {
             reg.set_value(name, &value).map_err(err)?;
-            continue;
+        } else {
+            delete_var(&reg, name).map_err(err)?;
         }
-        match reg.delete_value(name) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(err(e)),
-        }
+        let reg = reg.clone();
+        let name = name.to_owned();
+        undo.push(move || match old {
+            Some(raw) => reg.set_raw_value(&name, &raw).map_err(err),
+            None => delete_var(&reg, &name).map_err(err),
+        });
     }
+    broadcast_environment();
+    if !connect {
+        st.previous.remove(id);
+        state::save(home, &st)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_var(reg: &winreg::RegKey, name: &str) -> std::io::Result<()> {
+    match reg.delete_value(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn broadcast_environment() {
     #[link(name = "user32")]
     extern "system" {
         fn SendMessageTimeoutW(
@@ -191,9 +268,4 @@ pub fn windows_env(
             std::ptr::null_mut(),
         );
     }
-    if !connect {
-        st.previous.remove(id);
-        state::save(home, &st)?;
-    }
-    Ok(())
 }

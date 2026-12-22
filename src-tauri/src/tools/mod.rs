@@ -195,7 +195,14 @@ pub fn apply(
 ) -> Result<Vec<PathBuf>> {
     let _guard = crate::state::lock_config()?;
     let mut backups = apply_files(tool, home, scope, conn)?;
-    backups.extend(apply_environment(tool, home, scope, conn)?);
+    let mut undo = managed::EnvironmentUndo::default();
+    match apply_environment(tool, home, scope, conn, &mut undo) {
+        Ok(paths) => backups.extend(paths),
+        Err(error) => {
+            undo.rollback()?;
+            return Err(error);
+        }
+    }
     Ok(backups)
 }
 
@@ -261,16 +268,17 @@ fn apply_environment(
     home: &Path,
     scope: ConnectScope,
     conn: Option<&Connection>,
+    undo: &mut managed::EnvironmentUndo,
 ) -> Result<Vec<PathBuf>> {
     if tool == ToolId::Antigravity {
-        return antigravity::environment(home, scope, conn);
+        return antigravity::environment(home, undo, scope, conn);
     }
     #[cfg(windows)]
     if matches!(tool, ToolId::Codex | ToolId::Claude)
         && (conn.is_some() || !is_connected(tool, home)?)
     {
         let vars: Vec<_> = conflicts(tool).iter().map(|k| (*k, None)).collect();
-        managed::windows_env(home, &format!("{tool:?}.env"), &vars, conn.is_some())?;
+        managed::windows_env(home, &format!("{tool:?}.env"), undo, &vars, conn.is_some())?;
     }
     Ok(vec![])
 }
