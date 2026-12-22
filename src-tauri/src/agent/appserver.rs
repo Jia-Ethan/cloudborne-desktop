@@ -134,14 +134,36 @@ pub fn plan_item(turn: &str, plan: &Value) -> Value {
 }
 
 /// A `request_user_input` call as a transcript item the UI draws as a card.
-pub fn question_item(request: &str, params: &Value) -> Value {
-    json!({
+pub fn question_item(request: &str, params: &Value) -> Result<Value> {
+    let mut questions = params["questions"].clone();
+    let list = questions.as_array_mut().filter(|qs| !qs.is_empty())
+        .ok_or_else(|| Error::Other("Provide at least one question".into()))?;
+    for question in list {
+        if !question["id"].is_string() || !question["question"].is_string() {
+            return Err(Error::Other("Provide questions with id and question".into()));
+        }
+        // Free-text questions may omit options or supply null.
+        let Some(options) = question.get_mut("options").filter(|v| !v.is_null()) else { continue };
+        let options = options.as_array_mut()
+            .ok_or_else(|| Error::Other("Question options must be an array".into()))?;
+        for option in options {
+            if option.is_string() {
+                *option = json!({"label":option.take()});
+            }
+            if !option["label"].as_str().is_some_and(|label| !label.trim().is_empty())
+                || option.get("description").is_some_and(|v| !v.is_string())
+            {
+                return Err(Error::Other("Each option needs a non-empty string label and an optional string description".into()));
+            }
+        }
+    }
+    Ok(json!({
         "id": params.get("itemId").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("ask-{request}")),
         "type": "question",
         "request": request,
-        "questions": params.get("questions").cloned().unwrap_or_else(|| json!([])),
+        "questions": questions,
         "status": "pending",
-    })
+    }))
 }
 
 /// Records the answers on the question; answers to secret questions are
@@ -401,7 +423,14 @@ async fn follow(
                     Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
-                emit(session, ch, question_item(&request, &p));
+                let item = match question_item(&request, &p) {
+                    Ok(item) => item,
+                    Err(error) => {
+                        conn.write(&json!({"id":rpc_id,"error":{"code":-32602,"message":error.to_string()}})).await?;
+                        continue;
+                    }
+                };
+                emit(session, ch, item);
                 asking.insert(request, rpc_id);
                 store::save_if_present(root, session)?;
             } else {
@@ -529,12 +558,27 @@ mod tests {
     }
 
     #[test]
+    fn question_options_normalize_strings_and_reject_malformed_choices() {
+        let item = |options: Value| question_item("7", &json!({"questions":[
+            {"id":"layout","question":"Layout?","options":options}
+        ]}));
+        let choices = json!(["单栏", {"label":"双栏","description":"并排显示"}]);
+        assert_eq!(item(choices).unwrap()["questions"][0]["options"],
+            json!([{"label":"单栏"},{"label":"双栏","description":"并排显示"}]));
+        assert!(item(json!("单栏")).is_err());
+        for bad in [json!({}), json!({"label":1}), json!({"label":" "}), json!(""),
+            json!({"label":"A","description":false}), json!(null), json!(42)] {
+            assert!(item(json!(["OK", bad])).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn questions_hide_secret_answers() {
         let params = json!({"itemId": "call_1", "threadId": "t", "turnId": "u", "isBlocking": true, "questions": [
             {"id": "dir", "header": "Project", "question": "Which one?", "options": [{"label": "A (Recommended)", "description": "a"}]},
             {"id": "pin", "header": "PIN", "question": "Code?", "isSecret": true, "options": null}
         ]});
-        let mut item = question_item("7", &params);
+        let mut item = question_item("7", &params).unwrap();
         assert_eq!(item["id"], "call_1");
         assert_eq!(item["request"], "7");
         assert_eq!(item["status"], "pending");

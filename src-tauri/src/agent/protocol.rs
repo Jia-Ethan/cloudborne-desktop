@@ -600,7 +600,7 @@ mod tests {
         let mut question = question_item("private-call", &json!({"questions":[
             {"id":"style","question":"How should it look?","options":[{"label":"unused choice"}]},
             {"id":"secret","question":"Private","isSecret":true}
-        ]}));
+        ]})).unwrap();
         mark_answered(&mut question, &BTreeMap::from([
             ("style".into(), vec!["simple".into(), "sk-test_12-34".into()]),
             ("secret".into(), vec!["hidden answer".into()]),

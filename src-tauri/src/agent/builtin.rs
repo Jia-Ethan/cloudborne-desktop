@@ -110,16 +110,8 @@ struct Turn<'a> {
 impl Turn<'_> {
     async fn ask(&mut self, params: Value, command: bool) -> Result<Value> {
         let request = uid();
-        if !params["questions"].as_array().is_some_and(|qs| {
-            !qs.is_empty()
-                && qs
-                    .iter()
-                    .all(|q| q["id"].is_string() && q["question"].is_string())
-        }) {
-            return Err(fail("Provide questions with id and question"));
-        }
         let mut item =
-            appserver::question_item(&request, &json!({"questions":params["questions"]}));
+            appserver::question_item(&request, &json!({"questions":params["questions"]}))?;
         emit(self.session, self.ch, item.clone());
         while let Some((id, answers)) = self.answers.recv().await {
             if id == request {
@@ -462,6 +454,31 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "private");
         assert_eq!(turn.session.turns[1].items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn builtin_validates_all_questions_before_emitting_and_normalizes_string_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, opts, prep) = test_session(dir.path(), String::new(), "openai");
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            assert_eq!(item["questions"][0]["options"], json!([{"label":"单栏"},{"label":"双栏"}]));
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("layout".into(), vec!["单栏".into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep) };
+        let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
+        let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
+        assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
+        assert!(turn.session.turns[0].items.is_empty());
+        let result = turn.tool(&call("request_user_input", json!({"questions":[valid]}))).await.unwrap();
+        assert_eq!(result, json!({"layout":["单栏"]}).to_string());
     }
 
     #[tokio::test]
