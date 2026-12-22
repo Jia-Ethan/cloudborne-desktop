@@ -53,6 +53,7 @@ pub fn preset_scopes(preset: &str) -> Result<Vec<String>> {
 pub enum McpTool {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl McpTool {
@@ -60,6 +61,7 @@ impl McpTool {
         match id {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
             _ => Err(Error::Other(
                 tr("不支持的 MCP 工具", "Unknown MCP tool").into(),
             )),
@@ -70,6 +72,7 @@ impl McpTool {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -77,6 +80,7 @@ impl McpTool {
         match self {
             Self::Claude => ToolId::Claude,
             Self::Codex => ToolId::Codex,
+            Self::Antigravity => ToolId::Antigravity,
         }
     }
 
@@ -88,6 +92,7 @@ impl McpTool {
         match self {
             Self::Claude => home.join(".claude.json"),
             Self::Codex => tools::codex::config_path(home),
+            Self::Antigravity => tools::antigravity::mcp_path(home),
         }
     }
 
@@ -551,7 +556,7 @@ fn is_connected(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Res
     };
     match (tool, &meta.restore) {
         (
-            McpTool::Claude,
+            McpTool::Claude | McpTool::Antigravity,
             McpRestore::Claude {
                 authorization_hash, ..
             },
@@ -582,7 +587,7 @@ fn is_connected(tool: McpTool, raw: &str, metadata: Option<&McpMetadata>) -> Res
 pub fn statuses(home: &Path) -> Result<Vec<McpToolStatus>> {
     let _guard = state::lock_config()?;
     let state = load(home)?;
-    [McpTool::Claude, McpTool::Codex]
+    [McpTool::Claude, McpTool::Codex, McpTool::Antigravity]
         .into_iter()
         .map(|tool| {
             let metadata = state.mcp.get(tool.id());
@@ -623,7 +628,7 @@ fn install(
     let raw = snapshot.text();
     let previous = state.mcp.get(tool.id());
     let (new, restore) = match tool {
-        McpTool::Claude => connect_claude(raw, origin, &created.token, previous)?,
+        McpTool::Claude | McpTool::Antigravity => connect_claude(raw, origin, &created.token, previous)?,
         McpTool::Codex => connect_codex(raw, origin, &created.token, previous)?,
     };
     let token = &created.agent_token;
@@ -784,7 +789,7 @@ fn disconnect(home: &Path, tool: McpTool) -> Result<(McpToolStatus, Option<McpMe
     let raw = snapshot.text();
     let metadata = state.mcp.get(tool.id());
     let new = match tool {
-        McpTool::Claude => disconnect_claude(raw, metadata)?,
+        McpTool::Claude | McpTool::Antigravity => disconnect_claude(raw, metadata)?,
         McpTool::Codex => disconnect_codex(raw, metadata)?,
     };
     let removed = metadata.cloned();
@@ -1201,6 +1206,22 @@ mod tests {
         assert!(ipc.contains("~/.codex/config.toml (line 2, column "));
         assert!(!ipc.contains("dummy-sensitive"));
         assert!(!ipc.contains("Authorization"));
+    }
+
+    #[test]
+    fn antigravity_mcp_restores_the_existing_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let tool = McpTool::from_id("antigravity").unwrap();
+        let path = tool.path(home);
+        let original = json!({"mcpServers":{"cloudborne":{"command":"old"},"other":{}}});
+        fsx::write_atomic(&path, &format!("\u{feff}{original}")).unwrap();
+        connect(home, tool, 3, ORIGIN, &created(7, "dummy-pat")).unwrap();
+        assert!(statuses(home).unwrap()[2].connected);
+        assert!(fs::read_dir(path.parent().unwrap()).unwrap().flatten().any(|p|p.file_name().to_string_lossy().contains(fsx::BACKUP_MARKER)));
+        disconnect(home,tool).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&fsx::read_or_empty(&path).unwrap()).unwrap(),original);
+        assert!(!statuses(home).unwrap()[2].connected);
     }
 
     #[test]

@@ -80,6 +80,11 @@ fn configs(home: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut configs = BTreeSet::from([
         tools::codex::config_path(&home),
         tools::claude::settings_path(&home),
+        tools::antigravity::settings_path(&home),
+        tools::antigravity::mcp_path(&home),
+        tools::antigravity::plist_path(&home),
+        home.join(".zshrc"),
+        home.join(".bashrc"),
         home.join(".claude.json"),
         tools::grok::config_path(&home),
         tools::pi::models_path(&home),

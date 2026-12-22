@@ -19,6 +19,7 @@ fn exe(name: &str) -> String {
 pub fn extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = vec![
         home.join(".local").join("bin"),
+        home.join(".agy/bin"),
         home.join(".grok").join("bin"),
         home.join(".pi").join("agent").join("bin"),
         home.join(".claude").join("local"),
@@ -28,12 +29,13 @@ pub fn extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
         home.join(".npm-global").join("bin"),
     ];
     if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("npm"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(&local).join("Programs").join("nodejs"));
-        }
+        dirs.extend(windows_bins(home, |key| {
+            if std::env::var_os("CLOUDBORNE_HOME").is_some() {
+                None
+            } else {
+                std::env::var_os(key).map(PathBuf::from)
+            }
+        }));
     } else {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
@@ -55,6 +57,50 @@ pub fn extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+fn windows_bins(home: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"));
+    let app = env("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"));
+    let mut bins = vec![
+        app.join("npm"),
+        env("USERPROFILE")
+            .unwrap_or_else(|| home.into())
+            .join("scoop/shims"),
+    ];
+    bins.extend(
+        [
+            "Programs/nodejs",
+            "pnpm",
+            "Volta/bin",
+            "Microsoft/WinGet/Links",
+            "agy/bin",
+            "Programs/claude",
+            "AnthropicClaude",
+        ]
+        .map(|p| local.join(p)),
+    );
+    bins.extend(env("NVM_SYMLINK"));
+    for root in env("NVM_HOME").into_iter().chain([app.join("nvm")]) {
+        bins.extend(children(&root).filter(|p| {
+            p.file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with('v'))
+        }));
+    }
+    for root in [&local, &app] {
+        bins.extend(children(&root.join("fnm/node-versions")).map(|p| p.join("installation")));
+    }
+    bins.extend(children(&local.join("fnm_multishells")));
+    bins
+}
+
+fn children(root: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
 }
 
 pub fn search_path(home: &Path) -> Vec<PathBuf> {
@@ -80,6 +126,22 @@ pub fn find_binary(home: &Path, name: &str) -> Option<PathBuf> {
         .into_iter()
         .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|p| p.is_file())
+        .or_else(|| {
+            if !cfg!(windows) || std::env::var_os("CLOUDBORNE_HOME").is_some() {
+                return None;
+            }
+            let mut cmd = std::process::Command::new("where.exe");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd.arg(name).output().ok()?;
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(PathBuf::from)
+                .find(|p| p.is_file() && p.is_absolute())
+        })
 }
 
 fn zcode_app(home: &Path) -> Option<PathBuf> {
@@ -216,32 +278,108 @@ fn existing_zcode_executable(raw: &str) -> Option<PathBuf> {
     executable.is_file().then_some(executable)
 }
 
-/// Where the tool is installed, if anywhere.
 pub fn locate(tool: ToolId, home: &Path) -> Option<PathBuf> {
-    match tool {
-        ToolId::Codex => find_binary(home, "codex").or_else(codex_desktop),
-        ToolId::Claude => find_binary(home, "claude"),
-        ToolId::Grok => find_binary(home, "grok"),
-        ToolId::Pi => find_binary(home, "pi"),
-        ToolId::Dsh => find_binary(home, "dsh"),
-        ToolId::Zcode => zcode_app(home),
-    }
+    locate_cli(tool, home).or_else(|| locate_desktop(tool, home))
 }
 
-fn codex_desktop() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        ["/Applications/Codex.app", "/Applications/ChatGPT.app"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-    } else {
-        None
+pub fn locate_cli(tool: ToolId, home: &Path) -> Option<PathBuf> {
+    let name = match tool {
+        ToolId::Claude => "claude",
+        ToolId::Codex => "codex",
+        ToolId::Zcode => "zcode",
+        ToolId::Antigravity => "agy",
+        ToolId::Pi => "pi",
+        ToolId::Dsh => "dsh",
+        ToolId::Grok => "grok",
+    };
+    find_binary(home, name)
+        .filter(|p| !cfg!(windows) || locate_desktop(tool, home).as_ref() != Some(p))
+}
+
+pub fn locate_desktop(tool: ToolId, home: &Path) -> Option<PathBuf> {
+    let app = match tool {
+        ToolId::Codex => "Codex",
+        ToolId::Claude => "Claude",
+        ToolId::Antigravity => "Antigravity",
+        ToolId::Zcode => "ZCode",
+        _ => return None,
+    };
+    let sandbox = std::env::var_os("CLOUDBORNE_HOME").is_some();
+    let mut paths = vec![home.join(format!("Applications/{app}.app"))];
+    if cfg!(windows) {
+        let local = if sandbox {
+            home.join("AppData/Local")
+        } else {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("AppData/Local"))
+        };
+        paths.extend([
+            local.join(format!("Programs/{app}/{app}.exe")),
+            local.join(format!("{app}/{app}.exe")),
+            local.join(format!("Microsoft/WindowsApps/{app}.exe")),
+        ]);
+        if tool == ToolId::Claude {
+            paths.push(local.join("AnthropicClaude/Claude.exe"));
+            paths.extend(children(&local.join("AnthropicClaude")).map(|d| d.join("Claude.exe")));
+        }
+        if !sandbox {
+            paths.extend(
+                std::env::var_os("ProgramFiles")
+                    .map(|d| PathBuf::from(d).join(format!("{app}/{app}.exe"))),
+            );
+        }
+    } else if !sandbox {
+        if cfg!(target_os = "macos") {
+            paths.push(format!("/Applications/{app}.app").into());
+        } else {
+            let name = format!("{}.desktop", app.to_lowercase());
+            paths.extend([
+                home.join(".local/share/applications").join(&name),
+                Path::new("/usr/share/applications").join(name),
+            ]);
+        }
     }
+    paths.into_iter().find(|p| p.exists()).or_else(|| {
+        if !sandbox && tool == ToolId::Zcode {
+            zcode_app(home)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_node_layouts_have_no_unix_bin_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        let expected = [
+            "NVM_SYMLINK",
+            "NVM_HOME/v19",
+            "APPDATA/nvm/v22",
+            "APPDATA/fnm/node-versions/v23/installation",
+            "LOCALAPPDATA/fnm/node-versions/v24/installation",
+            "LOCALAPPDATA/fnm_multishells/123",
+            "LOCALAPPDATA/pnpm",
+            "LOCALAPPDATA/Volta/bin",
+            "USERPROFILE/scoop/shims",
+            "LOCALAPPDATA/Microsoft/WinGet/Links",
+            "LOCALAPPDATA/agy/bin",
+            "LOCALAPPDATA/Programs/claude",
+            "LOCALAPPDATA/AnthropicClaude",
+        ];
+        for p in expected {
+            std::fs::create_dir_all(h.join(p)).unwrap();
+        }
+        let paths = windows_bins(h, |key| Some(h.join(key)));
+        for p in expected {
+            assert!(paths.contains(&h.join(p)), "{p}");
+        }
+    }
 
     #[test]
     fn finds_binary_in_version_manager_dir() {

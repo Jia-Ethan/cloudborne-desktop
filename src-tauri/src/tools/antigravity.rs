@@ -1,0 +1,260 @@
+use super::{managed, ConnectScope, Connection};
+use crate::{
+    error::{Error, Result},
+    fsx, state,
+};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+const SETTINGS: &str = "antigravity.cli";
+const DESKTOP: &str = "antigravity.desktop";
+const BASE: &str = "GOOGLE_GEMINI_BASE_URL";
+const KEY: &str = "GEMINI_API_KEY";
+const CONFLICT: &str = "GOOGLE_API_KEY";
+
+pub fn mcp_path(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity/mcp_config.json")
+}
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity-cli/settings.json")
+}
+pub fn plist_path(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents/cn.cloudborne.antigravity-env.plist")
+}
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn shell(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+    let mut backups = vec![];
+    for name in [".zshrc", ".bashrc"] {
+        let path = home.join(name);
+        let raw = fsx::read_or_empty(&path)?;
+        let mut st = state::load(home)?;
+        let id = format!("{SETTINGS}{name}");
+        let new = if let Some(c) = conn {
+            let prev = st.previous.entry(id).or_default();
+            prev.entry("newline".into())
+                .or_insert(json!(!raw.is_empty() && !raw.ends_with('\n')));
+            state::save(home, &st)?;
+            fsx::append_block(
+                &raw,
+                &format!(
+                    "export {BASE}={}\nexport {KEY}={}\nunset {CONFLICT}",
+                    quote(c.origin.trim_end_matches('/')),
+                    quote(&c.api_key)
+                ),
+            )?
+        } else {
+            let Some(prev) = st.previous.remove(&id) else {
+                continue;
+            };
+            let mut text = fsx::strip_block(&raw)?;
+            if prev.get("newline") == Some(&json!(true))
+                && text.ends_with('\n')
+                && raw.trim_end().ends_with(fsx::BLOCK_END)
+            {
+                text.pop();
+            }
+            text
+        };
+        if new != raw {
+            backups.extend(fsx::replace_verified(&path, &new, |s| {
+                if fsx::has_block(s)? != conn.is_some() {
+                    return Err(Error::Config(name.into()));
+                }
+                Ok(())
+            })?);
+        }
+        if conn.is_none() {
+            state::save(home, &st)?;
+        }
+    }
+    Ok(backups)
+}
+
+#[cfg(target_os = "macos")]
+fn launch(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+    use std::process::Command;
+    if managed::sandbox() {
+        return Ok(vec![]);
+    }
+    let mut st = state::load(home)?;
+    let id = "antigravity.launch";
+    let names = [BASE, KEY, CONFLICT];
+    if conn.is_some() && !st.previous.contains_key(id) {
+        for name in names {
+            let out = Command::new("/bin/launchctl")
+                .args(["getenv", name])
+                .output()
+                .map_err(|e| Error::Other(e.to_string()))?;
+            let value = out.status.success().then(|| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches('\n')
+                    .to_string()
+            });
+            st.previous
+                .entry(id.into())
+                .or_default()
+                .insert(name.into(), json!(value));
+        }
+        state::save(home, &st)?;
+    }
+    let Some(prev) = st.previous.get(id) else {
+        return Ok(vec![]);
+    };
+    let plist=conn.map(|c|{
+        let script=format!("/bin/launchctl unsetenv {CONFLICT}; /bin/launchctl setenv {BASE} {}; /bin/launchctl setenv {KEY} {}",
+            quote(c.origin.trim_end_matches('/')),quote(&c.api_key)).replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>cn.cloudborne.antigravity-env</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{script}</string></array>
+<key>RunAtLoad</key><true/></dict></plist>"#)
+    });
+    let backups = managed::file(
+        home,
+        "antigravity.plist",
+        &plist_path(home),
+        plist.as_deref(),
+    )?;
+    for name in names {
+        let value = match conn {
+            Some(c) if name == BASE => Some(c.origin.trim_end_matches('/')),
+            Some(c) if name == KEY => Some(c.api_key.as_str()),
+            Some(_) => None,
+            None => prev.get(name).and_then(|v| v.as_str()),
+        };
+        let mut cmd = Command::new("/bin/launchctl");
+        if let Some(v) = value {
+            cmd.args(["setenv", name, v]);
+        } else {
+            cmd.args(["unsetenv", name]);
+        }
+        let out = cmd.output().map_err(|e| Error::Other(e.to_string()))?;
+        if !out.status.success() {
+            return Err(Error::Other(format!("launchctl failed for {name}")));
+        }
+    }
+    if conn.is_none() {
+        let mut st = state::load(home)?;
+        st.previous.remove(id);
+        state::save(home, &st)?;
+    }
+    Ok(backups)
+}
+
+pub fn status(home: &Path) -> Result<(bool, bool)> {
+    let st = state::load(home)?;
+    let mut cli = st.previous.contains_key(SETTINGS)
+        && managed::read(&settings_path(home))?["modelProvider"] == "gemini";
+    if cli && !cfg!(windows) {
+        for name in [".zshrc", ".bashrc"] {
+            let b = fsx::block_body(&fsx::read_or_empty(&home.join(name))?)?.unwrap_or_default();
+            cli &= b.contains(BASE) && b.contains(KEY) && b.contains("unset GOOGLE_API_KEY");
+        }
+    }
+    let desktop = st.previous.contains_key(DESKTOP)
+        && (managed::sandbox()
+            || cfg!(windows)
+            || (cfg!(target_os = "macos") && plist_path(home).exists())
+            || home
+                .join(".config/environment.d/90-cloudborne-antigravity.conf")
+                .exists());
+    Ok((cli, desktop))
+}
+
+pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+    let on = conn.is_some();
+    let mut backups = vec![];
+    if scope.cli() {
+        backups.extend(managed::fields(
+            home,
+            SETTINGS,
+            &settings_path(home),
+            json!({"modelProvider":"gemini"}),
+            on,
+        )?);
+        if !cfg!(windows) {
+            backups.extend(shell(home, conn)?);
+        }
+    }
+    if scope.desktop() {
+        #[cfg(target_os = "macos")]
+        backups.extend(launch(home, conn)?);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        if !managed::sandbox() {
+            let path = home.join(".config/environment.d/90-cloudborne-antigravity.conf");
+            let env = conn.map(|c| {
+                format!(
+                    "{BASE}={}\n{KEY}={}\n{CONFLICT}=\n",
+                    quote(c.origin.trim_end_matches('/')),
+                    quote(&c.api_key)
+                )
+            });
+            backups.extend(managed::file(
+                home,
+                "antigravity.linux",
+                &path,
+                env.as_deref(),
+            )?);
+        }
+        let mut st = state::load(home)?;
+        if on {
+            st.previous.entry(DESKTOP.into()).or_default();
+        } else {
+            st.previous.remove(DESKTOP);
+        }
+        state::save(home, &st)?;
+    }
+    #[cfg(windows)]
+    {
+        let st = state::load(home)?;
+        if on || !(st.previous.contains_key(DESKTOP) || st.previous.contains_key(SETTINGS)) {
+            managed::windows_env(
+                home,
+                "antigravity.env",
+                &[
+                    (BASE, conn.map(|c| c.origin.trim_end_matches('/'))),
+                    (KEY, conn.map(|c| c.api_key.as_str())),
+                    (CONFLICT, None),
+                ],
+                on,
+            )?;
+        }
+    }
+    Ok(backups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scopes_and_conflict_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        fsx::write_atomic(&settings_path(h), r#"{"modelProvider":"other","x":1}"#).unwrap();
+        fsx::write_atomic(&h.join(".zshrc"), "echo hi").unwrap();
+        let c = crate::tools::test_conn();
+        apply(h, ConnectScope::All, Some(&c)).unwrap();
+        apply(h, ConnectScope::Cli, Some(&c)).unwrap();
+        assert_eq!(status(h).unwrap(), (true, true));
+        if !cfg!(windows) {
+            let s = fsx::read_or_empty(&h.join(".zshrc")).unwrap();
+            assert!(
+                s.contains("GOOGLE_GEMINI_BASE_URL='https://relay.example'")
+                    && s.contains("unset GOOGLE_API_KEY")
+            );
+            assert!(!s.contains("/antigravity"));
+        }
+        assert!(!plist_path(h).exists());
+        apply(h, ConnectScope::Desktop, None).unwrap();
+        assert_eq!(status(h).unwrap(), (true, false));
+        apply(h, ConnectScope::Cli, None).unwrap();
+        assert_eq!(
+            managed::read(&settings_path(h)).unwrap(),
+            json!({"modelProvider":"other","x":1})
+        );
+        assert_eq!(fsx::read_or_empty(&h.join(".zshrc")).unwrap(), "echo hi");
+        assert!(state::load(h).unwrap().previous.is_empty());
+    }
+}

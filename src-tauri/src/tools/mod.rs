@@ -2,11 +2,13 @@
 //! how to tell whether we are connected, and how to add or remove exactly the
 //! part we own without disturbing anything else in the file.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod detect;
 pub mod dsh;
 pub mod grok;
+mod managed;
 pub mod pi;
 pub mod zcode;
 
@@ -30,19 +32,54 @@ pub fn no_models(tool: &str) -> String {
 pub enum ToolId {
     Codex,
     Claude,
+    Antigravity,
     Zcode,
     Grok,
     Pi,
     Dsh,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectScope {
+    #[default]
+    All,
+    Cli,
+    Desktop,
+}
+
+impl ConnectScope {
+    pub fn cli(self) -> bool {
+        self != Self::Desktop
+    }
+    pub fn desktop(self) -> bool {
+        self != Self::Cli
+    }
+}
+
 impl ToolId {
-    pub const ALL: [ToolId; 6] = [ToolId::Codex, ToolId::Claude, ToolId::Zcode, ToolId::Grok, ToolId::Pi, ToolId::Dsh];
+    pub fn desktop(self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Antigravity | Self::Zcode
+        )
+    }
+
+    pub const ALL: [ToolId; 7] = [
+        ToolId::Codex,
+        ToolId::Claude,
+        ToolId::Antigravity,
+        ToolId::Zcode,
+        ToolId::Grok,
+        ToolId::Pi,
+        ToolId::Dsh,
+    ];
 
     pub fn display_name(self) -> &'static str {
         match self {
             ToolId::Codex => "Codex",
             ToolId::Claude => "Claude Code",
+            ToolId::Antigravity => "Antigravity",
             ToolId::Zcode => "ZCode",
             ToolId::Grok => "Grok Build",
             ToolId::Pi => "Pi",
@@ -55,11 +92,20 @@ impl ToolId {
         match self {
             ToolId::Codex => &["openai"],
             ToolId::Claude => &["anthropic"],
+            ToolId::Antigravity => &["antigravity", "gemini"],
             // Domestic models over the OpenAI-compatible endpoint.
             ToolId::Zcode => &["zhipu", "deepseek", "kimi", "minimax"],
             ToolId::Grok => &["grok"],
             // Pi speaks every protocol the relay does.
-            ToolId::Pi => &["openai", "anthropic", "grok", "zhipu", "deepseek", "kimi", "minimax"],
+            ToolId::Pi => &[
+                "openai",
+                "anthropic",
+                "grok",
+                "zhipu",
+                "deepseek",
+                "kimi",
+                "minimax",
+            ],
             // DeepSeek's own harness; other domestic groups also speak Chat Completions.
             ToolId::Dsh => &["deepseek", "zhipu", "kimi", "minimax"],
         }
@@ -99,6 +145,7 @@ pub fn is_connected(tool: ToolId, home: &Path) -> Result<bool> {
     match tool {
         ToolId::Codex => codex::is_connected(home),
         ToolId::Claude => claude::is_connected(home),
+        ToolId::Antigravity => antigravity::status(home).map(|(cli, desktop)| cli || desktop),
         ToolId::Zcode => zcode::is_connected(home),
         ToolId::Grok => grok::is_connected(home),
         ToolId::Pi => pi::is_connected(home),
@@ -111,6 +158,7 @@ pub fn connect(tool: ToolId, home: &Path, conn: &Connection) -> Result<Vec<PathB
     match tool {
         ToolId::Codex => codex::connect(home, conn),
         ToolId::Claude => claude::connect(home, conn),
+        ToolId::Antigravity => antigravity::apply(home, ConnectScope::All, Some(conn)),
         ToolId::Zcode => zcode::connect(home, conn),
         ToolId::Grok => grok::connect(home, conn),
         ToolId::Pi => pi::connect(home, conn),
@@ -123,6 +171,7 @@ pub fn disconnect(tool: ToolId, home: &Path) -> Result<Vec<PathBuf>> {
     match tool {
         ToolId::Codex => codex::disconnect(home),
         ToolId::Claude => claude::disconnect(home),
+        ToolId::Antigravity => antigravity::apply(home, ConnectScope::All, None),
         ToolId::Zcode => zcode::disconnect(home),
         ToolId::Grok => grok::disconnect(home),
         ToolId::Pi => pi::disconnect(home),

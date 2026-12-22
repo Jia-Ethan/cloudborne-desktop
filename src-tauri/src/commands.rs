@@ -755,7 +755,7 @@ pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: i64) ->
     let key = ensure_key(s, tool, group_id).await?;
     let models = match tool {
         // Codex and Claude Code choose models themselves.
-        ToolId::Codex | ToolId::Claude => vec![],
+        ToolId::Codex | ToolId::Claude | ToolId::Antigravity => vec![],
         ToolId::Zcode | ToolId::Grok | ToolId::Pi | ToolId::Dsh => s.client.models(&key.key).await?,
     };
     let platform = if tool == ToolId::Pi { group_platform(s, group_id).await? } else { String::new() };

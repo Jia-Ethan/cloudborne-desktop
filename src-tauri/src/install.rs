@@ -47,6 +47,10 @@ fn finished() -> &'static str {
 
 fn script_for(tool: ToolId) -> Option<&'static str> {
     match (tool, cfg!(windows)) {
+        (ToolId::Antigravity, false) => {
+            Some("curl -fsSL https://antigravity.google/cli/install.sh | bash")
+        }
+        (ToolId::Antigravity, true) => Some("irm https://antigravity.google/cli/install.ps1 | iex"),
         (ToolId::Claude, false) => Some(CLAUDE_SH),
         (ToolId::Claude, true) => Some(CLAUDE_PS),
         (ToolId::Grok, false) => Some(GROK_SH),
@@ -63,9 +67,13 @@ pub async fn install(tool: ToolId, home: &Path) -> Result<InstallStarted> {
     if tool == ToolId::Zcode {
         let path = download_zcode().await?;
         open_path(&path)?;
-        return Ok(InstallStarted::Package { path: path.display().to_string() });
+        return Ok(InstallStarted::Package {
+            path: path.display().to_string(),
+        });
     }
-    if matches!(tool, ToolId::Codex | ToolId::Dsh) && crate::tools::detect::find_binary(home, "npm").is_none() {
+    if matches!(tool, ToolId::Codex | ToolId::Dsh)
+        && crate::tools::detect::find_binary(home, "npm").is_none()
+    {
         open_url(NODE_DOWNLOAD)?;
         return Ok(InstallStarted::NeedsNode);
     }
@@ -77,7 +85,11 @@ pub async fn install(tool: ToolId, home: &Path) -> Result<InstallStarted> {
 #[cfg(target_os = "macos")]
 fn run_in_terminal(tool: ToolId, script: &str) -> Result<()> {
     // Terminal starts a login shell, so the user's PATH (npm, nvm) applies.
-    let banner = tr_fmt!("echo '正在安装 {}…'; ", "echo 'Installing {}…'; ", tool.display_name());
+    let banner = tr_fmt!(
+        "echo '正在安装 {}…'; ",
+        "echo 'Installing {}…'; ",
+        tool.display_name()
+    );
     let done = format!("; echo; echo '{}'", finished());
     let cmd = format!("{banner}{script}{done}");
     let osa = format!(
@@ -92,6 +104,17 @@ fn run_in_terminal(tool: ToolId, script: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn encoded(script: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[cfg(windows)]
 fn run_in_terminal(tool: ToolId, script: &str) -> Result<()> {
     let cmd = format!(
@@ -99,17 +122,55 @@ fn run_in_terminal(tool: ToolId, script: &str) -> Result<()> {
         tr_fmt!("正在安装 {}…", "Installing {}…", tool.display_name()),
         finished()
     );
-    // `start` opens a new console window that stays open after the script.
-    Command::new("cmd")
-        .args(["/C", "start", "", "powershell", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+    use std::os::windows::process::CommandExt;
+    let mut ps = Command::new("powershell.exe");
+    if let Ok(path) =
+        std::env::join_paths(crate::tools::detect::search_path(&crate::tools::home_dir()))
+    {
+        ps.env("PATH", path);
+    }
+    ps.creation_flags(0x00000010) // CREATE_NEW_CONSOLE
+        .args([
+            "-NoExit",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded(&cmd),
+        ])
         .spawn()
-        .map_err(|e| Error::Other(tr_fmt!("无法打开 PowerShell：{e}", "Could not open PowerShell: {e}")))?;
+        .map_err(|e| {
+            Error::Other(tr_fmt!(
+                "无法打开 PowerShell：{e}",
+                "Could not open PowerShell: {e}"
+            ))
+        })?;
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn run_in_terminal(_tool: ToolId, _script: &str) -> Result<()> {
-    Err(Error::Other(tr("当前系统不支持一键安装", "One-click install is not supported on this system").into()))
+fn run_in_terminal(_tool: ToolId, script: &str) -> Result<()> {
+    for (term, flag) in [
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("konsole", "-e"),
+        ("xterm", "-e"),
+    ] {
+        if Command::new(term)
+            .args([
+                flag,
+                "bash",
+                "-lc",
+                &format!("{script}; read -rp 'Press Enter to close'"),
+            ])
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::Other(
+        tr("未找到终端", "No terminal emulator found").into(),
+    ))
 }
 
 fn zcode_platform() -> Result<(&'static str, &'static str, &'static str)> {
@@ -119,13 +180,21 @@ fn zcode_platform() -> Result<(&'static str, &'static str, &'static str)> {
         ("macos", _) => Ok(("macos-x64", "mac-x64", "dmg")),
         ("windows", "aarch64") => Ok(("windows-arm64", "win-arm64", "exe")),
         ("windows", _) => Ok(("windows-x64", "win-x64", "exe")),
-        _ => Err(Error::Other(tr("ZCode 没有这个系统的安装包", "ZCode has no installer for this system").into())),
+        _ => Err(Error::Other(
+            tr(
+                "ZCode 没有这个系统的安装包",
+                "ZCode has no installer for this system",
+            )
+            .into(),
+        )),
     }
 }
 
 pub fn zcode_url(version: &str) -> Result<String> {
     let (dir, suffix, ext) = zcode_platform()?;
-    Ok(format!("{ZCODE_CDN}/{version}/{dir}/ZCode-{version}-{suffix}.{ext}"))
+    Ok(format!(
+        "{ZCODE_CDN}/{version}/{dir}/ZCode-{version}-{suffix}.{ext}"
+    ))
 }
 
 /// Highest version referenced by the download page, if it can be read.
@@ -134,7 +203,10 @@ pub fn parse_zcode_version(html: &str) -> Option<String> {
     let mut best: Option<(Vec<u32>, String)> = None;
     for (i, _) in html.match_indices(marker) {
         let rest = &html[i + marker.len()..];
-        let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let v: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
         let parts: Vec<u32> = v.split('.').filter_map(|p| p.parse().ok()).collect();
         if parts.len() >= 3 && best.as_ref().map_or(true, |(b, _)| parts > *b) {
             best = Some((parts, v));
@@ -151,19 +223,37 @@ async fn download_zcode() -> Result<PathBuf> {
     }
     .unwrap_or_else(|| ZCODE_FALLBACK_VERSION.to_string());
     let url = zcode_url(&version)?;
-    let name = url.rsplit('/').next().unwrap_or("ZCode-installer").to_string();
-    let dest = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join(&name);
+    let name = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("ZCode-installer")
+        .to_string();
+    let dest = dirs::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(&name);
     if !dest.exists() {
         let resp = http
             .get(&url)
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| Error::Network(tr_fmt!("下载 ZCode 失败：{e}", "ZCode download failed: {e}")))?;
-        let bytes = resp.bytes().await.map_err(|e| Error::Network(e.to_string()))?;
+            .map_err(|e| {
+                Error::Network(tr_fmt!(
+                    "下载 ZCode 失败：{e}",
+                    "ZCode download failed: {e}"
+                ))
+            })?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| Error::Network(e.to_string()))?;
         let part = dest.with_extension("part");
-        tokio::fs::write(&part, &bytes).await.map_err(|e| Error::io(&part, e))?;
-        tokio::fs::rename(&part, &dest).await.map_err(|e| Error::io(&dest, e))?;
+        tokio::fs::write(&part, &bytes)
+            .await
+            .map_err(|e| Error::io(&part, e))?;
+        tokio::fs::rename(&part, &dest)
+            .await
+            .map_err(|e| Error::io(&dest, e))?;
     }
     Ok(dest)
 }
@@ -179,6 +269,20 @@ fn open_url(u: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_is_utf16le() {
+        use base64::Engine;
+        let text = "安装 'a b' | iex";
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded(text))
+            .unwrap();
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), text);
+    }
 
     #[test]
     fn picks_highest_zcode_version() {
