@@ -6,10 +6,12 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -130,8 +132,16 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
         p.push(name);
         match p.symlink_metadata() {
             Ok(meta) => {
-                if linked(&meta) || !canonical(&p)?.starts_with(&root) {
+                if linked(&meta) {
                     return Err(fail("Linked path outside project"));
+                }
+                let resolved = canonical(&p)?;
+                if !resolved.starts_with(&root) {
+                    return Err(fail("Linked path outside project"));
+                }
+                // Use the canonical existing prefix even for a new write target.
+                if create {
+                    p = resolved;
                 }
             }
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
@@ -218,7 +228,28 @@ pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
     write_with_kind(root, rel, content).map(|_| ())
 }
 
+fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    // Resolve only for the key here. Recheck the path inside the lock after waiting.
+    let key = resolve(root, rel, true)?;
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        })
+    };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    op()
+}
+
 pub(crate) fn write_with_kind(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
+    with_target_lock(root, rel, || write_locked(root, rel, content))
+}
+
+fn write_locked(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
     let p = resolve(root, rel, true)?;
     let exists = p.exists();
     if p == root || (exists && !p.is_file()) {
@@ -324,15 +355,17 @@ pub(crate) fn edit(
     if old.is_empty() {
         return Err(fail("old_string must not be empty"));
     }
-    let file = read(root, rel)?;
-    if file.truncated {
-        return Err(fail("Cannot safely edit a truncated file"));
-    }
-    let at = file.content.find(old).ok_or_else(|| fail("old_string was not found"))?;
-    if !replace_all && file.content[at + old.chars().next().unwrap().len_utf8()..].contains(old) {
-        return Err(fail("Multiple matches. Supply more context or set replace_all"));
-    }
-    write(root, rel, &file.content.replace(old, new))
+    with_target_lock(root, rel, || {
+        let file = read(root, rel)?;
+        if file.truncated {
+            return Err(fail("Cannot safely edit a truncated file"));
+        }
+        let at = file.content.find(old).ok_or_else(|| fail("old_string was not found"))?;
+        if !replace_all && file.content[at + old.chars().next().unwrap().len_utf8()..].contains(old) {
+            return Err(fail("Multiple matches. Supply more context or set replace_all"));
+        }
+        write_locked(root, rel, &file.content.replace(old, new)).map(|_| ())
+    })
 }
 
 fn skipped(name: &str) -> bool {
@@ -860,6 +893,28 @@ mod tests {
             PathBuf::from(r"\\srv\share\repo")
         );
     }
+    #[test]
+    fn parallel_edits_keep_every_field_across_path_aliases() {
+        const FIELDS: usize = 24;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        let contents = |value: &str| (0..FIELDS).map(|i| format!("field{i}={value}\n")).collect::<String>();
+        write(&root, "nested/data", &contents("old")).unwrap();
+        let start = std::sync::Barrier::new(FIELDS);
+        std::thread::scope(|scope| {
+            for i in 0..FIELDS {
+                let start = &start;
+                let (base, rel) = if i % 2 == 0 { (&root, "nested/./data") } else { (&nested, "data") };
+                scope.spawn(move || {
+                    start.wait();
+                    edit(base, rel, &format!("field{i}=old"), &format!("field{i}=new"), false).unwrap();
+                });
+            }
+        });
+        assert_eq!(read(&root, "nested/data").unwrap().content, contents("new"));
+    }
+
     #[test]
     fn read_windows_are_inclusive_and_edits_preserve_nonmatching_bytes() {
         let tmp = tempfile::tempdir().unwrap();
