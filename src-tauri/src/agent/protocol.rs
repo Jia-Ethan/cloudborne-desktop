@@ -96,6 +96,107 @@ fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
+// Redact before shortening or serializing so escaped whitespace or a
+// length cutoff cannot leave a token fragment in a transcript or failure.
+fn scrub(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("bearer")) {
+            let tail = &rest[6..];
+            let token = tail.trim_start();
+            if token.len() < tail.len() && !token.is_empty() {
+                out.push_str("[redacted]");
+                rest = &token[token.find(char::is_whitespace).unwrap_or(token.len())..];
+                continue;
+            }
+        }
+        if let Some(key) = rest.strip_prefix("sk-") {
+            let len = key.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
+            if len > 0 {
+                out.push_str("[redacted]");
+                rest = &key[len..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn previous_reply(turn: &store::Turn) -> String {
+    let mut parts = Vec::new();
+    for item in &turn.items {
+        match s(&item["type"]) {
+            "agent_message" => parts.push(s(&item["text"]).to_owned()),
+            "question" if item["status"] == "answered" => {
+                // Only the transcript's masked values are eligible for replay.
+                let Some(answers) = item["answers"].as_object() else { continue };
+                for (id, values) in answers {
+                    let question = item["questions"].as_array().into_iter().flatten()
+                        .find(|q| q["id"] == id.as_str());
+                    if question.is_some_and(|q| q["isSecret"] == true || q["is_secret"] == true
+                        || (id == "run" && matches!(s(&q["header"]), "Terminal" | "终端命令"))) {
+                        continue;
+                    }
+                    let label = question.and_then(|q| q["question"].as_str()).unwrap_or(id);
+                    let answer = values.as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                    if !answer.is_empty() {
+                        parts.push(format!("User answered {label} — {answer}"));
+                    }
+                }
+            }
+            "file_change" if item["status"].is_null() || item["status"] == "completed" => {
+                for change in item["changes"].as_array().into_iter().flatten() {
+                    if let Some(path) = change["path"].as_str() {
+                        parts.push(format!("File change ({}): {path}", s(&change["kind"])));
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    scrub(&parts.join("\n"))
+}
+
+fn relay_detail(body: &str, api_key: &str) -> String {
+    let body = body.trim();
+    let parsed = serde_json::from_str::<Value>(body);
+    let message = match &parsed {
+        Ok(value) => [
+            &value["error"]["message"], &value["message"], &value["error"]["detail"],
+            &value["detail"], &value["error"], value,
+        ].into_iter().filter_map(Value::as_str).find(|s| !s.trim().is_empty()).unwrap_or(""),
+        Err(_) if body.starts_with(['{', '[', '<']) => "",
+        Err(_) => body,
+    };
+    let mut detail = scrub(message);
+    if !api_key.is_empty() {
+        detail = detail.replace(api_key, "[redacted]");
+    }
+    detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(512).collect()
+}
+
+async fn relay_error(mut response: reqwest::Response, api_key: &str) -> Error {
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 16 * 1024 {
+            return Error::Api(format!("Relay HTTP {status}"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let detail = relay_detail(&String::from_utf8_lossy(&bytes), api_key);
+    if detail.is_empty() {
+        Error::Api(format!("Relay HTTP {status}"))
+    } else {
+        Error::Api(format!("Relay HTTP {status}: {detail}"))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Call {
     pub id: String,
@@ -124,15 +225,9 @@ impl Wire {
     pub fn history(self, session: &store::Session, opts: &SendOptions) -> Result<Vec<Value>> {
         let mut history = vec![];
         for turn in session.turns.iter().rev().skip(1).take(12).rev() {
-            let reply = turn
-                .items
-                .iter()
-                .filter(|i| i["type"] == "agent_message")
-                .map(|i| s(&i["text"]))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let reply = previous_reply(turn);
             if !reply.is_empty() {
-                history.push(json!({"role":"user","content":turn.prompt}));
+                history.push(json!({"role":"user","content":scrub(&turn.prompt)}));
                 history.push(json!({"role":"assistant","content":reply}));
             }
         }
@@ -213,7 +308,7 @@ impl Wire {
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
         if !res.status().is_success() {
-            return Err(Error::Api(format!("Relay HTTP {}", res.status())));
+            return Err(relay_error(res, &prep.api_key).await);
         }
         let mut reply = Reply::default();
         let mut buffer = vec![];
@@ -495,6 +590,102 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_retains_answers_and_edits_without_replaying_tool_data_or_secrets() {
+        use super::super::appserver::{mark_answered, question_item};
+        let mut question = question_item("private-call", &json!({"questions":[
+            {"id":"style","question":"How should it look?","options":[{"label":"unused choice"}]},
+            {"id":"secret","question":"Private","isSecret":true}
+        ]}));
+        mark_answered(&mut question, &BTreeMap::from([
+            ("style".into(), vec!["simple".into(), "sk-test_12-34".into()]),
+            ("secret".into(), vec!["hidden answer".into()]),
+        ]));
+        question["rawAnswers"] = json!({"secret":"unmasked"});
+        let session: store::Session = serde_json::from_value(json!({
+            "id":"session","title":"test","updated_at":1,
+            "turns":[
+                {"prompt":"Adjust sk-key1", "status":"done", "items":[
+                    {"type":"agent_message","text":"Ready Bearer \t token.a-b== now"},
+                    {"type":"reasoning","text":"internal"},
+                    {"type":"command_execution","aggregated_output":"private log"}
+                ]},
+                {"prompt":"Choose style","status":"stopped","items":[question,
+                    {"type":"question","status":"pending","answers":{"x":["unanswered"]}},
+                    {"type":"question","status":"answered","questions":[{"id":"run","header":"Terminal"}],
+                        "answers":{"run":["Allow for this task"]}}
+                ]},
+                {"prompt":"Apply","status":"done","items":[
+                    {"type":"file_change","status":"completed","changes":[
+                        {"kind":"update","path":"view.rs","diff":"private diff"},
+                        {"kind":"add","path":"sk-file1.txt"}
+                    ]},
+                    {"type":"file_change","status":"failed","changes":[{"path":"failed.rs"}]}
+                ]},
+                {"prompt":"old current","status":"running"}
+            ]
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"session","prompt":"continue"})).unwrap();
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let history = wire.history(&session, &opts).unwrap();
+            assert_eq!(history.len(), 7);
+            assert_eq!(history[6], json!({"role":"user","content":"continue"}));
+            for (i, message) in history.iter().enumerate() {
+                assert_eq!(message["role"], if i % 2 == 0 { "user" } else { "assistant" });
+            }
+            let text = json!(history).to_string();
+            for expected in ["Adjust", "Ready", "How should it look?", "simple", "update", "view.rs", "add", "[redacted]"] {
+                assert!(text.contains(expected), "{expected}");
+            }
+            for forbidden in ["sk-", "Bearer", "token.a", "unused choice", "private", "hidden answer",
+                "unmasked", "internal", "unanswered", "Allow for this task", "failed.rs", "old current"] {
+                assert!(!text.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn relay_details_are_decoded_before_redaction_and_truncation() {
+        let message = json!({"error":{"message":"请求失败 sk-a_AB-23, Bearer\n\t abc.1+/== end"},
+            "request":{"answers":{"q":["hidden answer"]}}});
+        assert_eq!(relay_detail(&message.to_string(), ""), "请求失败 [redacted], [redacted] end");
+        assert_eq!(relay_detail("denied bearer   opaque+token== again", ""), "denied [redacted] again");
+        assert_eq!(relay_detail("invalid key placeholder", "placeholder"), "invalid key [redacted]");
+        let detail = relay_detail(&format!("{}sk-testx", "字".repeat(510)), "");
+        assert_eq!(detail.chars().count(), 512);
+        assert!(!detail.contains("sk"));
+        assert_eq!(relay_detail(r#"{"answers":{"x":"private"}}"#, ""), "");
+        assert_eq!(relay_detail("<html>private</html>", ""), "");
+    }
+
+    #[tokio::test]
+    async fn non_success_responses_include_only_safe_upstream_detail_on_every_wire() {
+        use crate::api::test_relay::serve;
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
+        let (origin, seen) = serve(vec![
+            ("429 Too Many Requests", json!({"error":{"message":"quota exceeded sk-demo_1-A"},"extra":"unused"}).to_string()),
+            ("401 Unauthorized", json!({"message":"rejected Bearer\t test.abc+1=="}).to_string()),
+            ("503 Service Unavailable", "busy placeholder".into()),
+        ]).await;
+        let prep = Prepared {
+            network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+        };
+        for (wire, status, reason) in [
+            (Wire::Chat, "429", "quota exceeded"),
+            (Wire::Responses, "401", "rejected"),
+            (Wire::Messages, "503", "busy"),
+        ] {
+            let error = wire.stream(&prep, &opts, &[], "test", |_, _| {}).await.err().unwrap().to_string();
+            assert!(error.contains(&format!("Relay HTTP {status}")) && error.contains(reason));
+            assert!(error.contains("[redacted]"));
+            for needle in ["sk-", "Bearer", "test.abc", "unused", "placeholder"] {
+                assert!(!error.contains(needle));
+            }
+        }
+        assert_eq!(seen.await.unwrap().len(), 3);
+    }
 
     #[test]
     fn all_wires_offer_the_same_tool_contract_and_plain_choices() {
