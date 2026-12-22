@@ -30,7 +30,9 @@ fn string(p: &Path) -> String {
 // Use the same IPC spelling for directory entries and reads. Splitting
 // native components preserves literal backslashes in Unix filenames.
 fn relative_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root).expect("resolved project path")
+    let root = strip_windows_verbatim(root.to_owned());
+    let path = strip_windows_verbatim(path.to_owned());
+    path.strip_prefix(&root).expect("resolved project path")
         .iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
