@@ -552,6 +552,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn next_turn_receives_choices_and_paths_after_inspect_ask_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        workbench::write(&root, "welcome.txt", "Heading\nOld title\n").unwrap();
+        let invoke = |name, args: Value| stream(vec![json!({"choices":[{
+            "delta":{"tool_calls":[{"id":uid(),"function":{"name":name,"arguments":args.to_string()}}]},
+            "finish_reason":"tool_calls"
+        }]})]);
+        let finish = || stream(vec![json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]})]);
+        let (origin, seen) = serve(vec![
+            invoke("read_file", json!({"path":"welcome.txt","start_line":2})),
+            invoke("request_user_input", json!({"questions":[
+                {"id":"tone","question":"How should we greet people?","options":[
+                    {"label":"Friendly (Recommended)"},{"label":"Formal"}
+                ]}
+            ]})),
+            invoke("edit_file", json!({"path":"welcome.txt","old_string":"Old title","new_string":"Hi there!"})),
+            finish(), finish(),
+        ]).await;
+        let (mut session, mut opts, prep) = test_session(&root, origin, "deepseek");
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("tone".into(), vec!["Friendly (Recommended)".into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let (_tx, stop) = oneshot::channel();
+        let result = drive(&opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, answers).await.unwrap();
+        assert!(matches!(result, Outcome::Done));
+        assert_eq!(std::fs::read_to_string(root.join("welcome.txt")).unwrap(), "Heading\nHi there!\n");
+        let kinds: Vec<_> = session.turns[0].items.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["explore", "question", "file_change", "agent_message"]);
+        session.turns[0].status = "done".into();
+        session.account_id = Some(prep.owner.account_id);
+        session.origin = Some(prep.owner.origin.clone());
+        store::save(&root, &session).unwrap();
+        opts.prompt = "Keep the same greeting".into();
+        let mut reopened = store::begin_turn(&root, &opts.session, "test".into(), &prep.owner,
+            serde_json::from_value(json!({"prompt":opts.prompt,"status":"running"})).unwrap()).unwrap();
+        let (_, answers) = mpsc::unbounded_channel();
+        let (_tx, stop) = oneshot::channel();
+        let result = drive(&opts, &prep, &reservation(&opts, &prep), &mut reopened, &ch, stop, answers).await.unwrap();
+        assert!(matches!(result, Outcome::Done));
+        let requests = seen.await.unwrap();
+        let messages = &body(&requests[4])["messages"];
+        assert_eq!(messages[3]["content"], opts.prompt);
+        let summary = messages[2]["content"].as_str().unwrap();
+        for detail in ["How should we greet people?", "Friendly (Recommended)", "welcome.txt", "update", "Done"] {
+            assert!(summary.contains(detail), "missing {detail}");
+        }
+        assert!(!summary.contains("Old title") && !summary.contains("Hi there!"));
+    }
+
+    #[tokio::test]
     async fn deepseek_loop_streams_reasons_writes_answers_and_continues() {
         let dir = tempfile::tempdir().unwrap();
         let (origin,seen)=serve(vec![
