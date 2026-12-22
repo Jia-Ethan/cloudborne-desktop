@@ -658,7 +658,11 @@ pub async fn tools_status() -> Result<Vec<ToolStatus>> {
             let location = cli_location.clone().or_else(||desktop_location.clone());
             let ((cli_connected,desktop_connected), error) = match tools::surfaces(id, &home) {
                 Ok(c) => (c, None),
-                Err(e) => ((false,false), Some(e.to_string())),
+                Err(e) => {
+                    let cli = tools::scoped_status(id, &home, ConnectScope::Cli).unwrap_or_default().0;
+                    let desktop = id.desktop() && tools::scoped_status(id, &home, ConnectScope::Desktop).unwrap_or_default().1;
+                    ((cli, desktop), Some(e.to_string()))
+                },
             };
             ToolStatus {
                 id, name: id.display_name(), installed: location.is_some(), location,
@@ -815,10 +819,11 @@ async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, gr
     let uid = s.active_identified().await?;
     let (conn, owner) = connection(s, uid, tool, group_id, api_key_id).await?;
     if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
-    let backups = tools::apply(tool, home, scope, Some(&conn))?;
+    let pending = tools::Pending::start(tool, home, scope, &conn)?;
     let verification = async {
-        let (cli, desktop) = tools::surfaces(tool, home)?;
-        if (scope.cli() && !cli) || (scope.desktop() && tool.desktop() && !desktop) {
+        let (cli, desktop) = tools::scoped_status(tool, home, scope)?;
+        // Antigravity desktop environment changes are deferred until the relay accepts the key.
+        if (scope.cli() && !cli) || (scope.desktop() && tool.desktop() && tool != ToolId::Antigravity && !desktop) {
             return Err(Error::Config("Tool configuration verification failed".into()));
         }
         let ids = compatible_catalog(tool, s.client.probe_models(&conn.api_key, tool == ToolId::Antigravity).await?)?;
@@ -826,20 +831,20 @@ async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, gr
             return Err(Error::Api("Configured GPT model unavailable".into()));
         }
         if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
-        let _config = state::lock_config()?;
-        let mut st = state::load(home)?;
+        Ok(())
+    }.await;
+    if let Err(error) = verification {
+        pending.rollback()?;
+        return Err(error);
+    }
+    let backups = pending.finish(&conn, |st| {
         for (surface, name) in links(tool, ConnectScope::All) {
             let shared = tool == ToolId::Codex || (cfg!(windows) && tool == ToolId::Antigravity);
             if targets.iter().any(|(id,_)|*id==surface) || (shared && st.tool_keys.contains_key(&name)) {
                 st.tool_keys.insert(name,owner.clone());
             }
         }
-        state::save(home,&st)
-    }.await;
-    if let Err(error) = verification {
-        tools::apply(tool, home, scope, None)?;
-        return Err(error);
-    }
+    })?;
     Ok(ConnectResult {
         backups: backups.iter().map(|p| p.display().to_string()).collect(),
         models: conn.models.len(), verified: true,
@@ -1584,6 +1589,34 @@ mod auth_tests {
             assert_eq!(requests.len(),3);
             assert!(requests.iter().all(|req|req.starts_with("GET ")));
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_codex_key_rotation_preserves_both_surfaces_and_original_restore_data() {
+        use crate::session::tests::{session, sign_in};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut initial = tools::test_conn();
+        initial.models = vec!["gpt-5.4".into()];
+        tools::connect(ToolId::Codex,home,&initial).unwrap();
+        let cfg = tools::codex::config_path(home);
+        let auth = tools::codex::auth_path(home);
+        let before = || [std::fs::read(&cfg).unwrap(), std::fs::read(&auth).unwrap(), std::fs::read(state::path(home)).unwrap()];
+        let saved = before();
+        let (origin,seen) = serve(vec![
+            ok(json!({"items":[{"id":7,"name":"new","key":"dummy-new","status":"active"}]})),
+            ("200 OK",json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string()),
+            ("403 Forbidden","{}".into()),
+        ]).await;
+        let s = session(home,&origin);
+        sign_in(&s,3).await;
+        let err = connect_at(&s,home,ToolId::Codex,None,Some(7),ConnectScope::Cli).await.err().unwrap();
+        assert!(err.to_string().contains("403"));
+        assert_eq!(seen.await.unwrap().len(),3);
+        assert!(before() == saved);
+        assert_eq!(tools::surfaces(ToolId::Codex,home).unwrap(),(true,true));
+        tools::disconnect(ToolId::Codex,home).unwrap();
+        assert!(!auth.exists());
     }
 
     #[tokio::test]

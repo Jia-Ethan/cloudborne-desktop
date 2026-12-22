@@ -143,9 +143,15 @@ fn launch(home: &Path, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
     Ok(backups)
 }
 
-pub fn status(home: &Path) -> Result<(bool, bool)> {
+#[cfg(test)]
+fn status(home: &Path) -> Result<(bool, bool)> {
+    scoped_status(home, super::ConnectScope::All)
+}
+
+pub(super) fn scoped_status(home: &Path, scope: super::ConnectScope) -> Result<(bool, bool)> {
     let st = state::load(home)?;
-    let mut cli = st.previous.contains_key(SETTINGS)
+    let mut cli = scope.cli()
+        && st.previous.contains_key(SETTINGS)
         && managed::read(&settings_path(home))?["modelProvider"] == "gemini";
     if cli && !cfg!(windows) {
         for name in [".zshrc", ".bashrc"] {
@@ -158,7 +164,8 @@ pub fn status(home: &Path) -> Result<(bool, bool)> {
             }) && b.lines().any(|l| l == "unset GOOGLE_API_KEY");
         }
     }
-    let desktop = st.previous.contains_key(DESKTOP)
+    let desktop = scope.desktop()
+        && st.previous.contains_key(DESKTOP)
         && (managed::sandbox()
             || cfg!(windows)
             || (cfg!(target_os = "macos") && plist_path(home).exists())
@@ -168,7 +175,11 @@ pub fn status(home: &Path) -> Result<(bool, bool)> {
     Ok((cli, desktop))
 }
 
-pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+pub(super) fn files(
+    home: &Path,
+    scope: ConnectScope,
+    conn: Option<&Connection>,
+) -> Result<Vec<PathBuf>> {
     let on = conn.is_some();
     let mut backups = vec![];
     if scope.cli() {
@@ -188,6 +199,18 @@ pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Res
             backups.extend(shell(home, conn)?);
         }
     }
+    Ok(backups)
+}
+
+pub(super) fn environment(
+    home: &Path,
+    scope: ConnectScope,
+    conn: Option<&Connection>,
+) -> Result<Vec<PathBuf>> {
+    let on = conn.is_some();
+    let backups = vec![];
+    #[cfg(not(windows))]
+    let mut backups = backups;
     if scope.desktop() {
         #[cfg(target_os = "macos")]
         backups.extend(launch(home, conn)?);
@@ -238,6 +261,9 @@ pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply(h: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {
+        super::super::apply(super::super::ToolId::Antigravity, h, scope, conn)
+    }
     #[test]
     fn scopes_and_conflict_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();

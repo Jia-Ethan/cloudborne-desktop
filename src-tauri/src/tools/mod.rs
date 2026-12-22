@@ -9,6 +9,8 @@ pub mod detect;
 pub mod dsh;
 pub mod grok;
 mod managed;
+mod pending;
+pub use pending::Pending;
 pub mod pi;
 pub mod zcode;
 
@@ -142,14 +144,18 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn surfaces(tool: ToolId, home: &Path) -> Result<(bool, bool)> {
+    scoped_status(tool, home, ConnectScope::All)
+}
+
+pub fn scoped_status(tool: ToolId, home: &Path, scope: ConnectScope) -> Result<(bool, bool)> {
     Ok(match tool {
-        ToolId::Codex => codex::status(home)?,
+        ToolId::Codex => codex::scoped_status(home, scope)?,
         ToolId::Claude => (
-            claude::is_connected(home)?,
-            claude::desktop_connected(home)?,
+            scope.cli() && claude::is_connected(home)?,
+            scope.desktop() && claude::desktop_connected(home)?,
         ),
-        ToolId::Antigravity => antigravity::status(home)?,
-        ToolId::Zcode => zcode::status(home)?,
+        ToolId::Antigravity => antigravity::scoped_status(home, scope)?,
+        ToolId::Zcode => zcode::scoped_status(home, scope)?,
         ToolId::Grok => (grok::is_connected(home)?, false),
         ToolId::Pi => (pi::is_connected(home)?, false),
         ToolId::Dsh => (dsh::is_connected(home)?, false),
@@ -188,6 +194,17 @@ pub fn apply(
     conn: Option<&Connection>,
 ) -> Result<Vec<PathBuf>> {
     let _guard = crate::state::lock_config()?;
+    let mut backups = apply_files(tool, home, scope, conn)?;
+    backups.extend(apply_environment(tool, home, scope, conn)?);
+    Ok(backups)
+}
+
+fn apply_files(
+    tool: ToolId,
+    home: &Path,
+    scope: ConnectScope,
+    conn: Option<&Connection>,
+) -> Result<Vec<PathBuf>> {
     if scope == ConnectScope::Desktop && !tool.desktop() {
         return Err(crate::error::Error::Other("CLI only".into()));
     }
@@ -212,7 +229,7 @@ pub fn apply(
             }
             b
         }
-        ToolId::Antigravity => antigravity::apply(home, scope, conn)?,
+        ToolId::Antigravity => antigravity::files(home, scope, conn)?,
         ToolId::Zcode => zcode::apply(home, scope, conn)?,
         ToolId::Grok => {
             if let Some(c) = conn {
@@ -236,6 +253,18 @@ pub fn apply(
             }
         }
     };
+    Ok(backups)
+}
+
+fn apply_environment(
+    tool: ToolId,
+    home: &Path,
+    scope: ConnectScope,
+    conn: Option<&Connection>,
+) -> Result<Vec<PathBuf>> {
+    if tool == ToolId::Antigravity {
+        return antigravity::environment(home, scope, conn);
+    }
     #[cfg(windows)]
     if matches!(tool, ToolId::Codex | ToolId::Claude)
         && (conn.is_some() || !is_connected(tool, home)?)
@@ -243,7 +272,7 @@ pub fn apply(
         let vars: Vec<_> = conflicts(tool).iter().map(|k| (*k, None)).collect();
         managed::windows_env(home, &format!("{tool:?}.env"), &vars, conn.is_some())?;
     }
-    Ok(backups)
+    Ok(vec![])
 }
 
 #[cfg(test)]

@@ -71,7 +71,12 @@ fn provider(conn: &Connection) -> Value {
     })
 }
 
-pub fn status(home: &Path) -> Result<(bool, bool)> {
+#[cfg(test)]
+fn status(home: &Path) -> Result<(bool, bool)> {
+    scoped_status(home, super::ConnectScope::All)
+}
+
+pub(super) fn scoped_status(home: &Path, scope: super::ConnectScope) -> Result<(bool, bool)> {
     let [desktop, cli] = config_paths(home);
     let active = |p: &Path| -> Result<bool> {
         let doc = load(p)?;
@@ -85,7 +90,10 @@ pub fn status(home: &Path) -> Result<(bool, bool)> {
                     && v["models"].as_object().is_some_and(|m| !m.is_empty())
             }))
     };
-    Ok((active(&cli)?, active(&desktop)?))
+    Ok((
+        scope.cli() && active(&cli)?,
+        scope.desktop() && active(&desktop)?,
+    ))
 }
 
 pub fn apply(

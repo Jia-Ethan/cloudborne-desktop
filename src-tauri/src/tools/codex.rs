@@ -111,7 +111,12 @@ pub fn best_model(models: &[String]) -> Option<&str> {
 const SHARED: &str = "codex.shared";
 const AUTH: &str = "codex.auth";
 
-pub fn status(home: &Path) -> Result<(bool, bool)> {
+#[cfg(test)]
+fn status(home: &Path) -> Result<(bool, bool)> {
+    scoped_status(home, super::ConnectScope::All)
+}
+
+pub(super) fn scoped_status(home: &Path, scope: super::ConnectScope) -> Result<(bool, bool)> {
     if !is_connected(home)? {
         return Ok((false, false));
     }
@@ -122,14 +127,14 @@ pub fn status(home: &Path) -> Result<(bool, bool)> {
         .and_then(|p| p.get("cli"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let desktop = if st.previous.contains_key(AUTH) {
+    let desktop = if scope.desktop() && st.previous.contains_key(AUTH) {
         let doc = parse(&fsx::read_or_empty(&config_path(home))?)?;
         managed::read(&auth_path(home))?["OPENAI_API_KEY"].as_str()
             == doc["model_providers"][PROVIDER_ID]["experimental_bearer_token"].as_str()
     } else {
         false
     };
-    Ok((cli, desktop))
+    Ok((scope.cli() && cli, desktop))
 }
 
 pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Result<Vec<PathBuf>> {

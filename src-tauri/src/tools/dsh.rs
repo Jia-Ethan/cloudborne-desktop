@@ -75,7 +75,7 @@ fn profile_dirs(home: &Path) -> Vec<PathBuf> {
 
 /// Profiles to connect: every existing one built on `dsh-base`, plus the
 /// shipped templates DSH has not created yet.
-fn targets(home: &Path) -> Vec<PathBuf> {
+pub(super) fn targets(home: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = profile_dirs(home).into_iter().filter(|p| uses_base(p) == Some(true)).collect();
     for name in TEMPLATES {
         let dir = profiles_dir(home).join(name);
