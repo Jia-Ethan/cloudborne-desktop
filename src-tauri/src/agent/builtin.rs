@@ -1,17 +1,14 @@
 use super::{
     appserver::{self, emit, Answer},
     protocol::{Call, Wire},
-    instructions, store, Event, Outcome, Prepared, SendOptions,
+    instructions, store, Event, Outcome, Prepared, Reservation, SendOptions,
 };
 use crate::{
     error::{Error, Result},
     workbench::{self, sensitive},
 };
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Component, Path, PathBuf};
 use tauri::ipc::Channel;
 use tokio::sync::{mpsc, oneshot};
 
@@ -106,11 +103,12 @@ struct Turn<'a> {
     ch: &'a Channel<Event>,
     answers: mpsc::UnboundedReceiver<Answer>,
     work: &'a Path,
-    prompt: &'a str,
+    opts: &'a SendOptions,
+    reservation: &'a Reservation,
 }
 
 impl Turn<'_> {
-    async fn ask(&mut self, params: Value) -> Result<BTreeMap<String, Vec<String>>> {
+    async fn ask(&mut self, params: Value, command: bool) -> Result<Value> {
         let request = uid();
         if !params["questions"].as_array().is_some_and(|qs| {
             !qs.is_empty()
@@ -126,29 +124,64 @@ impl Turn<'_> {
         while let Some((id, answers)) = self.answers.recv().await {
             if id == request {
                 appserver::mark_answered(&mut item, &answers);
-                emit(self.session, self.ch, item);
-                return Ok(answers);
+                let shown = item["answers"].clone();
+                // Display the selection live, but never persist or replay terminal consent.
+                if command {
+                    let _ = self.ch.send(Event::Item { item: item.clone() });
+                    item.as_object_mut().unwrap().remove("answers");
+                    super::upsert(&mut self.session.turns.last_mut().expect("turn").items, item);
+                } else {
+                    emit(self.session, self.ch, item);
+                }
+                return Ok(shown);
             }
         }
         Err(fail("Answer channel closed"))
     }
+    async fn confirm_exec(&mut self, cmd: &str) -> Result<bool> {
+        if self.reservation.exec_allowed() {
+            return Ok(true);
+        }
+        let work = self.work.display();
+        let (header, question, options) = if self.opts.lang.starts_with("zh") {
+            ("终端命令", format!("允许在 {work} 中以你的账户权限运行这条命令吗？\n{cmd}"), json!([
+                {"label":"运行本次","description":"仅允许执行这一条命令"},
+                {"label":"本任务始终允许","description":"当前任务内后续命令不再重复询问"},
+                {"label":"取消","description":"不执行该命令"}
+            ]))
+        } else {
+            ("Terminal", format!("Run this command with your account permissions in {work}?\n{cmd}"), json!([
+                {"label":"Run once","description":"Allow this command once"},
+                {"label":"Allow for this task","description":"Allow commands in this task without asking again"},
+                {"label":"Cancel","description":"Do not run"}
+            ]))
+        };
+        let answers = self.ask(json!({"questions":[{
+            "id":"run","header":header,"question":question,"options":options
+        }]}), true).await?;
+        let Some([answer]) = answers["run"].as_array().map(Vec::as_slice) else {
+            return Ok(false);
+        };
+        Ok(match answer.as_str().unwrap_or_default() {
+            "Run" | "Run once" | "运行本次" => true,
+            "Allow for this task" | "本任务始终允许" => self.reservation.allow_task_exec(),
+            _ => false,
+        })
+    }
+
     async fn tool(&mut self, call: &Call) -> Result<String> {
         let args: Value =
             serde_json::from_str(&call.args).map_err(|_| fail("Invalid tool arguments"))?;
         let id = uid();
         match call.name.as_str() {
-            "request_user_input" => return Ok(json!(self.ask(args).await?).to_string()),
+            "request_user_input" => return Ok(self.ask(args, false).await?.to_string()),
             "exec" | "run_command" | "exec_command" => {
                 let cmd = args["command"]
                     .as_str()
                     .or_else(|| args["cmd"].as_str())
                     .ok_or_else(|| fail("Missing command"))?;
-                // An arbitrary shell has authority beyond the file tools. Only
-                // execute exactly the command displayed to, and approved by, the user.
-                let response=self.ask(json!({"questions":[{"id":"run","header":"Terminal",
-                    "question":format!("Run this command with your account permissions in {}?\n{}",self.work.display(),cmd),
-                    "options":[{"label":"Cancel","description":"Do not run"},{"label":"Run","description":"Allow this command once"}]}]})).await?;
-                if response.get("run").map(Vec::as_slice) != Some(&["Run".to_string()][..]) {
+                // Only answers to our own command prompt can grant shell access.
+                if !self.confirm_exec(cmd).await? {
                     return Ok("User declined command".into());
                 }
                 let mut item = json!({"id":id,"type":"command_execution","command":cmd,"status":"in_progress","aggregated_output":""});
@@ -176,7 +209,7 @@ impl Turn<'_> {
             ("list_files" | "glob" | "grep", None) => "",
             _ => required("path")?,
         };
-        let (base, rel) = target(self.work, self.prompt, path)?;
+        let (base, rel) = target(self.work, &self.opts.prompt, path)?;
         let (kind, target, output) = match call.name.as_str() {
             "list_files" => {
                 let entries = workbench::list(&base, &rel)?.into_iter()
@@ -222,7 +255,8 @@ impl Turn<'_> {
         );
         Ok(output)
     }
-    async fn run(&mut self, opts: &SendOptions, prep: &Prepared) -> Result<Outcome> {
+    async fn run(&mut self, prep: &Prepared) -> Result<Outcome> {
+        let opts = self.opts;
         let wire = Wire::for_vendor(&prep.vendor);
         let system = instructions::for_builtin(&opts.lang, self.work, opts.clarify);
         let mut history = wire.history(self.session, opts)?;
@@ -274,6 +308,7 @@ impl Turn<'_> {
 pub(super) async fn drive(
     opts: &SendOptions,
     prep: &Prepared,
+    reservation: &Reservation,
     session: &mut store::Session,
     ch: &Channel<Event>,
     stop: oneshot::Receiver<()>,
@@ -289,12 +324,13 @@ pub(super) async fn drive(
         ch,
         answers,
         work: &root,
-        prompt: &opts.prompt,
+        opts,
+        reservation,
     };
     let outcome = tokio::select! {
         biased;
         _=stop=>Ok(Outcome::Stopped),
-        result=turn.run(opts,prep)=>result,
+        result=turn.run(prep)=>result,
     };
     for item in &mut session.turns.last_mut().unwrap().items {
         if item["status"] == "pending" || item["status"] == "in_progress" {
@@ -314,6 +350,8 @@ pub(super) async fn drive(
 mod tests {
     use super::*;
     use crate::api::test_relay::serve;
+    use super::super::{reserve, SharedRuns};
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     fn stream(items: Vec<Value>) -> (&'static str, String) {
         (
@@ -344,6 +382,10 @@ mod tests {
         };
         (session, opts, prep)
     }
+    fn reservation(opts: &SendOptions, prep: &Prepared) -> Reservation {
+        reserve(SharedRuns::default(), &prep.owner, &opts.session).unwrap().reservation
+    }
+
     fn body(r: &str) -> Value {
         serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
@@ -356,10 +398,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         workbench::write(&root, "sub/a.rs", "top\nFind.me\nbottom\n").unwrap();
-        let (mut session, opts, _) = test_session(&root, String::new(), "openai");
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, prompt: &opts.prompt };
+        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &reservation(&opts, &prep) };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -404,14 +446,14 @@ mod tests {
         std::fs::write(&outside, "private").unwrap();
         let project = root.join("project");
         std::fs::create_dir(&project).unwrap();
-        let (mut session, opts, _) = test_session(&project, String::new(), "openai");
+        let (mut session, opts, prep) = test_session(&project, String::new(), "openai");
         session.turns.insert(0, serde_json::from_value(json!({
             "prompt":outside,"status":"done","items":[{"type":"agent_message","text":outside}]
         })).unwrap());
         workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &project, prompt: &opts.prompt };
+        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &project, opts: &opts, reservation: &reservation(&opts, &prep) };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -422,6 +464,91 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "private");
         assert_eq!(turn.session.turns[1].items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn localized_exec_approval_is_explicit_and_limited_to_the_live_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (lang, header, once, task, cancel) in [
+            ("zh-CN", "终端命令", "运行本次", "本任务始终允许", "取消"),
+            ("en", "Terminal", "Run once", "Allow for this task", "Cancel"),
+        ] {
+            let (mut session, mut opts, prep) = test_session(&root, String::new(), "openai");
+            opts.lang = lang.into();
+            opts.clarify = Some(false);
+            let runs = SharedRuns::default();
+            let active = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
+            let (tx, answers) = mpsc::unbounded_channel();
+            let responses = Mutex::new([vec![cancel], vec![once, task], vec![once], vec![task]].into_iter());
+            let ch = Channel::new(move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+                let event: Value = serde_json::from_str(&raw).unwrap();
+                let item = &event["item"];
+                if item["status"] == "pending" {
+                    let q = &item["questions"][0];
+                    assert_eq!(q["header"], header);
+                    assert!(q["question"].as_str().unwrap().ends_with("\necho hello"));
+                    let options = q["options"].as_array().unwrap();
+                    assert_eq!(options.iter().map(|o| o["label"].as_str().unwrap()).collect::<Vec<_>>(), [once, task, cancel]);
+                    let answer = responses.lock().unwrap().next().expect("asked after approval");
+                    tx.send((item["request"].as_str().unwrap().into(), BTreeMap::from([
+                        ("run".into(), answer.into_iter().map(String::from).collect())
+                    ]))).unwrap();
+                }
+                Ok(())
+            });
+            let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &active.reservation };
+            let command = |name| call(name, json!({"command":"echo hello"}));
+            for name in ["exec", "run_command"] {
+                assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
+                assert!(!turn.reservation.exec_allowed());
+            }
+            assert!(turn.tool(&command("exec_command")).await.unwrap().contains("hello"));
+            assert!(!turn.reservation.exec_allowed());
+            assert!(turn.tool(&command("exec")).await.unwrap().contains("hello"));
+            assert!(turn.reservation.exec_allowed());
+            assert!(turn.tool(&command("run_command")).await.unwrap().contains("hello"));
+            assert!(turn.session.turns[0].items.iter()
+                .filter(|item| item["type"] == "question")
+                .all(|item| item["status"] == "answered" && item.get("answers").is_none()));
+            drop(turn);
+            drop(active);
+            let next = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
+            assert!(next.reservation.exec_allowed());
+            assert!(!reservation(&opts, &prep).exec_allowed());
+            let other = store::Owner { account_id: 2, ..prep.owner.clone() };
+            let other_origin = store::Owner { origin: "another".into(), ..prep.owner.clone() };
+            for other in [other, other_origin] {
+                assert!(!reserve(runs.clone(), &other, &opts.session).unwrap().reservation.exec_allowed());
+            }
+            assert!(!reserve(runs.clone(), &prep.owner, &uid()).unwrap().reservation.exec_allowed());
+            drop(next);
+            session.account_id = Some(prep.owner.account_id);
+            session.origin = Some(prep.owner.origin.clone());
+            store::save(&root, &session).unwrap();
+            super::super::delete_at(&root, &runs, prep.owner.clone(), opts.session.clone()).await.unwrap();
+            assert!(!reserve(runs, &prep.owner, &opts.session).unwrap().reservation.exec_allowed());
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_cannot_be_undone_by_an_in_flight_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, opts, prep) = test_session(dir.path(), String::new(), "openai");
+        let runs = SharedRuns::default();
+        let mut active = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
+        assert!(active.reservation.allow_task_exec());
+        let deletion = super::super::delete_at(dir.path(), &runs, prep.owner.clone(), opts.session.clone());
+        let worker = async {
+            (&mut active.stop).await.unwrap();
+            assert!(!active.reservation.exec_allowed());
+            assert!(!active.reservation.allow_task_exec());
+            drop(active);
+        };
+        let (deleted, _) = tokio::join!(deletion, worker);
+        deleted.unwrap();
+        assert!(!reserve(runs, &prep.owner, &opts.session).unwrap().reservation.exec_allowed());
     }
 
     #[tokio::test]
@@ -461,7 +588,7 @@ mod tests {
         let (_tx, stop) = oneshot::channel();
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            drive(&opts, &prep, &mut session, &ch, stop, rx),
+            drive(&opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, rx),
         )
         .await
         .unwrap()
@@ -534,7 +661,7 @@ mod tests {
             let (_, rx) = mpsc::unbounded_channel();
             let ch = Channel::new(|_| Ok(()));
             assert!(matches!(
-                drive(&opts, &prep, &mut session, &ch, stop, rx)
+                drive(&opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, rx)
                     .await
                     .unwrap(),
                 Outcome::Done
@@ -574,7 +701,7 @@ mod tests {
             Ok(())
         });
         assert!(matches!(
-            drive(&opts, &prep, &mut session, &ch, stop, rx)
+            drive(&opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, rx)
                 .await
                 .unwrap(),
             Outcome::Stopped

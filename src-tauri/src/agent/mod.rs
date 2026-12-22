@@ -11,7 +11,7 @@ mod instructions;
 mod runtime;
 pub mod store;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -70,10 +70,17 @@ struct RunningTurn {
     answers: mpsc::UnboundedSender<appserver::Answer>,
 }
 
-/// Running turns by owner and session id.
+/// Guard task approvals and turn lifecycle with the same lock so a late
+/// answer cannot restore an approval after deletion. Never saved to Session.
+#[derive(Default)]
+struct RunState {
+    turns: HashMap<RunKey, RunningTurn>,
+    exec_approvals: HashSet<RunKey>,
+}
+
 #[derive(Default)]
 pub struct Runs {
-    turns: std::sync::Mutex<HashMap<RunKey, RunningTurn>>,
+    state: std::sync::Mutex<RunState>,
     /// Serialises runtime downloads.
     install: Mutex<()>,
 }
@@ -81,8 +88,8 @@ pub struct Runs {
 pub type SharedRuns = Arc<Runs>;
 
 impl Runs {
-    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<RunKey, RunningTurn>> {
-        self.turns.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, RunState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -93,9 +100,24 @@ struct Reservation {
     key: RunKey,
 }
 
+impl Reservation {
+    fn exec_allowed(&self) -> bool {
+        self.runs.state().exec_approvals.contains(&self.key)
+    }
+
+    fn allow_task_exec(&self) -> bool {
+        let mut state = self.runs.state();
+        if !state.turns.get(&self.key).is_some_and(|t| t.stop.is_some()) {
+            return false;
+        }
+        state.exec_approvals.insert(self.key.clone());
+        true
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.runs.turns().remove(&self.key);
+        self.runs.state().turns.remove(&self.key);
     }
 }
 
@@ -110,18 +132,18 @@ pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Regis
     let (stop_tx, stop) = oneshot::channel();
     let (answer_tx, answers) = mpsc::unbounded_channel();
     {
-        let mut turns = runs.turns();
-        if turns.contains_key(&key) {
+        let mut state = runs.state();
+        if state.turns.contains_key(&key) {
             return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
         }
-        turns.insert(key.clone(), RunningTurn { deleted: None, stop: Some(stop_tx), answers: answer_tx });
+        state.turns.insert(key.clone(), RunningTurn { deleted: None, stop: Some(stop_tx), answers: answer_tx });
     }
     Ok(Registered { reservation: Reservation { runs, key }, stop, answers })
 }
 
 /// Whether the given owner's session currently has an active turn in flight.
 pub async fn is_running(runs: &Runs, owner: &store::Owner, id: &str) -> bool {
-    runs.turns().contains_key(&(owner.clone(), id.to_owned()))
+    runs.state().turns.contains_key(&(owner.clone(), id.to_owned()))
 }
 
 /// `<app data>/agent`, holding the runtime, Codex's home and our sessions.
@@ -310,8 +332,8 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
 
     let session = {
         // Hold the turn lock through begin_turn so delete cannot race task creation.
-        let turns = reservation.runs.turns();
-        if turns.get(&reservation.key).is_some_and(|t| t.stop.is_some()) {
+        let state = reservation.runs.state();
+        if state.turns.get(&reservation.key).is_some_and(|t| t.stop.is_some()) {
             Some(store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?)
         } else {
             None
@@ -326,7 +348,7 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
         prepare_work(&root, &mut opts, &mut session).await?;
         let _ = ch.send(Event::session(&session));
         match opts.harness.as_deref().unwrap_or("builtin") {
-            "builtin" => builtin::drive(&opts,&prep,&mut session,&ch,stop_rx,answer_rx).await,
+            "builtin" => builtin::drive(&opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
             "codex" => {
                 let bin = tokio::select! {
                     _ = &mut stop_rx => return Ok(Outcome::Stopped),
@@ -366,7 +388,7 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
     };
     session.updated_at = chrono::Utc::now().timestamp();
     let saved = store::save_if_present(&root, &session);
-    if let Some(tx) = reservation.runs.turns().get_mut(&reservation.key).and_then(|t| t.deleted.take()) {
+    if let Some(tx) = reservation.runs.state().turns.get_mut(&reservation.key).and_then(|t| t.deleted.take()) {
         let _ = tx.send(session.worktree_branch.zip(session.workdir));
     }
     drop(reservation);
@@ -615,7 +637,7 @@ fn signal_stop(turn: Option<&mut RunningTurn>) {
 }
 
 pub async fn stop(runs: &Runs, owner: store::Owner, id: String) {
-    signal_stop(runs.turns().get_mut(&(owner, id)));
+    signal_stop(runs.state().turns.get_mut(&(owner, id)));
 }
 
 pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
@@ -624,9 +646,11 @@ pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> 
 
 async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
     let (stored, worker) = {
-        let mut turns = runs.turns();
+        let mut state = runs.state();
         let removed = store::delete(root, &id, &owner)?;
-        let worker = turns.get_mut(&(owner, id)).filter(|turn| turn.deleted.is_none()).map(|turn| {
+        let key = (owner, id);
+        state.exec_approvals.remove(&key);
+        let worker = state.turns.get_mut(&key).filter(|turn| turn.deleted.is_none()).map(|turn| {
             let (tx, rx) = oneshot::channel();
             turn.deleted = Some(tx);
             signal_stop(Some(turn));
@@ -649,7 +673,7 @@ async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) ->
 
 /// Passes the user's answer to a question to the turn that asked it.
 pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {
-    match runs.turns().get(&(owner, session)) {
+    match runs.state().turns.get(&(owner, session)) {
         Some(turn) if turn.answers.send((request, answers)).is_ok() => Ok(()),
         _ => Err(Error::Other(tr("这个问题已经失效", "This question is no longer open").into())),
     }
