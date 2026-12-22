@@ -140,7 +140,11 @@ fn default_model(models: &[String]) -> &str {
 
 pub fn is_connected(home: &Path) -> Result<bool> {
     let m = load(&models_path(home))?;
-    Ok(m.get("providers").and_then(|p| p.get(PROVIDER_ID)).is_some())
+    let Some(p) = m.get("providers").and_then(|p| p.get(PROVIDER_ID)) else { return Ok(false); };
+    let settings = load(&settings_path(home))?;
+    Ok(settings.get("defaultProvider").and_then(Value::as_str)==Some(PROVIDER_ID)
+        && ["apiKey","baseUrl","api"].iter().all(|k|p[*k].as_str().is_some_and(|v| !v.is_empty()))
+        && p["models"].as_array().is_some_and(|models|models.iter().any(|m|m.get("id")==settings.get("defaultModel"))))
 }
 
 pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {

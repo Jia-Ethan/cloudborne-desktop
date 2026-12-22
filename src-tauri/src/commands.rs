@@ -9,6 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::agent;
 
+use crate::state::{self, ToolKey};
 #[cfg(test)]
 use crate::api::ApiKey;
 use crate::api::{Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
@@ -760,7 +761,7 @@ fn compatible_catalog(tool: ToolId, mut models: Vec<String>) -> Result<Vec<Strin
     Ok(models)
 }
 
-async fn connection(s: &StationSession, uid: i64, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>) -> Result<Connection> {
+async fn connection(s: &StationSession, uid: i64, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>) -> Result<(Connection, ToolKey)> {
     let c = &s.client;
     let keys = s.authed_as(uid, |a| async move { c.keys(&a).await }).await?;
     let key = match (group_id, api_key_id) {
@@ -786,37 +787,63 @@ async fn connection(s: &StationSession, uid: i64, tool: ToolId, group_id: Option
             platform = groups.into_iter().find(|g| g.id == id).map(|g| g.platform).unwrap_or_default();
         }
     }
-    Ok(Connection { origin: c.origin().into(), api_key: key.key, models, platform })
+    let owner = ToolKey { origin: c.origin().into(), user_id: uid, id: key.id, managed: api_key_id.is_none() };
+    Ok((Connection { origin: c.origin().into(), api_key: key.key, models, platform }, owner))
+}
+
+// Keep post-write probes serialized with disconnects. The synchronous
+// config lock is released during I/O so MCP edits can still advance.
+static CONNECT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn links(tool: ToolId, scope: ConnectScope) -> Vec<(&'static str,String)> {
+    let mut out = vec![];
+    if scope.cli() { out.push(("cli", format!("{tool:?}.cli"))); }
+    if scope.desktop() && tool.desktop() { out.push(("desktop", format!("{tool:?}.desktop"))); }
+    out
 }
 
 #[tauri::command]
 pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>, scope: Option<ConnectScope>) -> Result<ConnectResult> {
     let s = &*s.current().await;
+    connect_at(s, &tools::home_dir(), tool, group_id, api_key_id, scope.unwrap_or_default()).await
+}
+
+async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, group_id: Option<i64>, api_key_id: Option<i64>, scope: ConnectScope) -> Result<ConnectResult> {
+    let _guard = CONNECT_LOCK.lock().await;
+    let targets = links(tool, scope);
+    if targets.is_empty() { return Err(Error::Config("CLI only".into())); }
     let uid = s.active_identified().await?;
-    let scope = scope.unwrap_or_default();
-    let conn = connection(s, uid, tool, group_id, api_key_id).await?;
+    let (conn, owner) = connection(s, uid, tool, group_id, api_key_id).await?;
     if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
-    let home = tools::home_dir();
-    let backups = tools::apply(tool, &home, scope, Some(&conn))?;
-    let (cli, desktop) = tools::surfaces(tool, &home)?;
-    let mut connected_surfaces = vec![];
-    if scope.cli() {
-        if !cli {return Err(Error::Config("CLI verification failed".into()));}
-        connected_surfaces.push("cli".into());
-    }
-    if scope.desktop() && tool.desktop() {
-        if !desktop {return Err(Error::Config("Desktop verification failed".into()));}
-        connected_surfaces.push("desktop".into());
-    }
-    let verified = s.client.probe_models(&conn.api_key, tool == ToolId::Antigravity).await
-        .and_then(|ids| compatible_catalog(tool, ids));
-    if let Err(error) = verified {
-        tools::apply(tool, &home, scope, None)?;
+    let backups = tools::apply(tool, home, scope, Some(&conn))?;
+    let verification = async {
+        let (cli, desktop) = tools::surfaces(tool, home)?;
+        if (scope.cli() && !cli) || (scope.desktop() && tool.desktop() && !desktop) {
+            return Err(Error::Config("Tool configuration verification failed".into()));
+        }
+        let ids = compatible_catalog(tool, s.client.probe_models(&conn.api_key, tool == ToolId::Antigravity).await?)?;
+        if tool == ToolId::Codex && tools::codex::best_model(&conn.models).is_some_and(|id| !ids.iter().any(|m| m==id)){
+            return Err(Error::Api("Configured GPT model unavailable".into()));
+        }
+        if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
+        let _config = state::lock_config()?;
+        let mut st = state::load(home)?;
+        for (surface, name) in links(tool, ConnectScope::All) {
+            let shared = tool == ToolId::Codex || (cfg!(windows) && tool == ToolId::Antigravity);
+            if targets.iter().any(|(id,_)|*id==surface) || (shared && st.tool_keys.contains_key(&name)) {
+                st.tool_keys.insert(name,owner.clone());
+            }
+        }
+        state::save(home,&st)
+    }.await;
+    if let Err(error) = verification {
+        tools::apply(tool, home, scope, None)?;
         return Err(error);
     }
     Ok(ConnectResult {
         backups: backups.iter().map(|p| p.display().to_string()).collect(),
-        models: conn.models.len(), verified: true, connected_surfaces,
+        models: conn.models.len(), verified: true,
+        connected_surfaces: targets.into_iter().map(|(surface,_)|surface.to_owned()).collect(),
         restart_hint: Some(tr("请完全退出并重新打开工具和终端", "Quit and reopen the tool and terminal").into()),
         warning: env_warning(tool),
     })
@@ -825,14 +852,27 @@ pub async fn connect_tool(s: State<'_, Session>, tool: ToolId, group_id: Option<
 #[tauri::command]
 pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool, scope: Option<ConnectScope>) -> Result<Vec<String>> {
     let s = &*s.current().await;
+    let _guard = CONNECT_LOCK.lock().await;
+    let scope = scope.unwrap_or_default();
     let home = tools::home_dir();
-    let backups = tools::apply(tool, &home, scope.unwrap_or_default(), None)?;
-    if delete_key && s.is_logged_in().await && !tools::is_connected(tool, &home)? {
+    let backups = tools::apply(tool, &home, scope, None)?;
+    let removed = {
+        let _config = state::lock_config()?;
+        let mut st = state::load(&home)?;
+        let mut removed = vec![];
+        for (_,name) in links(tool,scope) {
+            if let Some(k) = st.tool_keys.remove(&name) {
+                if k.managed && !removed.contains(&k) { removed.push(k); }
+            }
+        }
+        removed.retain(|k|!st.tool_keys.values().any(|other|other.user_id==k.user_id && other.origin==k.origin && other.id==k.id));
+        state::save(&home,&st)?;
+        removed
+    };
+    if delete_key && !removed.is_empty() && s.is_logged_in().await {
         let uid = s.active_identified().await?;
-        let name = key_name(tool);
         let c = &s.client;
-        let keys = s.authed_as(uid, |a| async move { c.keys(&a).await }).await?;
-        for k in keys.into_iter().filter(|k| k.name == name && k.group_id.is_some()) {
+        for k in removed.into_iter().filter(|k| k.origin==c.origin() && k.user_id==uid) {
             s.authed_as(uid, |a| async move { c.delete_key(&a, k.id).await }).await?;
         }
     }
@@ -1501,6 +1541,49 @@ mod auth_tests {
     use super::*;
     use crate::api::test_relay::{ok, serve};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn connect_existing_key_probes_after_install_and_undoes_rejection() {
+        use crate::session::tests::{session, sign_in};
+        for rejected in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().to_owned();
+            let cfg = tools::codex::config_path(&home);
+            let auth = tools::codex::auth_path(&home);
+            let original = "model = \"user\"\n";
+            crate::fsx::write_atomic(&cfg,original).unwrap();
+            let models = ("200 OK",json!({"data":[{"id":"gpt-5.4"},{"id":"deepseek-v4"}]}).to_string());
+            let mut count = 0;
+            let check = auth.clone();
+            let (origin, seen) = crate::api::test_relay::serve_with(vec![
+                ok(json!({"items":[{"id":6,"name":"omni","key":"dummy","status":"active","is_omni":true}]})),
+                models.clone(), if rejected {("401 Unauthorized","{}".into())} else { models },
+            ], move |_| {
+                count += 1;
+                assert_eq!(check.exists(),count==3);
+            }).await;
+            let s = session(&home,&origin);
+            sign_in(&s,3).await;
+            let result=connect_at(&s,&home,ToolId::Codex,None,Some(6),ConnectScope::All).await;
+            if rejected {
+                assert!(result.err().unwrap().to_string().contains("401"));
+                assert!(!auth.exists());
+                assert_eq!(crate::fsx::read_or_empty(&cfg).unwrap(),original);
+                assert!(!tools::is_connected(ToolId::Codex,&home).unwrap());
+            } else {
+                let result=result.unwrap();
+                assert!(result.verified);
+                assert_eq!(result.models,1);
+                assert_eq!(result.connected_surfaces,["cli","desktop"]);
+                let st=state::load(&home).unwrap();
+                assert_eq!(st.tool_keys.len(),2);
+                assert!(st.tool_keys.values().all(|key|!key.managed));
+            }
+            let requests=seen.await.unwrap();
+            assert_eq!(requests.len(),3);
+            assert!(requests.iter().all(|req|req.starts_with("GET ")));
+        }
+    }
 
     #[tokio::test]
     async fn auth_capabilities_distinguish_disabled_passkeys_from_probe_failure() {

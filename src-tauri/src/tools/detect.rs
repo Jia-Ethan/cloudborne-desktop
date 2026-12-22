@@ -105,7 +105,11 @@ fn children(root: &Path) -> impl Iterator<Item = PathBuf> {
 
 pub fn search_path(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|p| p.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     for d in extra_bin_dirs(home) {
         if !dirs.contains(&d) {
@@ -251,6 +255,7 @@ fn zcode_registry_app() -> Option<PathBuf> {
 /// Turn an installer registry value into an existing ZCode executable. Values
 /// may be an install directory, a quoted executable, or an executable followed
 /// by an icon index/arguments (for example `"D:\\zcode\\ZCode.exe",0`).
+#[cfg(any(windows, test))]
 fn existing_zcode_executable(raw: &str) -> Option<PathBuf> {
     let value = raw.trim();
     let path_text = if let Some(quoted) = value.strip_prefix('"') {
@@ -292,8 +297,24 @@ pub fn locate_cli(tool: ToolId, home: &Path) -> Option<PathBuf> {
         ToolId::Dsh => "dsh",
         ToolId::Grok => "grok",
     };
-    find_binary(home, name)
-        .filter(|p| !cfg!(windows) || locate_desktop(tool, home).as_ref() != Some(p))
+    let desktop = if cfg!(windows) {
+        locate_desktop(tool, home)
+    } else {
+        None
+    };
+    let is_cli = |p: &Path| {
+        !desktop.as_ref().is_some_and(|app| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&app.to_string_lossy())
+        })
+    };
+    find_binary(home, name).filter(|p| is_cli(p)).or_else(|| {
+        desktop.as_ref()?;
+        search_path(home)
+            .into_iter()
+            .flat_map(|dir| [dir.join(exe(name)), dir.join(format!("{name}.cmd"))])
+            .find(|p| p.is_file() && is_cli(p))
+    })
 }
 
 pub fn locate_desktop(tool: ToolId, home: &Path) -> Option<PathBuf> {

@@ -194,6 +194,11 @@ pub fn apply(
     let backups = match tool {
         ToolId::Codex => codex::apply(home, scope, conn)?,
         ToolId::Claude => {
+            if scope.desktop() && conn.is_some() {
+                for path in claude::desktop_paths(home) {
+                    managed::read(&path)?;
+                }
+            }
             let mut b = vec![];
             if scope.cli() {
                 b.extend(if let Some(c) = conn {
@@ -300,6 +305,23 @@ pub fn chat_model(id: &str) -> bool {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+    #[test]
+    fn all_scope_preflights_other_surface_and_missing_credentials_invalidate_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        let [mode, _, _, _] = claude::desktop_paths(h);
+        crate::fsx::write_atomic(&mode, "{bad").unwrap();
+        assert!(connect(ToolId::Claude, h, &test_conn()).is_err());
+        assert!(!claude::settings_path(h).exists());
+        connect(ToolId::Pi, h, &test_conn()).unwrap();
+        crate::fsx::write_atomic(&pi::models_path(h), r#"{"providers":{"cloudborne":{}}}"#)
+            .unwrap();
+        assert!(!is_connected(ToolId::Pi, h).unwrap());
+        connect(ToolId::Dsh, h, &test_conn()).unwrap();
+        crate::fsx::write_atomic(&dsh::env_path(h), "").unwrap();
+        assert!(!is_connected(ToolId::Dsh, h).unwrap());
+    }
+
     #[test]
     fn zcode_scope_is_independent_and_defaults_to_all() {
         let tmp = tempfile::tempdir().unwrap();

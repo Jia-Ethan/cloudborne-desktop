@@ -57,7 +57,18 @@ pub fn is_connected(home: &Path) -> Result<bool> {
         .and_then(|v| v.as_str());
     Ok(fsx::has_block(&text)?
         && selected.is_some_and(|m| {
-            m.starts_with(PREFIX) && doc.get("model").and_then(|t| t.get(m)).is_some()
+            m.starts_with(PREFIX)
+                && doc
+                    .get("model")
+                    .and_then(|t| t.get(m))
+                    .is_some_and(|model| {
+                        ["base_url", "api_key"].iter().all(|k| {
+                            model
+                                .get(k)
+                                .and_then(toml_edit::Item::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        })
+                    })
         }))
 }
 
@@ -135,7 +146,12 @@ pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
             {
                 if let Some(raw) = prev.get("default").and_then(|v| v.as_str()) {
                     let mut saved = parse(&format!("default ={raw}"))?;
-                    table.insert("default", saved.remove("default").unwrap());
+                    table.insert(
+                        "default",
+                        saved
+                            .remove("default")
+                            .ok_or_else(|| Error::Config("Invalid saved Grok default".into()))?,
+                    );
                 } else {
                     table.remove("default");
                 }

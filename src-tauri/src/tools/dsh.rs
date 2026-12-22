@@ -330,10 +330,19 @@ fn verify_list(path: &Path) -> impl Fn(&str) -> Result<()> + '_ {
 }
 
 pub fn is_connected(home: &Path) -> Result<bool> {
+    let env = fsx::read_or_empty(&env_path(home))?;
+    if !fsx::block_body(&env)?.is_some_and(|body|body.lines().any(|l|l.split_once('=').is_some_and(|(k,v)|k==KEY_ENV&&!v.trim().is_empty()))) {
+        return Ok(false);
+    }
     for dir in profile_dirs(home) {
-        if fsx::has_block(&fsx::read_or_empty(&patch_path(&dir))?)? {
-            return Ok(true);
-        }
+        let path = patch_path(&dir);
+        let raw = fsx::read_or_empty(&path)?;
+        if !fsx::has_block(&raw)? {continue;}
+        let rows = parse(&path,&raw)?;
+        let provider = rows.iter().rev().find(|r|row_id(r)==Some(PI_ROW))
+            .and_then(|r|r.get("config")?.get("providers")?.get(PROVIDER_ID));
+        if provider.is_some_and(|p|p.get("apiKeyEnv").and_then(Value::as_str)==Some(KEY_ENV)
+            && p.get("baseURL").and_then(Value::as_str).is_some_and(|v|!v.is_empty())) {return Ok(true);}
     }
     Ok(false)
 }

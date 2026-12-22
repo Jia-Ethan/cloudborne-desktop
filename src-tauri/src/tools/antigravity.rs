@@ -150,7 +150,12 @@ pub fn status(home: &Path) -> Result<(bool, bool)> {
     if cli && !cfg!(windows) {
         for name in [".zshrc", ".bashrc"] {
             let b = fsx::block_body(&fsx::read_or_empty(&home.join(name))?)?.unwrap_or_default();
-            cli &= b.contains(BASE) && b.contains(KEY) && b.contains("unset GOOGLE_API_KEY");
+            cli &= [BASE, KEY].iter().all(|name| {
+                b.lines().any(|l| {
+                    l.strip_prefix(&format!("export {name}="))
+                        .is_some_and(|v| !v.trim_matches('\'').is_empty())
+                })
+            }) && b.lines().any(|l| l == "unset GOOGLE_API_KEY");
         }
     }
     let desktop = st.previous.contains_key(DESKTOP)
@@ -167,6 +172,11 @@ pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Res
     let on = conn.is_some();
     let mut backups = vec![];
     if scope.cli() {
+        if !cfg!(windows) {
+            for name in [".zshrc", ".bashrc"] {
+                fsx::has_block(&fsx::read_or_empty(&home.join(name))?)?;
+            }
+        }
         backups.extend(managed::fields(
             home,
             SETTINGS,

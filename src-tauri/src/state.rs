@@ -18,9 +18,19 @@ pub struct State {
     #[serde(default)]
     pub previous: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_keys: BTreeMap<String, ToolKey>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_mcp: Option<McpChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolKey {
+    pub origin: String,
+    pub user_id: i64,
+    pub id: i64,
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! ZCode keeps providers in `~/.zcode/v2/config.json` (desktop app) and
 //! `~/.zcode/cli/config.json` (CLI). We add one provider entry with our own id
-//! to whichever of those files exist, and remove only that entry on disconnect.
+//! to each selected file and remove only that entry on disconnect.
 //! The relay's domestic-model groups are reached over the OpenAI-compatible
 //! endpoint.
 
@@ -22,21 +22,6 @@ pub fn config_paths(home: &Path) -> [PathBuf; 2] {
         z.join("v2").join("config.json"),
         z.join("cli").join("config.json"),
     ]
-}
-
-/// Files to write: the ones that already exist, or the desktop one if ZCode
-/// has never written any.
-#[cfg(test)]
-fn targets(home: &Path) -> Vec<PathBuf> {
-    let existing: Vec<_> = config_paths(home)
-        .into_iter()
-        .filter(|p| p.exists())
-        .collect();
-    if existing.is_empty() {
-        vec![config_paths(home)[0].clone()]
-    } else {
-        existing
-    }
 }
 
 fn load(path: &Path) -> Result<Map<String, Value>> {
@@ -86,19 +71,6 @@ fn provider(conn: &Connection) -> Value {
     })
 }
 
-#[cfg(test)]
-pub fn is_connected(home: &Path) -> Result<bool> {
-    for p in config_paths(home) {
-        if p.exists() {
-            let m = load(&p)?;
-            if m.get("provider").and_then(|v| v.get(PROVIDER_ID)).is_some() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 pub fn status(home: &Path) -> Result<(bool, bool)> {
     let [desktop, cli] = config_paths(home);
     let active = |p: &Path| -> Result<bool> {
@@ -135,11 +107,6 @@ pub fn apply(
     }
 }
 
-#[cfg(test)]
-pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
-    write(targets(home), conn)
-}
-
 fn write(paths: Vec<PathBuf>, conn: &Connection) -> Result<Vec<PathBuf>> {
     if conn.models.is_empty() {
         return Err(Error::Other(no_models("ZCode")));
@@ -152,8 +119,7 @@ fn write(paths: Vec<PathBuf>, conn: &Connection) -> Result<Vec<PathBuf>> {
             load(&p).map(|m| (p, raw, m))
         })
         .collect::<Result<_>>()?;
-    let mut backups = vec![];
-    for (path, raw, mut m) in loaded {
+    for (path, _, m) in &loaded {
         if !m.get("provider").map_or(true, Value::is_object) {
             return Err(Error::Config(tr_fmt!(
                 "{}: provider 不是对象",
@@ -161,6 +127,9 @@ fn write(paths: Vec<PathBuf>, conn: &Connection) -> Result<Vec<PathBuf>> {
                 path.display()
             )));
         }
+    }
+    let mut backups = vec![];
+    for (path, raw, mut m) in loaded {
         m.entry("provider")
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
@@ -182,11 +151,6 @@ fn write(paths: Vec<PathBuf>, conn: &Connection) -> Result<Vec<PathBuf>> {
         backups.extend(bak);
     }
     Ok(backups)
-}
-
-#[cfg(test)]
-pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
-    remove(config_paths(home).to_vec())
 }
 
 fn remove(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
@@ -218,7 +182,7 @@ fn remove(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::test_conn;
+    use crate::tools::{test_conn, ConnectScope};
     use std::fs;
 
     const USER: &str = r#"{
@@ -239,7 +203,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, USER).unwrap();
         }
-        connect(h.path(), &test_conn()).unwrap();
+        apply(h.path(), ConnectScope::All, Some(&test_conn())).unwrap();
         for p in config_paths(h.path()) {
             let v = read(&p);
             assert_eq!(v["provider"]["cloudborne"]["kind"], "openai-compatible");
@@ -252,12 +216,12 @@ mod tests {
                 .is_some());
             assert_eq!(v["provider"]["da6c-user"]["name"], "LGW");
         }
-        assert!(is_connected(h.path()).unwrap());
-        disconnect(h.path()).unwrap();
+        assert_eq!(status(h.path()).unwrap(), (true, true));
+        apply(h.path(), ConnectScope::All, None).unwrap();
         for p in config_paths(h.path()) {
             assert_eq!(read(&p), serde_json::from_str::<Value>(USER).unwrap());
         }
-        assert!(!is_connected(h.path()).unwrap());
+        assert_eq!(status(h.path()).unwrap(), (false, false));
     }
 
     #[test]
@@ -269,15 +233,15 @@ mod tests {
             serde_json::to_string_pretty(&serde_json::from_str::<Value>(USER).unwrap()).unwrap();
         assert!(!original.ends_with('\n'));
         fs::write(&desktop, &original).unwrap();
-        connect(h.path(), &test_conn()).unwrap();
-        disconnect(h.path()).unwrap();
+        apply(h.path(), ConnectScope::All, Some(&test_conn())).unwrap();
+        apply(h.path(), ConnectScope::All, None).unwrap();
         assert_eq!(fs::read_to_string(&desktop).unwrap(), original);
     }
 
     #[test]
     fn creates_desktop_config_when_none_exists() {
         let h = tempfile::tempdir().unwrap();
-        connect(h.path(), &test_conn()).unwrap();
+        apply(h.path(), ConnectScope::Desktop, Some(&test_conn())).unwrap();
         let [desktop, cli] = config_paths(h.path());
         assert!(desktop.exists());
         assert!(!cli.exists());
@@ -292,7 +256,7 @@ mod tests {
         }
         fs::write(&desktop, USER).unwrap();
         fs::write(&cli, "{ broken").unwrap();
-        assert!(connect(h.path(), &test_conn()).is_err());
+        assert!(apply(h.path(), ConnectScope::All, Some(&test_conn())).is_err());
         assert_eq!(fs::read_to_string(&desktop).unwrap(), USER);
     }
 
@@ -301,6 +265,6 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let mut c = test_conn();
         c.models.clear();
-        assert!(connect(h.path(), &c).is_err());
+        assert!(apply(h.path(), ConnectScope::All, Some(&c)).is_err());
     }
 }
