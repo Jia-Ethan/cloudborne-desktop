@@ -92,7 +92,7 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
     let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
     let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
     let canonical = workbench::project_root(parent)?;
-    if canonical != parent || sensitive(&canonical) {
+    if canonical != workbench::strip_windows_verbatim(parent.to_owned()) || sensitive(&canonical) {
         return Err(fail("Restricted path"));
     }
     Ok((canonical, name.to_string_lossy().into()))
@@ -236,9 +236,7 @@ impl Turn<'_> {
                     workbench::edit(&base, &rel, required("old_string")?, required("new_string")?, flag("replace_all")?)?;
                     "update"
                 } else {
-                    let kind = if base.join(&rel).exists() { "update" } else { "add" };
-                    workbench::write(&base, &rel, required("content")?)?;
-                    kind
+                    workbench::write_with_kind(&base, &rel, required("content")?)?
                 };
                 emit(
                     self.session,

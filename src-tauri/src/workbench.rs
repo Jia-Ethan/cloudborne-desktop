@@ -36,7 +36,7 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     if let Some(s) = path.to_str() {
         if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
             return PathBuf::from(format!(r"\\{unc}"));
@@ -102,6 +102,9 @@ fn linked(meta: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn project_root(path: &Path) -> Result<PathBuf> {
+    if path.components().any(|p| p == Component::ParentDir) {
+        return Err(fail("Path outside project"));
+    }
     let meta = path.symlink_metadata().map_err(|e| Error::io(path, e))?;
     if !meta.is_dir() || linked(&meta) {
         return Err(fail("Expected a project directory without links"));
@@ -119,7 +122,8 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
             _ => return Err(fail("Path outside project")),
         };
         if name.eq_ignore_ascii_case(".git")
-            || (cfg!(windows) && name.to_string_lossy().contains(':'))
+            || (cfg!(windows) && (name.to_string_lossy().contains(':')
+                || name.to_string_lossy().ends_with(['.', ' '])))
         {
             return Err(fail("Reserved project path"));
         }
@@ -211,11 +215,17 @@ fn utf8_text(mut bytes: Vec<u8>, truncated: bool) -> Result<String> {
     Ok(String::from_utf8(bytes).unwrap())
 }
 pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
+    write_with_kind(root, rel, content).map(|_| ())
+}
+
+pub(crate) fn write_with_kind(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
     let p = resolve(root, rel, true)?;
-    if p == root || (p.exists() && !p.is_file()) {
+    let exists = p.exists();
+    if p == root || (exists && !p.is_file()) {
         return Err(fail("Expected a regular file"));
     }
-    fsx::write_atomic(&p, content)
+    fsx::write_atomic(&p, content)?;
+    Ok(if exists { "update" } else { "add" })
 }
 
 fn check_agent_path(rel: &str) -> Result<()> {
@@ -970,6 +980,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let h = tmp.path().canonicalize().unwrap();
         write(&h, "src/a.txt", "你好").unwrap();
+        assert_eq!(write_with_kind(&h, "src/b.txt", "start").unwrap(), "add");
+        assert_eq!(write_with_kind(&h, "src/b.txt", "new").unwrap(), "update");
         assert!(list(&h, "").unwrap()[0].is_dir);
         assert_eq!(read(&h, "src/a.txt").unwrap().content, "你好");
         let native = Path::new("src").join("a.txt");
