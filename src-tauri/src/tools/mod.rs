@@ -162,6 +162,23 @@ pub fn scoped_status(tool: ToolId, home: &Path, scope: ConnectScope) -> Result<(
     })
 }
 
+/// Upgrade detection accepts v1. A newly written config must also have
+/// all v2 fields and match the exact connection being probed.
+pub fn verify_files(tool: ToolId, home: &Path, scope: ConnectScope, conn: &Connection) -> Result<()> {
+    let (cli, desktop) = scoped_status(tool, home, scope)?;
+    // Antigravity desktop is installed only after the relay probe succeeds.
+    let desktop_required = scope.desktop() && tool.desktop() && tool != ToolId::Antigravity;
+    let complete = match tool {
+        ToolId::Codex => codex::verified(home, conn)?,
+        ToolId::Claude if scope.cli() => claude::verified(home, conn)?,
+        _ => true,
+    };
+    if (scope.cli() && !cli) || (desktop_required && !desktop) || !complete {
+        return Err(crate::error::Error::Config("Tool configuration verification failed".into()));
+    }
+    Ok(())
+}
+
 pub fn is_connected(tool: ToolId, home: &Path) -> Result<bool> {
     surfaces(tool, home).map(|(a, b)| a || b)
 }
@@ -357,6 +374,45 @@ mod scope_tests {
         connect(ToolId::Dsh, h, &test_conn()).unwrap();
         crate::fsx::write_atomic(&dsh::env_path(h), "").unwrap();
         assert!(!is_connected(ToolId::Dsh, h).unwrap());
+    }
+
+    #[test]
+    fn v1_cli_configs_can_disconnect_or_upgrade_but_cannot_pass_v2_verification() {
+        use crate::{fsx, state};
+        use serde_json::json;
+        for tool in [ToolId::Claude, ToolId::Codex] {
+            for upgrade in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let h = tmp.path();
+                let mut c = test_conn();
+                c.models = vec!["gpt-5.4".into()];
+                if tool == ToolId::Claude {
+                    let settings = json!({"env":{"ANTHROPIC_AUTH_TOKEN":c.api_key,"ANTHROPIC_BASE_URL":c.origin}});
+                    fsx::write_atomic(&claude::settings_path(h), &settings.to_string()).unwrap();
+                    assert!(!is_connected(tool, h).unwrap());
+                    let mut st = state::State::default();
+                    st.previous.insert("claude".into(), serde_json::from_value(json!({
+                        "ANTHROPIC_AUTH_TOKEN":null,"ANTHROPIC_BASE_URL":null,"ANTHROPIC_API_KEY":null
+                    })).unwrap());
+                    state::save(h, &st).unwrap();
+                } else {
+                    let raw = "model_provider = 'cloudborne'\n# >>> cloudborne-desktop\n[model_providers.cloudborne]\n# <<< cloudborne-desktop\n";
+                    fsx::write_atomic(&codex::config_path(h), raw).unwrap();
+                }
+                assert_eq!(surfaces(tool, h).unwrap(), (true, false));
+                assert!(verify_files(tool, h, ConnectScope::Cli, &c).is_err());
+                if upgrade {
+                    apply(tool, h, ConnectScope::Cli, Some(&c)).unwrap();
+                    verify_files(tool, h, ConnectScope::Cli, &c).unwrap();
+                    let mut wrong = c.clone();
+                    wrong.api_key = "other".into();
+                    assert!(verify_files(tool, h, ConnectScope::Cli, &wrong).is_err());
+                }
+                apply(tool, h, ConnectScope::Cli, None).unwrap();
+                assert_eq!(surfaces(tool, h).unwrap(), (false, false));
+                assert!(state::load(h).unwrap().previous.is_empty());
+            }
+        }
     }
 
     #[test]

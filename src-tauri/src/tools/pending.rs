@@ -188,13 +188,13 @@ impl<'a> Pending<'a> {
     pub fn finish(
         self,
         conn: &Connection,
-        update: impl FnOnce(&mut state::State),
+        update: impl FnOnce(&mut state::State) -> Result<()>,
     ) -> Result<Vec<PathBuf>> {
         let (tool, home, scope) = (self.tool, self.home, self.scope);
         self.finish_with(
             |undo| super::apply_environment(tool, home, scope, Some(conn), undo),
             |mut st| {
-                update(&mut st);
+                update(&mut st)?;
                 state::save(home, &st)
             },
         )

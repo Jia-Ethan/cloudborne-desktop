@@ -26,12 +26,35 @@ fn parse(text: &str) -> Result<DocumentMut> {
     fsx::parse_toml(text, "~/.codex/config.toml")
 }
 
+// Accept the short marker alongside the annotated form. Normalize only complete
+// marker lines and keep the shared block parser's unbalanced-marker checks.
+fn read_config(home: &Path) -> Result<String> {
+    let raw = fsx::read_or_empty(&config_path(home))?;
+    Ok(raw
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.trim_end_matches(['\r', '\n']) == "# >>> cloudborne-desktop" {
+                line.replacen("# >>> cloudborne-desktop", fsx::BLOCK_BEGIN, 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect())
+}
+
 pub fn is_connected(home: &Path) -> Result<bool> {
-    let text = fsx::read_or_empty(&config_path(home))?;
+    let text = read_config(home)?;
     if !fsx::has_block(&text)? {
         return Ok(false);
     }
     let doc = parse(&text)?;
+    let v2 = state::load(home)?
+        .previous
+        .get(SHARED)
+        .is_some_and(|saved| saved.contains_key("disable_response_storage"));
+    if !v2 {
+        return Ok(doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID));
+    }
     let provider = doc.get("model_providers").and_then(|p| p.get(PROVIDER_ID));
     Ok(
         doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER_ID)
@@ -44,6 +67,30 @@ pub fn is_connected(home: &Path) -> Result<bool> {
                             .is_some_and(|v| !v.is_empty())
                     })
             }),
+    )
+}
+
+pub(super) fn verified(home: &Path, conn: &Connection) -> Result<bool> {
+    let doc = parse(&read_config(home)?)?;
+    let Some(provider) = doc.get("model_providers").and_then(|p| p.get(PROVIDER_ID)) else {
+        return Ok(false);
+    };
+    Ok(
+        doc.get("disable_response_storage").and_then(Item::as_bool) == Some(true)
+            && doc.get("model").and_then(Item::as_str) == best_model(&conn.models)
+            && provider.get("wire_api").and_then(Item::as_str) == Some("responses")
+            && provider.get("name").and_then(Item::as_str) == Some("Cloudborne")
+            && provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(false)
+            && provider.get("base_url").and_then(Item::as_str) == Some(conn.v1().as_str())
+            && provider
+                .get("experimental_bearer_token")
+                .and_then(Item::as_str)
+                == Some(conn.api_key.as_str())
+            && provider
+                .get("http_headers")
+                .and_then(|h| h.get("x-openai-actor-authorization"))
+                .and_then(Item::as_str)
+                == Some("local-image-extension"),
     )
 }
 
@@ -129,8 +176,14 @@ pub(super) fn scoped_status(home: &Path, scope: super::ConnectScope) -> Result<(
         .unwrap_or(true);
     let desktop = if scope.desktop() && st.previous.contains_key(AUTH) {
         let doc = parse(&fsx::read_or_empty(&config_path(home))?)?;
-        managed::read(&auth_path(home))?["OPENAI_API_KEY"].as_str()
-            == doc["model_providers"][PROVIDER_ID]["experimental_bearer_token"].as_str()
+        let auth = managed::read(&auth_path(home))?;
+        doc.get("model_providers")
+            .and_then(|p| p.get(PROVIDER_ID))
+            .and_then(|p| p.get("experimental_bearer_token"))
+            .and_then(Item::as_str)
+            .is_some_and(|token| {
+                !token.is_empty() && auth["OPENAI_API_KEY"].as_str() == Some(token)
+            })
     } else {
         false
     };
@@ -144,7 +197,7 @@ pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Res
         .get(SHARED)
         .and_then(|p| p.get("cli"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(fsx::has_block(&fsx::read_or_empty(&config_path(home))?)?);
+        .unwrap_or(fsx::has_block(&read_config(home)?)?);
     let had_desktop = st.previous.contains_key(AUTH);
     let cli = if scope.cli() { conn.is_some() } else { had_cli };
     let desktop = if scope.desktop() {
@@ -186,7 +239,7 @@ pub fn apply(home: &Path, scope: ConnectScope, conn: Option<&Connection>) -> Res
 
 pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {
     let path = config_path(home);
-    let original = fsx::read_or_empty(&path)?;
+    let original = read_config(home)?;
     // Reconnecting: keep the previous value recorded the first time.
     let recorded_prev = recorded_previous(&original)?;
     let without = fsx::strip_block(&original)?;
@@ -251,7 +304,7 @@ fn recorded_previous(text: &str) -> Result<Option<String>> {
 
 pub fn disconnect(home: &Path) -> Result<Vec<PathBuf>> {
     let path = config_path(home);
-    let original = fsx::read_or_empty(&path)?;
+    let original = read_config(home)?;
     if !fsx::has_block(&original)? {
         return Ok(vec![]);
     }

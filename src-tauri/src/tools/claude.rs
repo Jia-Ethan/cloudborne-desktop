@@ -69,8 +69,24 @@ pub fn is_connected(home: &Path) -> Result<bool> {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
     }) && !env.contains_key(API_KEY)
-        && env.get(QUIET) == Some(&json!("1"))
+        && (!st.previous[TOOL].contains_key(QUIET) || onboarding_complete(home, env)?))
+}
+
+fn onboarding_complete(home: &Path, env: &Map<String, Value>) -> Result<bool> {
+    Ok(env.get(QUIET) == Some(&json!("1"))
         && managed::read(&home.join(".claude.json"))?["hasCompletedOnboarding"] == true)
+}
+
+pub(super) fn verified(home: &Path, conn: &Connection) -> Result<bool> {
+    let m = load(&settings_path(home))?;
+    let Some(env) = env_of(&m) else {
+        return Ok(false);
+    };
+    Ok(
+        env.get(BASE_URL).and_then(Value::as_str) == Some(conn.origin.trim_end_matches('/'))
+            && env.get(TOKEN).and_then(Value::as_str) == Some(conn.api_key.as_str())
+            && onboarding_complete(home, env)?,
+    )
 }
 
 pub fn connect(home: &Path, conn: &Connection) -> Result<Vec<PathBuf>> {

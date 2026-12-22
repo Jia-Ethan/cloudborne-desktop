@@ -821,11 +821,7 @@ async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, gr
     if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
     let pending = tools::Pending::start(tool, home, scope, &conn)?;
     let verification = async {
-        let (cli, desktop) = tools::scoped_status(tool, home, scope)?;
-        // Antigravity desktop environment changes are deferred until the relay accepts the key.
-        if (scope.cli() && !cli) || (scope.desktop() && tool.desktop() && tool != ToolId::Antigravity && !desktop) {
-            return Err(Error::Config("Tool configuration verification failed".into()));
-        }
+        tools::verify_files(tool, home, scope, &conn)?;
         let ids = compatible_catalog(tool, s.client.probe_models(&conn.api_key, tool == ToolId::Antigravity).await?)?;
         if tool == ToolId::Codex && tools::codex::best_model(&conn.models).is_some_and(|id| !ids.iter().any(|m| m==id)){
             return Err(Error::Api("Configured GPT model unavailable".into()));
@@ -838,12 +834,11 @@ async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, gr
         return Err(error);
     }
     let backups = pending.finish(&conn, |st| {
-        for (surface, name) in links(tool, ConnectScope::All) {
-            let shared = tool == ToolId::Codex || (cfg!(windows) && tool == ToolId::Antigravity);
-            if targets.iter().any(|(id,_)|*id==surface) || (shared && st.tool_keys.contains_key(&name)) {
-                st.tool_keys.insert(name,owner.clone());
-            }
+        let actual = shared_links(tool, home)?.unwrap_or_else(|| targets.clone());
+        for (_, name) in actual {
+            st.tool_keys.insert(name, owner.clone());
         }
+        Ok(())
     })?;
     Ok(ConnectResult {
         backups: backups.iter().map(|p| p.display().to_string()).collect(),
@@ -854,34 +849,66 @@ async fn connect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, gr
     })
 }
 
+// Codex uses one provider for both clients. On Windows, both Antigravity
+// surfaces read the same HKCU environment. v1 may have no tool_keys record.
+fn shared_links(tool: ToolId, home: &std::path::Path) -> Result<Option<Vec<(&'static str, String)>>> {
+    if tool != ToolId::Codex && !(cfg!(windows) && tool == ToolId::Antigravity) {
+        return Ok(None);
+    }
+    let (cli, desktop) = tools::surfaces(tool, home)?;
+    let mut active = links(tool, ConnectScope::All);
+    active.retain(|(surface, _)| if *surface == "cli" { cli } else { desktop });
+    Ok(Some(active))
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct DisconnectResult {
+    pub backups: Vec<String>,
+    pub key_deleted: bool,
+}
+
 #[tauri::command]
-pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool, scope: Option<ConnectScope>) -> Result<Vec<String>> {
+pub async fn disconnect_tool(s: State<'_, Session>, tool: ToolId, delete_key: bool, scope: Option<ConnectScope>) -> Result<DisconnectResult> {
     let s = &*s.current().await;
+    disconnect_at(s, &tools::home_dir(), tool, delete_key, scope.unwrap_or_default()).await
+}
+
+async fn disconnect_at(s: &StationSession, home: &std::path::Path, tool: ToolId, delete_key: bool, scope: ConnectScope) -> Result<DisconnectResult> {
     let _guard = CONNECT_LOCK.lock().await;
-    let scope = scope.unwrap_or_default();
-    let home = tools::home_dir();
-    let backups = tools::apply(tool, &home, scope, None)?;
+    let backups = tools::apply(tool, home, scope, None)?;
     let removed = {
         let _config = state::lock_config()?;
-        let mut st = state::load(&home)?;
+        let mut st = state::load(home)?;
+        let retained = shared_links(tool, home)?.unwrap_or_default();
         let mut removed = vec![];
-        for (_,name) in links(tool,scope) {
+        for (_, name) in links(tool, scope) {
             if let Some(k) = st.tool_keys.remove(&name) {
-                if k.managed && !removed.contains(&k) { removed.push(k); }
+                for (_, sibling) in &retained {
+                    st.tool_keys.entry(sibling.clone()).or_insert_with(|| k.clone());
+                }
+                if k.managed && retained.is_empty() && !removed.contains(&k) {
+                    removed.push(k);
+                }
             }
         }
-        removed.retain(|k|!st.tool_keys.values().any(|other|other.user_id==k.user_id && other.origin==k.origin && other.id==k.id));
-        state::save(&home,&st)?;
+        removed.retain(|k| !st.tool_keys.values().any(|other|
+            other.user_id == k.user_id && other.origin == k.origin && other.id == k.id));
+        state::save(home, &st)?;
         removed
     };
+    let mut key_deleted = false;
     if delete_key && !removed.is_empty() && s.is_logged_in().await {
         let uid = s.active_identified().await?;
         let c = &s.client;
         for k in removed.into_iter().filter(|k| k.origin==c.origin() && k.user_id==uid) {
             s.authed_as(uid, |a| async move { c.delete_key(&a, k.id).await }).await?;
+            key_deleted = true;
         }
     }
-    Ok(backups.iter().map(|p| p.display().to_string()).collect())
+    Ok(DisconnectResult {
+        backups: backups.iter().map(|p| p.display().to_string()).collect(),
+        key_deleted,
+    })
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -1597,6 +1624,64 @@ mod auth_tests {
             let requests=seen.await.unwrap();
             assert_eq!(requests.len(),3);
             assert!(requests.iter().all(|req|req.starts_with("GET ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_update_tracks_legacy_cli_and_only_last_disconnect_deletes_key() {
+        use crate::session::tests::{session, sign_in};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let tool = ToolId::Codex;
+        let old = crate::fsx::append_block("model_provider = 'cloudborne'\n",
+            "[model_providers.cloudborne]\nwire_api = 'responses'\nbase_url = 'https://relay.example/v1'\nexperimental_bearer_token = 'dummy'").unwrap();
+        crate::fsx::write_atomic(&tools::codex::config_path(home), &old).unwrap();
+        let models = ("200 OK", json!({"data":[{"id":"gpt-5.4"}]}).to_string());
+        let (origin, seen) = serve(vec![
+            ok(json!({"items":[{"id":6,"name":key_name(tool),"group_id":4,"key":"dummy","status":"active"}]})),
+            models.clone(), models, ok(json!({})),
+        ]).await;
+        let s = session(home, &origin);
+        sign_in(&s, 3).await;
+        assert_eq!(tools::surfaces(tool, home).unwrap(), (true, false));
+        connect_at(&s, home, tool, Some(4), None, ConnectScope::Desktop).await.unwrap();
+        let mut st = state::load(home).unwrap();
+        assert_eq!(st.tool_keys["Codex.cli"], st.tool_keys["Codex.desktop"]);
+        assert!(st.tool_keys["Codex.cli"].managed);
+        // Reproduce an older desktop-only tracking record.
+        st.tool_keys.remove("Codex.cli");
+        state::save(home, &st).unwrap();
+        let result = disconnect_at(&s, home, tool, true, ConnectScope::Desktop).await.unwrap();
+        assert!(!result.key_deleted);
+        assert_eq!(tools::surfaces(tool, home).unwrap(), (true, false));
+        assert_eq!(state::load(home).unwrap().tool_keys["Codex.cli"].id, 6);
+        let result = disconnect_at(&s, home, tool, true, ConnectScope::Cli).await.unwrap();
+        assert!(result.key_deleted);
+        assert_eq!(serde_json::to_value(&result).unwrap(), json!({"backups":result.backups,"key_deleted":true}));
+        assert!(state::load(home).unwrap().tool_keys.is_empty());
+        assert!(seen.await.unwrap()[3].starts_with("DELETE /api/v1/keys/6 "));
+    }
+
+    #[tokio::test]
+    async fn disconnect_skips_unmanaged_unrequested_foreign_and_referenced_keys() {
+        use crate::session::tests::{session, sign_in};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let (origin, _) = serve(vec![]).await;
+        let s = session(home, &origin);
+        sign_in(&s, 3).await;
+        for reason in ["manual", "disabled", "account", "station", "referenced"] {
+            let mut st = state::State::default();
+            let key = ToolKey {
+                origin: if reason == "station" { "https://other.example".into() } else { origin.clone() },
+                user_id: if reason == "account" { 4 } else { 3 },
+                id: 10, managed: reason != "manual",
+            };
+            st.tool_keys.insert("Codex.cli".into(), key.clone());
+            if reason == "referenced" { st.tool_keys.insert("Pi.cli".into(), key); }
+            state::save(home, &st).unwrap();
+            let result = disconnect_at(&s, home, ToolId::Codex, reason != "disabled", ConnectScope::Cli).await.unwrap();
+            assert_eq!(result, DisconnectResult { backups: vec![], key_deleted: false });
         }
     }
 
