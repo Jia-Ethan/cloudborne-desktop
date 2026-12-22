@@ -148,10 +148,13 @@ fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let session: Session = serde_json::from_str(&text)
+    let mut session: Session = serde_json::from_str(&text)
         .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
     if session.id != id {
         return Err(Error::Config("Session id does not match filename".into()));
+    }
+    if session.harness.is_none() && session.thread_id.is_some() {
+        session.harness = Some("codex".into());
     }
     Ok(Some(session))
 }
@@ -241,16 +244,16 @@ pub fn update(root: &Path, id: &str, owner: &Owner, patch: Patch) -> Result<Summ
     Ok(Summary::of(&s))
 }
 
-pub fn delete(root: &Path, id: &str, owner: &Owner) -> Result<()> {
+pub fn delete(root: &Path, id: &str, owner: &Owner) -> Result<Option<Session>> {
     let _guard = lock_writes()?;
-    let Some(session) = load(root, id)? else { return Ok(()) };
+    let Some(session) = load(root, id)? else { return Ok(None) };
     if !owner.owns(&session) {
         return Err(task_not_found());
     }
     let p = path(root, id)?;
     match fs::remove_file(&p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(Some(session)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io(&p, e)),
     }
 }

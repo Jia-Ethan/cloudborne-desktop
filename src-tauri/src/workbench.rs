@@ -449,6 +449,17 @@ pub async fn create(root: &Path, label: Option<&str>) -> Result<WorktreeCreated>
         base_workdir: string(&base),
     })
 }
+pub(super) async fn remove_managed(path: &str, branch: &str) -> Result<()> {
+    let root = directory(path)?;
+    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !name.starts_with("cloudborne-") || branch != format!("cloudborne/{name}")
+        || checked(git(&root, &["branch", "--show-current"]).await?)?.trim_end() != branch
+    {
+        return Err(fail("Worktree is no longer managed by this session"));
+    }
+    remove(&root).await
+}
+
 pub async fn remove(root: &Path) -> Result<()> {
     let marker = root.join(".git");
     if !marker.is_file() || marker.is_symlink() {

@@ -30,19 +30,7 @@ use crate::tools;
 
 pub use store::{Session as StoredSession, Summary};
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Event {
-    /// The Codex runtime is being downloaded; `percent` is None before the size is known.
-    Runtime { percent: Option<u8> },
-    Item { item: Value },
-    /// Streamed text for an item: `field` of the item with `id` grows by
-    /// `text`, and the item is created with `item_type` if it isn't there yet.
-    Delta { id: String, item_type: &'static str, field: &'static str, text: String },
-    Done,
-    Stopped,
-    Failed { kind: &'static str, message: String },
-}
+pub use protocol::Event;
 
 #[derive(Debug, Deserialize)]
 pub struct Attachment {
@@ -73,6 +61,9 @@ pub struct SendOptions {
 type RunKey = (store::Owner, String);
 
 struct RunningTurn {
+    // Deletion waits for the worker to release the checkout, including a
+    // worktree that was still being created when the session disappeared.
+    deleted: Option<oneshot::Sender<Option<(String, String)>>>,
     stop: Option<oneshot::Sender<()>>,
     answers: mpsc::UnboundedSender<appserver::Answer>,
 }
@@ -121,7 +112,7 @@ pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Regis
         if turns.contains_key(&key) {
             return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
         }
-        turns.insert(key.clone(), RunningTurn { stop: Some(stop_tx), answers: answer_tx });
+        turns.insert(key.clone(), RunningTurn { deleted: None, stop: Some(stop_tx), answers: answer_tx });
     }
     Ok(Registered { reservation: Reservation { runs, key }, stop, answers })
 }
@@ -254,8 +245,11 @@ pub struct Prepared {
 
 async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::Session) -> Result<()> {
     use crate::workbench;
+    if opts.harness.is_none() {
+        opts.harness = session.saved_harness().map(str::to_owned);
+    }
     let requested = opts.workdir.as_deref().filter(|s| !s.trim().is_empty());
-    let legacy = session.thread_id.is_some() && session.harness.is_none()
+    let legacy = session.thread_id.is_some() && requested.is_none()
         && session.workdir.is_none() && opts.harness.as_deref() == Some("codex");
     let mut work = match requested.or(session.workdir.as_deref()) {
         Some(dir) => workbench::directory(dir)?,
@@ -278,21 +272,22 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
             session.worktree_branch = None;
         }
     }
-    if opts.use_worktree == Some(true) && session.worktree_branch.is_none() {
+    if !legacy && opts.use_worktree == Some(true) && session.worktree_branch.is_none() {
         let created = workbench::create(&work, Some(&session.title)).await?;
         work = PathBuf::from(created.worktree_path);
         session.base_workdir = Some(created.base_workdir);
         session.worktree_branch = Some(created.branch);
     }
-    let resume_legacy = legacy && requested.is_none() && session.worktree_branch.is_none();
     opts.workdir = Some(work.to_string_lossy().into_owned());
-    if !resume_legacy && (session.harness != opts.harness || session.workdir != opts.workdir) {
+    if !legacy && (session.saved_harness() != opts.harness.as_deref() || session.workdir != opts.workdir) {
         session.thread_id = None;
     }
     if opts.harness.as_deref() == Some("codex") && opts.effort.is_empty() {
         opts.effort = "medium".into();
     }
-    session.workdir = opts.workdir.clone();
+    if !legacy {
+        session.workdir = opts.workdir.clone();
+    }
     session.model = Some(opts.model.clone());
     session.harness = opts.harness.clone();
     store::save_if_present(root, session)
@@ -327,6 +322,7 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
     };
     let outcome = async {
         prepare_work(&root, &mut opts, &mut session).await?;
+        let _ = ch.send(Event::session(&session));
         match opts.harness.as_deref().unwrap_or("builtin") {
             "builtin" => builtin::drive(&opts,&prep,&mut session,&ch,stop_rx,answer_rx).await,
             "codex" => {
@@ -368,6 +364,9 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
     };
     session.updated_at = chrono::Utc::now().timestamp();
     let saved = store::save_if_present(&root, &session);
+    if let Some(tx) = reservation.runs.turns().get_mut(&reservation.key).and_then(|t| t.deleted.take()) {
+        let _ = tx.send(session.worktree_branch.zip(session.workdir));
+    }
     drop(reservation);
     saved?;
     let _ = ch.send(event);
@@ -618,9 +617,31 @@ pub async fn stop(runs: &Runs, owner: store::Owner, id: String) {
 }
 
 pub async fn delete(runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
-    let mut turns = runs.turns();
-    store::delete(&root(), &id, &owner)?;
-    signal_stop(turns.get_mut(&(owner, id)));
+    delete_at(&root(), runs, owner, id).await
+}
+
+async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) -> Result<()> {
+    let (stored, worker) = {
+        let mut turns = runs.turns();
+        let removed = store::delete(root, &id, &owner)?;
+        let worker = turns.get_mut(&(owner, id)).filter(|turn| turn.deleted.is_none()).map(|turn| {
+            let (tx, rx) = oneshot::channel();
+            turn.deleted = Some(tx);
+            signal_stop(Some(turn));
+            rx
+        });
+        (removed.and_then(|s| s.worktree_branch.zip(s.workdir)), worker)
+    };
+    let current = match worker {
+        Some(rx) => rx.await.ok().flatten(),
+        None => None,
+    };
+    let stored = stored.filter(|p| Some(p) != current.as_ref());
+    for (branch, path) in current.into_iter().chain(stored) {
+        // Session deletion has committed. Keep local changes and branches, and
+        // never force removal if the checkout changed hands or Git refuses.
+        let _ = crate::workbench::remove_managed(&path, &branch).await;
+    }
     Ok(())
 }
 
@@ -698,6 +719,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_codex_resumes_repeatedly_without_persisting_home() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let owner = store::Owner { account_id: 3, origin: "https://relay.example".into() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut session: store::Session = serde_json::from_value(json!({
+            "id":id, "updated_at":1, "title":"legacy", "thread_id":"original",
+            "origin":owner.origin, "account_id":owner.account_id
+        })).unwrap();
+        store::save(root, &session).unwrap();
+        assert_eq!(store::load_visible(root, &id, &owner).unwrap().harness.as_deref(), Some("codex"));
+        assert_eq!(store::list(root, &owner)[0].harness.as_deref(), Some("codex"));
+        assert_eq!(store::search(root, &owner, "legacy", 1)[0].task.harness.as_deref(), Some("codex"));
+        for harness in [None, Some("codex"), None] {
+            let mut opts = serde_json::from_value(json!({
+                "session":id, "prompt":"continue", "harness":harness
+            })).unwrap();
+            prepare_work(root, &mut opts, &mut session).await.unwrap();
+            assert_eq!(opts.harness.as_deref(), Some("codex"));
+            assert_eq!(opts.workdir.map(PathBuf::from), Some(tools::home_dir().canonicalize().unwrap()));
+            session = store::for_turn(root, &id, &owner).unwrap().unwrap();
+            assert_eq!(session.thread_id.as_deref(), Some("original"));
+            assert_eq!(session.workdir, None);
+        }
+        let mut opts = serde_json::from_value(json!({
+            "session":id, "prompt":"move", "workdir":root
+        })).unwrap();
+        prepare_work(root, &mut opts, &mut session).await.unwrap();
+        assert!(session.thread_id.is_none());
+        assert!(session.workdir.is_some());
+    }
+
+    #[tokio::test]
     async fn worktree_and_model_survive_reopen_and_harness_change() {
         use serde_json::json;
         let tmp = tempfile::tempdir().unwrap();
@@ -723,6 +778,10 @@ mod tests {
         })).unwrap();
         prepare_work(root, &mut opts, &mut first).await.unwrap();
         assert_eq!(opts.effort, "medium");
+        assert_eq!(serde_json::to_value(Event::session(&first)).unwrap(), json!({
+            "type":"session", "workdir":first.workdir, "base_workdir":first.base_workdir,
+            "worktree_branch":first.worktree_branch, "harness":"codex", "model":"gpt-5.4"
+        }));
         first.thread_id = Some("saved-thread".into());
         store::save_if_present(root, &first).unwrap();
         let mut next = begin();
@@ -742,7 +801,18 @@ mod tests {
         prepare_work(root, &mut opts, &mut next).await.unwrap();
         assert!(next.thread_id.is_none());
         assert_eq!(next.workdir, first.workdir);
-        crate::workbench::remove(Path::new(next.workdir.as_ref().unwrap())).await.unwrap();
+        let clean = PathBuf::from(next.workdir.unwrap());
+        let runs = Runs::default();
+        delete_at(root, &runs, owner.clone(), id.clone()).await.unwrap();
+        assert!(!clean.exists());
+        let mut dirty = begin();
+        opts.workdir = Some(repo.display().to_string());
+        prepare_work(root, &mut opts, &mut dirty).await.unwrap();
+        let file = Path::new(dirty.workdir.as_ref().unwrap()).join("pending.txt");
+        std::fs::write(&file, "keep").unwrap();
+        delete_at(root, &runs, owner.clone(), id.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
+        assert!(store::list(root, &owner).is_empty());
     }
 
     #[test]

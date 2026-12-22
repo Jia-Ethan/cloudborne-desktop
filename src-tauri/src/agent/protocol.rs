@@ -2,8 +2,42 @@
 //! tool call IDs, signatures and reasoning context. Keep them out of history.
 use super::{store, Prepared, SendOptions};
 use crate::error::{Error, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Session {
+        workdir: Option<String>,
+        base_workdir: Option<String>,
+        worktree_branch: Option<String>,
+        harness: Option<String>,
+        model: Option<String>,
+    },
+    /// The Codex runtime is being downloaded; `percent` is None before the size is known.
+    Runtime { percent: Option<u8> },
+    Item { item: Value },
+    /// Streamed text for an item: `field` of the item with `id` grows by
+    /// `text`, and the item is created with `item_type` if it isn't there yet.
+    Delta { id: String, item_type: &'static str, field: &'static str, text: String },
+    Done,
+    Stopped,
+    Failed { kind: &'static str, message: String },
+}
+
+impl Event {
+    pub(super) fn session(s: &store::Session) -> Self {
+        Self::Session {
+            workdir: s.workdir.clone(),
+            base_workdir: s.base_workdir.clone(),
+            worktree_branch: s.worktree_branch.clone(),
+            harness: s.harness.clone(),
+            model: s.model.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Wire {
