@@ -21,12 +21,53 @@ fn fail(msg: &str) -> Error {
 fn uid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+const TOOL_LIMIT: usize = 64 * 1024;
+
 fn bounded(mut s: String) -> String {
-    if s.len() > 64 * 1024 {
-        s.truncate(s.floor_char_boundary(64 * 1024));
+    if s.len() > TOOL_LIMIT {
+        s.truncate(s.floor_char_boundary(TOOL_LIMIT));
         s.push_str("\n[truncated]");
     }
     s
+}
+
+// Keep tool results valid JSON even when quotes or Unicode make them
+// exceed the wire budget. Shorten arrays only between complete records.
+fn records(entries: impl IntoIterator<Item = impl serde::Serialize>) -> String {
+    let mut out = String::from("[");
+    for entry in entries {
+        let encoded = json!(entry).to_string();
+        if out.len() + encoded.len() + 2 > TOOL_LIMIT {
+            break;
+        }
+        if out.len() > 1 {
+            out.push(',');
+        }
+        out.push_str(&encoded);
+    }
+    out.push(']');
+    out
+}
+
+fn window_json(mut window: workbench::LineWindow) -> String {
+    loop {
+        let json = json!(window).to_string();
+        if json.len() <= TOOL_LIMIT || window.content.is_empty() {
+            return json;
+        }
+        let cut = window.content.floor_char_boundary(window.content.len() / 2);
+        let end = window.content[..cut].rfind('\n').filter(|n| *n > 0).unwrap_or(cut);
+        window.content.truncate(end);
+        window.truncated = true;
+        window.end_line = window.start_line - 1 + window.content.lines().count();
+    }
+}
+
+fn optional_line(args: &Value, name: &str) -> Result<Option<usize>> {
+    args.get(name).map(|v| {
+        v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+            .ok_or_else(|| fail("Expected a positive integer line number"))
+    }).transpose()
 }
 
 // Only an exact absolute reference in the current user's prompt can grant
@@ -53,11 +94,11 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
     }
     let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
     let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
-    let parent = workbench::directory(&parent.to_string_lossy())?;
-    if sensitive(&parent) {
+    let canonical = workbench::project_root(parent)?;
+    if canonical != parent || sensitive(&canonical) {
         return Err(fail("Restricted path"));
     }
-    Ok((parent, name.to_string_lossy().into()))
+    Ok((canonical, name.to_string_lossy().into()))
 }
 
 struct Turn<'a> {
@@ -124,35 +165,62 @@ impl Turn<'_> {
             }
             _ => (),
         }
-        let path = args["path"].as_str().unwrap_or("");
+        let required = |name: &str| {
+            args[name].as_str().ok_or_else(|| Error::Other(format!("Missing string {name}")))
+        };
+        let flag = |name: &str| match args.get(name) {
+            None => Ok(false),
+            Some(v) => v.as_bool().ok_or_else(|| fail("Expected a boolean")),
+        };
+        let path = match (call.name.as_str(), args.get("path")) {
+            ("list_files" | "glob" | "grep", None) => "",
+            _ => required("path")?,
+        };
         let (base, rel) = target(self.work, self.prompt, path)?;
-        match call.name.as_str() {
-            "list_files" => Ok(json!(workbench::list(&base, &rel)?
-                .into_iter()
-                .filter(|e| !sensitive(Path::new(&e.rel_path)))
-                .take(500)
-                .collect::<Vec<_>>())
-            .to_string()),
-            "read_file" => Ok(json!(workbench::read(&base, &rel)?).to_string()),
-            "write_file" => {
-                let content = args["content"]
-                    .as_str()
-                    .ok_or_else(|| fail("Missing content"))?;
-                let kind = if base.join(&rel).exists() {
+        let (kind, target, output) = match call.name.as_str() {
+            "list_files" => {
+                let entries = workbench::list(&base, &rel)?.into_iter()
+                    .filter(|e| !sensitive(Path::new(&e.rel_path))).take(500);
+                ("list", if path.is_empty() { "." } else { path }, records(entries))
+            }
+            "glob" => {
+                let pattern = required("pattern")?;
+                ("glob", pattern, records(workbench::glob(&base, &rel, pattern)?))
+            }
+            "grep" => {
+                let query = required("query")?;
+                let hits = workbench::grep(&base, &rel, query, flag("case_sensitive")?)?;
+                ("grep", query, records(hits))
+            }
+            "read_file" => {
+                let window = workbench::read_lines(
+                    &base, &rel, optional_line(&args, "start_line")?, optional_line(&args, "end_line")?,
+                )?;
+                ("read", path, window_json(window))
+            }
+            "edit_file" | "write_file" => {
+                let kind = if call.name == "edit_file" {
+                    workbench::edit(&base, &rel, required("old_string")?, required("new_string")?, flag("replace_all")?)?;
                     "update"
                 } else {
-                    "add"
+                    let kind = if base.join(&rel).exists() { "update" } else { "add" };
+                    workbench::write(&base, &rel, required("content")?)?;
+                    kind
                 };
-                workbench::write(&base, &rel, content)?;
                 emit(
                     self.session,
                     self.ch,
                     json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":kind,"path":path}]}),
                 );
-                Ok("Saved".into())
+                return Ok("Saved".into());
             }
-            _ => Err(fail("Unknown tool")),
-        }
+            _ => return Err(fail("Unknown tool")),
+        };
+        emit(
+            self.session, self.ch,
+            json!({"id":id,"type":"explore","kind":kind,"target":target,"status":"completed"}),
+        );
+        Ok(output)
     }
     async fn run(&mut self, opts: &SendOptions, prep: &Prepared) -> Result<Outcome> {
         let wire = Wire::for_vendor(&prep.vendor);
@@ -279,6 +347,83 @@ mod tests {
     fn body(r: &str) -> Value {
         serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
+    fn call(name: &str, args: Value) -> Call {
+        Call { id: uid(), name: name.into(), args: args.to_string() }
+    }
+
+    #[tokio::test]
+    async fn tools_explore_edit_and_keep_json_intact_across_wire_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        workbench::write(&root, "sub/a.rs", "top\nFind.me\nbottom\n").unwrap();
+        let (mut session, opts, _) = test_session(&root, String::new(), "openai");
+        let (_, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(|_| Ok(()));
+        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, prompt: &opts.prompt };
+        for (name, args, kind, target) in [
+            ("list_files", json!({}), "list", "."),
+            ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
+            ("grep", json!({"path":"sub","query":"find."}), "grep", "find."),
+            ("read_file", json!({"path":"sub/a.rs","start_line":2,"end_line":2}), "read", "sub/a.rs"),
+        ] {
+            let answer = turn.tool(&call(name, args)).await.unwrap();
+            let result: Value = serde_json::from_str(&answer).unwrap();
+            match kind {
+                "list" => assert_eq!(result[0]["name"], "sub"),
+                "glob" => assert_eq!(result, json!(["sub/a.rs"])),
+                "grep" => assert_eq!(result, json!([{"path":"sub/a.rs","line":2,"text":"Find.me"}])),
+                _ => assert_eq!(result, json!({"rel_path":"sub/a.rs","content":"Find.me","truncated":false,
+                    "total_lines":3,"start_line":2,"end_line":2})),
+            }
+            let item = turn.session.turns[0].items.last().unwrap();
+            assert!(item["id"].is_string());
+            assert_eq!(*item, json!({"type":"explore","id":item["id"],"kind":kind,"target":target,"status":"completed"}));
+        }
+        let edit = |old| call("edit_file", json!({"path":"sub/a.rs","old_string":old,"new_string":"changed"}));
+        assert!(turn.tool(&edit("missing")).await.is_err());
+        assert_eq!(turn.session.turns[0].items.len(), 4);
+        turn.tool(&edit("Find.me")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("sub/a.rs")).unwrap(), "top\nchanged\nbottom\n");
+        let item = turn.session.turns[0].items.last().unwrap();
+        assert_eq!(item["type"], "file_change");
+        assert_eq!(item["changes"], json!([{"kind":"update","path":"sub/a.rs"}]));
+        workbench::write(&root, "long", &"\"一\n".repeat(50000)).unwrap();
+        let result = turn.tool(&call("read_file", json!({"path":"long"}))).await.unwrap();
+        assert!(result.len() <= TOOL_LIMIT);
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["total_lines"], 50000);
+        assert_eq!(parsed["end_line"], parsed["content"].as_str().unwrap().lines().count());
+    }
+
+    #[tokio::test]
+    async fn only_the_current_prompt_can_authorize_external_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = root.join("outside");
+        std::fs::write(&outside, "private").unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let (mut session, opts, _) = test_session(&project, String::new(), "openai");
+        session.turns.insert(0, serde_json::from_value(json!({
+            "prompt":outside,"status":"done","items":[{"type":"agent_message","text":outside}]
+        })).unwrap());
+        workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
+        let (_, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(|_| Ok(()));
+        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &project, prompt: &opts.prompt };
+        turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
+        for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
+            for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
+                let args = json!({"path":path,"query":"private","pattern":"**","old_string":"private",
+                    "new_string":"changed","content":"changed"});
+                assert!(turn.tool(&call(name, args)).await.is_err(), "{name} {path}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "private");
+        assert_eq!(turn.session.turns[1].items.len(), 1);
+    }
+
     #[tokio::test]
     async fn deepseek_loop_streams_reasons_writes_answers_and_continues() {
         let dir = tempfile::tempdir().unwrap();
@@ -328,6 +473,7 @@ mod tests {
         );
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("POST /v1/chat/completions "));
+        assert!(body(&requests[0])["messages"][0]["content"].as_str().unwrap().contains("proactively call request_user_input"));
         let m = &body(&requests[1])["messages"];
         assert_eq!(m[2]["reasoning_content"], "checking");
         assert_eq!(m[3]["tool_call_id"], "f");
@@ -382,7 +528,8 @@ mod tests {
                 )
             };
             let (origin, seen) = serve(vec![stream(a), stream(b)]).await;
-            let (mut session, opts, prep) = test_session(dir.path(), origin, vendor);
+            let (mut session, mut opts, prep) = test_session(dir.path(), origin, vendor);
+            opts.clarify = Some(false);
             let (_tx, stop) = oneshot::channel();
             let (_, rx) = mpsc::unbounded_channel();
             let ch = Channel::new(|_| Ok(()));
@@ -393,6 +540,11 @@ mod tests {
                 Outcome::Done
             ));
             let requests = seen.await.unwrap();
+            let request = body(&requests[0]);
+            let instructions = if vendor == "openai" { &request["instructions"] } else { &request["system"] };
+            assert!(instructions.as_str().unwrap().contains("Make reasonable assumptions"));
+            assert_eq!(request["tools"].as_array().unwrap().len(), 8);
+            assert_eq!(session.turns[0].items[0]["kind"], "list");
             if vendor == "openai" {
                 assert!(requests[0].starts_with("POST /v1/responses "));
                 assert_eq!(body(&requests[1])["input"][2]["call_id"], "one");

@@ -48,16 +48,38 @@ pub(super) enum Wire {
 
 fn specs(wire: Wire) -> Vec<Value> {
     let path = json!({"type":"string","description":"Path relative to project root"});
-    let questions = json!({"type":"array","items":{"type":"object","required":["id","question"],"properties":{
-        "id":{"type":"string"},"header":{"type":"string"},"question":{"type":"string"},
-        "options":{"type":"array","items":{"type":"object","required":["label"],"properties":{"label":{"type":"string"},"description":{"type":"string"}}}}
-    }}});
+    let line = json!({"type":"integer","minimum":1,"description":"1-based inclusive line number"});
+    let questions = json!({
+        "type":"array","minItems":1,"maxItems":3,
+        "description":"Ask 1-3 short, non-technical questions together in one round after inspecting the relevant files.",
+        "items":{"type":"object","required":["id","question","options"],"properties":{
+            "id":{"type":"string","description":"Unique identifier for this answer"},
+            "header":{"type":"string","description":"Short everyday topic"},
+            "question":{"type":"string","description":"Ask what people should see or do in plain language. Never ask about frameworks, libraries, schemas or architecture."},
+            "options":{"type":"array","minItems":2,"maxItems":4,
+                "description":"Give 2-4 clickable choices in everyday language, recommended option first.",
+                "items":{"type":"object","required":["label"],"properties":{
+                    "label":{"type":"string","description":"Short user-facing choice. End the first label with (Recommended) or （推荐）."},
+                    "description":{"type":"string","description":"Explain the visible outcome or trade-off without technical jargon."}
+                }}
+            }
+        }}
+    });
     [
         ("list_files","List one project directory",json!({"path":path}),vec![]),
-        ("read_file","Read a project text file",json!({"path":path}),vec!["path"]),
+        ("glob","Find up to 200 sorted project-relative file paths recursively. Use *, ? or ** for directories. Match the pattern relative to path or a bare filename pattern at any depth.",
+            json!({"pattern":{"type":"string"},"path":path}),vec!["pattern"]),
+        ("grep","Find up to 100 literal substring matches recursively in UTF-8 project files up to 512 KB. Case-insensitive by default.",
+            json!({"query":{"type":"string"},"path":path,"case_sensitive":{"type":"boolean"}}),vec!["query"]),
+        ("read_file","Read a UTF-8 file or an inclusive line window. Use start_line and end_line for large files.",
+            json!({"path":path,"start_line":line,"end_line":line}),vec!["path"]),
+        ("edit_file","Replace an exact non-empty, unique string in an existing file. Set replace_all only to change every occurrence.",
+            json!({"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}),
+            vec!["path","old_string","new_string"]),
         ("write_file","Create or replace a project text file",json!({"path":path,"content":{"type":"string"}}),vec!["path","content"]),
         ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"}}),vec!["command"]),
-        ("request_user_input","Ask the user to clarify a choice",json!({"questions":questions}),vec!["questions"]),
+        ("request_user_input","When clarification is enabled, inspect relevant files first. If product behavior, visual style, UI/UX flow, scope, trade-offs or edge cases are ambiguous, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
+            json!({"questions":questions}),vec!["questions"]),
     ].into_iter().map(|(name,description,properties,required)|{
         let schema=json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
         match wire{
@@ -467,5 +489,56 @@ impl Reply {
             emit("agent_message", text);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_wires_offer_the_same_tool_contract_and_plain_choices() {
+        let mut reference = None;
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let mut tools = BTreeMap::new();
+            for tool in specs(wire) {
+                let (function, schema) = match wire {
+                    Wire::Chat => (&tool["function"], &tool["function"]["parameters"]),
+                    Wire::Responses => (&tool, &tool["parameters"]),
+                    Wire::Messages => (&tool, &tool["input_schema"]),
+                };
+                assert_eq!(schema["additionalProperties"], false);
+                let name = function["name"].as_str().unwrap();
+                assert!(tools.insert(name.to_owned(), schema.clone()).is_none());
+                if name == "request_user_input" {
+                    for rule in ["before editing", "non-technical", "1-3", "2-4", "（推荐）", "(Recommended)"] {
+                        assert!(s(&function["description"]).contains(rule));
+                    }
+                }
+            }
+            assert_eq!(tools.len(), 8);
+            for (name, required) in [
+                ("list_files", json!([])), ("glob", json!(["pattern"])), ("grep", json!(["query"])),
+                ("read_file", json!(["path"])), ("edit_file", json!(["path", "old_string", "new_string"])),
+                ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),
+                ("request_user_input", json!(["questions"])),
+            ] {
+                assert_eq!(tools[name]["required"], required);
+            }
+            for field in ["start_line", "end_line"] {
+                let line = &tools["read_file"]["properties"][field];
+                assert_eq!(line["type"], "integer");
+                assert_eq!(line["minimum"], 1);
+            }
+            assert_eq!(tools["grep"]["properties"]["case_sensitive"]["type"], "boolean");
+            assert_eq!(tools["edit_file"]["properties"]["replace_all"]["type"], "boolean");
+            let qs = &tools["request_user_input"]["properties"]["questions"];
+            let options = &qs["items"]["properties"]["options"];
+            assert_eq!(qs["minItems"], 1);
+            assert_eq!(qs["maxItems"], 3);
+            assert_eq!(options["minItems"], 2);
+            assert_eq!(options["maxItems"], 4);
+            assert_eq!(reference.get_or_insert_with(|| tools.clone()), &tools);
+        }
     }
 }
