@@ -138,7 +138,7 @@ export const agentApi = {
   /** Starts a turn; returns the session id (new when `session` is null). */
   send: (
     opts: {
-      session: string | null;
+      session: string;
       prompt: string;
       images: Attachment[];
       model: string;
