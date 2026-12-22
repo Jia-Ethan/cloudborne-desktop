@@ -39,6 +39,8 @@ const DEFAULT_PERKS: Record<TierCode, MembershipTierPerks> = {
     invite_link_limit: 0,
     priority_support: 'standard',
     promotion_concurrency_bonus: 0,
+    max_omni_keys: 0,
+    omni_key_external_allowed: false,
   },
   L1: {
     max_notify_emails: 5,
@@ -54,6 +56,8 @@ const DEFAULT_PERKS: Record<TierCode, MembershipTierPerks> = {
     invite_link_limit: 0,
     priority_support: 'standard',
     promotion_concurrency_bonus: 0,
+    max_omni_keys: 0,
+    omni_key_external_allowed: false,
   },
   L2: {
     max_notify_emails: 8,
@@ -69,6 +73,8 @@ const DEFAULT_PERKS: Record<TierCode, MembershipTierPerks> = {
     invite_link_limit: 2,
     priority_support: 'priority',
     promotion_concurrency_bonus: 0,
+    max_omni_keys: 1,
+    omni_key_external_allowed: false,
   },
   L3: {
     max_notify_emails: 12,
@@ -84,8 +90,28 @@ const DEFAULT_PERKS: Record<TierCode, MembershipTierPerks> = {
     invite_link_limit: 5,
     priority_support: 'concierge',
     promotion_concurrency_bonus: 0,
+    max_omni_keys: 3,
+    omni_key_external_allowed: true,
   },
 };
+
+export function getOmniKeyEntitlement(
+  m: UserMembershipInfo | null | undefined,
+  role?: string,
+): { tier: TierCode; maxKeys: number; externalAllowed: boolean } {
+  if (role === 'admin' || m?.ineligible_reason === 'high_concurrency_vip' || m?.ineligible_reason === 'locked' || m?.ineligible_reason === 'admin') {
+    return { tier: 'L3', maxKeys: m?.perks?.max_omni_keys ?? 3, externalAllowed: m?.perks?.omni_key_external_allowed ?? true };
+  }
+  const tier = isMembershipActive(m) ? normalizeTierCode(m.current_tier?.code) : 'L0';
+  const perks = getEffectiveUserPerks(m);
+  const defaultMax = tier === 'L3' ? 3 : tier === 'L2' ? 1 : 0;
+  const defaultExt = tier === 'L3';
+  return {
+    tier,
+    maxKeys: perks.max_omni_keys ?? defaultMax,
+    externalAllowed: perks.omni_key_external_allowed ?? defaultExt,
+  };
+}
 
 export function getEffectiveUserPerks(m: UserMembershipInfo | null | undefined): MembershipTierPerks {
   if (!m) return DEFAULT_PERKS.L0;

@@ -22,7 +22,7 @@ export const BRANDS: Record<string, BrandMeta> = {
   qwen: { id: 'qwen', name: 'Qwen', logo: 'qwen', color: '#7c3aed', cny: true },
   hunyuan: { id: 'hunyuan', name: '混元', logo: 'hunyuan', color: '#0ea5e9', cny: true },
   mimo: { id: 'mimo', name: 'MiMo', logo: 'mimo', color: '#f97316', cny: true },
-  antigravity: { id: 'antigravity', name: 'Antigravity', logo: 'gemini', color: '#8b5cf6' },
+  antigravity: { id: 'antigravity', name: 'Antigravity', logo: 'antigravity', color: '#8b5cf6' },
 };
 
 export const PLATFORM_ORDER = [

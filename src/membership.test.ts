@@ -5,6 +5,7 @@ import {
   formatMembershipDiscount,
   getEffectiveMemberIdentity,
   getEffectiveUserPerks,
+  getOmniKeyEntitlement,
   projectMembershipAfterRecharge,
 } from './membership';
 
@@ -102,5 +103,40 @@ describe('membership helpers', () => {
     });
     expect(getEffectiveUserPerks(l3).usage_history_days).toBe(90);
     expect(getEffectiveUserPerks(l3).monthly_statement_export).toBe(true);
+  });
+
+  it('enforces Omni Key tier entitlements (L0/L1 locked, L2=1 desktop-only, L3/VIP=3 external allowed)', () => {
+    expect(getOmniKeyEntitlement(baseMembership)).toEqual({
+      tier: 'L0',
+      maxKeys: 0,
+      externalAllowed: false,
+    });
+
+    const l1: UserMembershipInfo = { ...baseMembership, current_tier: baseMembership.tiers[1] };
+    expect(getOmniKeyEntitlement(l1)).toEqual({
+      tier: 'L1',
+      maxKeys: 0,
+      externalAllowed: false,
+    });
+
+    const l2: UserMembershipInfo = { ...baseMembership, current_tier: baseMembership.tiers[2] };
+    expect(getOmniKeyEntitlement(l2)).toEqual({
+      tier: 'L2',
+      maxKeys: 1,
+      externalAllowed: false,
+    });
+
+    const l3: UserMembershipInfo = { ...baseMembership, current_tier: baseMembership.tiers[3] };
+    expect(getOmniKeyEntitlement(l3)).toEqual({
+      tier: 'L3',
+      maxKeys: 3,
+      externalAllowed: true,
+    });
+
+    expect(getOmniKeyEntitlement(baseMembership, 'admin')).toEqual({
+      tier: 'L3',
+      maxKeys: 3,
+      externalAllowed: true,
+    });
   });
 });

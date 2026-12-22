@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { api, errorText, type ApiKey, type Group, type PublicSettings, type UserMembershipInfo } from '../api';
+import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { api, errorText, type ApiKey, type Group, type PublicSettings, type User, type UserMembershipInfo } from '../api';
 import { useI18n } from '../i18n';
 import { maskKey } from '../keys';
-import { normalizeTierCode } from '../membership';
+import { getOmniKeyEntitlement, normalizeTierCode } from '../membership';
 import { money } from '../usage';
 import { BrandMark } from './BrandMark';
 import { Icon } from './Icon';
@@ -13,21 +13,28 @@ import { ToolGlyph } from './ToolGlyph';
 type Sheet = { kind: 'create'; groupId?: number | null } | { kind: 'edit'; key: ApiKey } | { kind: 'use'; key: ApiKey } | null;
 
 export function KeysView({
+  user,
   membership,
   publicSettings,
   initialGroupId,
   onInitialGroupConsumed,
   onUpgrade,
   onToast,
+  headerSlot,
+  onAfterChange,
 }: {
+  user?: User | null;
   membership?: UserMembershipInfo | null;
   publicSettings?: PublicSettings | null;
   initialGroupId?: number | null;
   onInitialGroupConsumed?: () => void;
   onUpgrade?: () => void;
   onToast: (msg: string) => void;
+  headerSlot?: ReactNode;
+  onAfterChange?: () => Promise<void> | void;
 }) {
   const { t } = useI18n();
+  const omniEntitlement = useMemo(() => getOmniKeyEntitlement(membership, user?.role), [membership, user?.role]);
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   const [busy, setBusy] = useState(false);
@@ -70,6 +77,7 @@ export function KeysView({
       await fn();
       onToast(done);
       await load();
+      await onAfterChange?.();
     } catch (e) {
       onToast(errorText(e, t('common.genericError')));
     } finally {
@@ -89,6 +97,7 @@ export function KeysView({
   return (
     <div className="main-scroll">
       <div className="main-column">
+        {headerSlot}
         <div className="usage-head rise" style={{ '--i': 0 } as CSSProperties}>
           <button className="btn btn-primary" onClick={() => setSheet({ kind: 'create' })}>
             <Icon name="plus" className="size-4" />
@@ -107,18 +116,35 @@ export function KeysView({
           {sorted.map((k, i) => {
             const g = groupOf(k);
             const on = k.status === 'active';
+            const omniRestricted = Boolean(k.is_omni && !omniEntitlement.externalAllowed);
             return (
               <div key={k.id} className={`card key-card rise ${on ? '' : 'off'}`} style={{ '--i': i + 1 } as CSSProperties}>
                 <div className="key-main">
                   <div className="key-id">
-                    {k.tool ? <ToolGlyph id={k.tool} size="sm" /> : <BrandMark platform={g?.platform} />}
+                    {k.is_omni ? (
+                      <span className="cb-omni-glyph" aria-hidden>
+                        <Icon name="sparkle" className="size-3.5" />
+                      </span>
+                    ) : k.tool ? (
+                      <ToolGlyph id={k.tool} size="sm" />
+                    ) : (
+                      <BrandMark platform={g?.platform} />
+                    )}
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <h3 className="truncate">{k.name}</h3>
+                        {k.is_omni && <span className="cb-omni-pill">{t('omni.badge')}</span>}
                         {!on && <span className="key-status">{statusLabel(k.status)}</span>}
                       </div>
                       <div className="key-sub">
-                        <CopyKey value={k.key} />
+                        {omniRestricted ? (
+                          <span className="cb-omni-bound">
+                            <Icon name="shield" className="size-3" />
+                            {t('omni.desktopBound')}
+                          </span>
+                        ) : (
+                          <CopyKey value={k.key} />
+                        )}
                         {g && (
                           <span className="key-group">
                             {k.tool && <BrandMark platform={g.platform} />}
@@ -147,12 +173,16 @@ export function KeysView({
                   </div>
 
                   <div className="key-actions">
-                    <button className="icon-button" title={t('keys.use')} aria-label={t('keys.use')} onClick={() => setSheet({ kind: 'use', key: k })}>
-                      <Icon name="code" className="size-4" />
-                    </button>
-                    <button className="icon-button" title={t('keys.edit')} aria-label={t('keys.edit')} onClick={() => setSheet({ kind: 'edit', key: k })}>
-                      <Icon name="edit" className="size-4" />
-                    </button>
+                    {!omniRestricted && !k.is_omni && (
+                      <button className="icon-button" title={t('keys.use')} aria-label={t('keys.use')} onClick={() => setSheet({ kind: 'use', key: k })}>
+                        <Icon name="code" className="size-4" />
+                      </button>
+                    )}
+                    {!k.is_omni && (
+                      <button className="icon-button" title={t('keys.edit')} aria-label={t('keys.edit')} onClick={() => setSheet({ kind: 'edit', key: k })}>
+                        <Icon name="edit" className="size-4" />
+                      </button>
+                    )}
                     {(k.status === 'active' || k.status === 'inactive') && (
                       <button
                         className="icon-button"
