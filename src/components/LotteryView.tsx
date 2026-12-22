@@ -273,9 +273,6 @@ export function LotteryView({
                 {t('lottery.myChests', { n: s ? s.chests : '—' })}
                 {cap > 0 && s?.full && <em className="ml-1.5 text-[var(--danger)]">({cap}/{cap})</em>}
               </span>
-              {packState === 'ready' && (
-                <span className="pk-stage-hint hidden sm:inline-flex">{t('lottery.dragHint')}</span>
-              )}
             </div>
 
             <div className="flex items-center gap-2 pointer-events-auto">

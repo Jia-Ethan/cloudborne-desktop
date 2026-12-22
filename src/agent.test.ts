@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvent, type AgentItem, type Session, type Turn } from './agent';
+import { applyEvent, toBlocks, type AgentItem, type Session, type Turn } from './agent';
+import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
-import { mergeRefreshedSession, resolveTurnRouting } from './useAgent';
+import { loadScopedWorkdir, mergeRefreshedSession, resolveTurnRouting, saveScopedWorkdir } from './useAgent';
 
 const turn = (items: AgentItem[] = []): Turn => ({ prompt: 'p', images: [], items, status: 'running' });
 
@@ -93,5 +94,65 @@ describe('session routing & refresh guards', () => {
     expect(parentRelDir('src\\components\\nested')).toBe('src/components');
     expect(parentRelDir('src')).toBe('');
     expect(parentRelDir('')).toBeNull();
+  });
+
+  it('folds consecutive explore items into a single explores block before clarifying questions', () => {
+    const items: AgentItem[] = [
+      { id: 'e1', type: 'explore', kind: 'list', target: '.', status: 'completed' },
+      { id: 'e2', type: 'explore', kind: 'grep', target: 'AuthProvider', status: 'completed' },
+      { id: 'e3', type: 'explore', kind: 'read', target: 'src/App.tsx', status: 'completed' },
+      {
+        id: 'q1',
+        type: 'question',
+        request: 'req-1',
+        questions: [{ id: 'flow', header: '登录方式', question: '希望点击后如何展示登录窗口？' }],
+        status: 'pending',
+      },
+    ];
+    const blocks = toBlocks(items);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toMatchObject({ kind: 'explores' });
+    if (blocks[0].kind === 'explores') {
+      expect(blocks[0].items).toHaveLength(3);
+    }
+    expect(blocks[1]).toMatchObject({ kind: 'single', item: { id: 'q1', type: 'question' } });
+  });
+
+  it('normalizes plain-string and object question options safely without crashing on malformed entries', () => {
+    expect(
+      normalizeQuestionOptions([
+        '极简紧凑（推荐）',
+        { label: '详细图表', description: '附带趋势对比图' },
+        null,
+        {},
+        { label: '   ' },
+        42,
+      ]),
+    ).toEqual([
+      { label: '极简紧凑（推荐）', description: '' },
+      { label: '详细图表', description: '附带趋势对比图' },
+    ]);
+    expect(normalizeQuestionOptions(null)).toEqual([]);
+  });
+
+  it('isolates default project workdir by full <station>:<userId> account scope', () => {
+    const store = new Map<string, string>();
+    const prev = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    try {
+      saveScopedWorkdir('cn:1', '/projects/account-a');
+      expect(loadScopedWorkdir('cn:1')).toBe('/projects/account-a');
+      expect(loadScopedWorkdir('cn:2')).toBeNull();
+      expect(loadScopedWorkdir(null)).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prev });
+    }
   });
 });

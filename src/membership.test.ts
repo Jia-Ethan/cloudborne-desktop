@@ -11,6 +11,7 @@ import {
   projectMembershipAfterRecharge,
   resolveDisplayMembership,
 } from './membership';
+import { resolveActiveTierTheme } from './theme';
 
 const baseMembership: UserMembershipInfo = {
   enabled: true,
@@ -198,5 +199,13 @@ describe('membership helpers', () => {
       ineligible_reason: 'partner_managed',
     };
     expect(canDisplayMembershipCard(managedSub, 'user')).toBe(false);
+  });
+
+  it('resolves active member tier palette by entitlement and clamps locked higher tiers', () => {
+    expect(resolveActiveTierTheme('auto', 'L2', false)).toBe('L2');
+    expect(resolveActiveTierTheme('L1', 'L2', false)).toBe('L1');
+    expect(resolveActiveTierTheme('L0', 'L2', false)).toBe('L0');
+    expect(resolveActiveTierTheme('L3', 'L2', false)).toBe('L2');
+    expect(resolveActiveTierTheme('L3', 'L2', true)).toBe('L3');
   });
 });

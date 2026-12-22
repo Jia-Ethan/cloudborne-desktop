@@ -32,6 +32,13 @@ export type AgentItem =
       changes: { path: string; kind: 'add' | 'delete' | 'update' }[];
       status: 'in_progress' | 'completed' | 'failed';
     }
+  | {
+      id: string;
+      type: 'explore';
+      kind: 'list' | 'glob' | 'grep' | 'read';
+      target: string;
+      status: 'in_progress' | 'completed' | 'failed';
+    }
   | { id: string; type: 'mcp_tool_call'; server: string; tool: string; status: 'in_progress' | 'completed' | 'failed' }
   | { id: string; type: 'web_search'; query: string }
   | { id: string; type: 'todo_list'; items: { text: string; completed: boolean }[] }
@@ -155,6 +162,7 @@ export const agentApi = {
       harness?: string | null;
       workdir?: string | null;
       use_worktree?: boolean;
+      clarify?: boolean;
     },
     onEvent: (e: AgentEvent) => void,
   ) => {
@@ -206,11 +214,12 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
   }
 }
 
-/** What the conversation view draws: runs of commands or file edits fold into one row. */
+/** What the conversation view draws: runs of commands, file edits or code reads fold into one row. */
 export type Block =
   | { kind: 'single'; item: AgentItem }
   | { kind: 'commands'; items: Extract<AgentItem, { type: 'command_execution' }>[] }
-  | { kind: 'files'; items: Extract<AgentItem, { type: 'file_change' }>[] };
+  | { kind: 'files'; items: Extract<AgentItem, { type: 'file_change' }>[] }
+  | { kind: 'explores'; items: Extract<AgentItem, { type: 'explore' }>[] };
 
 export function toBlocks(items: AgentItem[]): Block[] {
   const out: Block[] = [];
@@ -222,6 +231,9 @@ export function toBlocks(items: AgentItem[]): Block[] {
     } else if (item.type === 'file_change') {
       if (last?.kind === 'files') last.items.push(item);
       else out.push({ kind: 'files', items: [item] });
+    } else if (item.type === 'explore') {
+      if (last?.kind === 'explores') last.items.push(item);
+      else out.push({ kind: 'explores', items: [item] });
     } else {
       out.push({ kind: 'single', item });
     }

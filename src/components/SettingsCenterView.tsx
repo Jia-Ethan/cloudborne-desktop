@@ -12,7 +12,8 @@ import {
   type UserMembershipInfo,
 } from '../api';
 import { LANGS, useI18n, type Lang } from '../i18n';
-import { useTheme, type ThemeMode } from '../theme';
+import { CANONICAL_TIERS, getTierDisplayName, normalizeTierCode, resolveDisplayMembership, tierRank, type TierCode } from '../membership';
+import { useTheme, useTierTheme, type ThemeMode, type TierThemePref } from '../theme';
 import { Icon, type IconName } from './Icon';
 import { Mark } from './Mark';
 import { StationSwitcher } from './StationSwitcher';
@@ -36,6 +37,7 @@ function formatBytes(b: number): string {
 }
 
 export function SettingsCenterView({
+  scopeKey,
   user,
   membership,
   station,
@@ -50,6 +52,7 @@ export function SettingsCenterView({
   onUseExclusiveGroup,
   onToast,
 }: {
+  scopeKey: string | null;
   user: User;
   membership: UserMembershipInfo | null;
   station: StationInfo | null;
@@ -65,7 +68,16 @@ export function SettingsCenterView({
   onToast: (msg: string) => void;
 }) {
   const { t, lang, setLang } = useI18n();
+  const isZh = lang.startsWith('zh');
   const { mode: theme, setMode: setThemeMode } = useTheme();
+  const resolvedMember = resolveDisplayMembership(membership, user.role);
+  const { pref: tierPref, activeTier, setPref: setTierPref } = useTierTheme(
+    scopeKey,
+    resolvedMember.effectiveCode,
+    resolvedMember.unlockAllPreviews,
+  );
+  const displayTierPref: TierThemePref =
+    tierPref !== 'auto' && tierPref !== activeTier ? 'auto' : tierPref;
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [adminTab, setAdminTab] = useState<AdminSubTab>('overview');
   const [userFocus, setUserFocus] = useState<{ id: number; email: string } | null>(null);
@@ -195,12 +207,10 @@ export function SettingsCenterView({
             <div className="main-column space-y-4">
               <h1 className="text-lg font-semibold tracking-tight">{t('settings.generalTitle')}</h1>
 
-              {/* Appearance & Language */}
+              {/* Appearance, Tier Palette & Language */}
               <div className="card space-y-4 p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[14px] font-medium">{t('theme.label')}</div>
-                  </div>
+                  <div className="text-[14px] font-medium">{t('theme.label')}</div>
                   <div className="seg seg-sm" role="radiogroup" aria-label={t('theme.label')}>
                     {(['system', 'light', 'dark'] as ThemeMode[]).map((m) => (
                       <button
@@ -222,10 +232,47 @@ export function SettingsCenterView({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-                  <div className="flex items-center gap-2 text-[14px] font-medium">
-                    <span>{t('menu.language')}</span>
-                    <span className="text-xs font-normal text-ink-3">Language</span>
+                  <div className="text-[14px] font-medium">{t('settings.tierThemeLabel')}</div>
+                  <div className="seg seg-sm flex-wrap" role="radiogroup" aria-label={t('settings.tierThemeLabel')}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={displayTierPref === 'auto'}
+                      className={displayTierPref === 'auto' ? 'on' : ''}
+                      onClick={() => setTierPref('auto')}
+                    >
+                      {t('settings.tierThemeAuto')}
+                    </button>
+                    {CANONICAL_TIERS.map((tier) => {
+                      const code = normalizeTierCode(tier.code) as TierCode;
+                      const unlocked =
+                        resolvedMember.unlockAllPreviews || tierRank(code) <= tierRank(resolvedMember.effectiveCode);
+                      const active = unlocked && displayTierPref === code;
+                      const label = getTierDisplayName(tier, isZh);
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          disabled={!unlocked}
+                          title={!unlocked ? `${code} · ${label}` : undefined}
+                          className={`${active ? 'on' : ''} ${!unlocked ? 'opacity-45 cursor-not-allowed' : ''}`}
+                          onClick={() => {
+                            if (unlocked) setTierPref(code as TierThemePref);
+                          }}
+                        >
+                          <span className="cb-tier-swatch-dot mr-1.5" data-tier={code} aria-hidden />
+                          {label}
+                          {!unlocked && <Icon name="lock" className="ml-1 size-3 opacity-70" />}
+                        </button>
+                      );
+                    })}
                   </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                  <div className="text-[14px] font-medium">{t('menu.language')}</div>
                   <div className="seg seg-sm" role="radiogroup" aria-label={t('menu.language')}>
                     {LANGS.map((l) => (
                       <button
@@ -244,10 +291,7 @@ export function SettingsCenterView({
 
                 {station?.can_switch && (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[14px] font-medium">{t('settings.stationLabel')}</div>
-                      <p className="mt-0.5 text-xs text-ink-3">{t('settings.stationDefaultHint')}</p>
-                    </div>
+                    <div className="text-[14px] font-medium">{t('settings.stationLabel')}</div>
                     <StationSwitcher
                       station={station}
                       busy={Boolean(switchingStation)}
@@ -284,18 +328,15 @@ export function SettingsCenterView({
         ) : section === 'network' ? (
           <div className="main-scroll">
             <div className="main-column space-y-4">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight">{t('settings.networkTitle')}</h1>
-                <p className="mt-1 text-[13px] text-ink-2">{t('settings.networkDesc')}</p>
-              </div>
+              <h1 className="text-lg font-semibold tracking-tight">{t('settings.networkTitle')}</h1>
 
               <div className="card space-y-4 p-5">
-                <div className="grid gap-2.5" role="radiogroup" aria-label={t('settings.networkTitle')}>
+                <div className="grid gap-2" role="radiogroup" aria-label={t('settings.networkTitle')}>
                   {(
                     [
-                      { id: 'direct', label: t('settings.networkDirect'), desc: t('settings.networkDirectDesc') },
-                      { id: 'system', label: t('settings.networkSystem'), desc: t('settings.networkSystemDesc') },
-                      { id: 'custom', label: t('settings.networkCustom'), desc: t('settings.networkCustomDesc') },
+                      { id: 'direct', label: t('settings.networkDirect') },
+                      { id: 'system', label: t('settings.networkSystem') },
+                      { id: 'custom', label: t('settings.networkCustom') },
                     ] as const
                   ).map((opt) => {
                     const selected = netMode === opt.id;
@@ -313,9 +354,8 @@ export function SettingsCenterView({
                           onChange={() => setNetMode(opt.id)}
                         />
                         <span className={`cb-net-radio ${selected ? 'is-on' : ''}`} aria-hidden />
-                        <span className="min-w-0 flex-1 text-left">
-                          <span className="block text-[13.5px] font-medium text-ink">{opt.label}</span>
-                          <span className="mt-0.5 block text-xs text-ink-3">{opt.desc}</span>
+                        <span className="min-w-0 flex-1 text-left text-[13.5px] font-medium text-ink">
+                          {opt.label}
                         </span>
                       </label>
                     );

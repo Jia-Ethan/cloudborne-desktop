@@ -254,6 +254,19 @@ export function Composer({
           onModelChange={selectSlotModel}
         />
 
+        {(activeHarness === 'builtin' || activeHarness === 'codex') && (
+          <button
+            type="button"
+            className={`cb-clarify-trigger ${agent.clarify ? 'is-on' : ''}`}
+            aria-pressed={agent.clarify}
+            title={t(agent.clarify ? 'wb.clarifyOnTitle' : 'wb.clarifyOffTitle')}
+            onClick={() => agent.setClarify(!agent.clarify)}
+          >
+            <Icon name="comment" className="size-3.5 shrink-0" />
+            <span className="cb-clarify-label">{t(agent.clarify ? 'wb.clarifyOn' : 'wb.clarifyOff')}</span>
+          </button>
+        )}
+
         {running ? (
           <button
             type="button"

@@ -35,6 +35,7 @@ function Fold({
 
 type Cmd = Extract<AgentItem, { type: 'command_execution' }>;
 type FileChange = Extract<AgentItem, { type: 'file_change' }>;
+type ExploreItem = Extract<AgentItem, { type: 'explore' }>;
 type Reasoning = Extract<AgentItem, { type: 'reasoning' }>;
 type Ask = Extract<AgentItem, { type: 'question' }>;
 type OnAnswer = (request: string, answers: Record<string, string[]>) => Promise<void>;
@@ -78,6 +79,25 @@ function Thinking({ item, live }: { item: Reasoning; live: boolean }) {
 const RECOMMENDED = /\s*[(（](recommended|推荐)[)）]\s*$/i;
 const OTHER = '\u0000other';
 
+export function normalizeQuestionOptions(raw: unknown): { label: string; description: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const out: { label: string; description: string }[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      const label = entry.trim();
+      if (label) out.push({ label, description: '' });
+    } else if (entry && typeof entry === 'object' && typeof (entry as { label?: unknown }).label === 'string') {
+      const label = ((entry as { label: string }).label).trim();
+      const desc =
+        typeof (entry as { description?: unknown }).description === 'string'
+          ? (entry as { description: string }).description
+          : '';
+      if (label) out.push({ label, description: desc });
+    }
+  }
+  return out;
+}
+
 /**
  * A question the agent stopped to ask. One question is answered with a single
  * click; several are picked first, then sent together. "Other" takes free text.
@@ -99,18 +119,26 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
           <b>{t(answered ? 'agent.ask.answered' : 'agent.ask.expired')}</b>
         </div>
         <ul className="ask-summary">
-          {qs.map((q) => (
-            <li key={q.id}>
-              <span>{q.header || q.question}</span>
-              {answered && <b>{(item.answers?.[q.id] ?? []).map((a) => a.replace(RECOMMENDED, '')).join('、')}</b>}
-            </li>
-          ))}
+          {qs.map((q) => {
+            const headerText = typeof q.header === 'string' ? q.header.trim() : '';
+            const questionText = typeof q.question === 'string' ? q.question : '';
+            return (
+              <li key={q.id}>
+                <span>{headerText || questionText}</span>
+                {answered && <b>{(item.answers?.[q.id] ?? []).map((a) => a.replace(RECOMMENDED, '')).join('、')}</b>}
+              </li>
+            );
+          })}
         </ul>
       </div>
     );
   }
 
-  const value = (q: Question) => (picked[q.id] === OTHER || !q.options?.length ? (typed[q.id] ?? '').trim() : (picked[q.id] ?? ''));
+    const optionsOf = (q: Question) => normalizeQuestionOptions(q.options);
+    const value = (q: Question) => {
+      const opts = optionsOf(q);
+      return picked[q.id] === OTHER || !opts.length ? (typed[q.id] ?? '').trim() : (picked[q.id] ?? '');
+    };
   const ready = qs.every((q) => value(q) !== '');
   const send = async (vals: Record<string, string>) => {
     setSending(true);
@@ -136,16 +164,19 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
         <b>{t('agent.ask.title')}</b>
       </div>
       {qs.map((q) => {
-        const free = picked[q.id] === OTHER || !q.options?.length;
+        const opts = optionsOf(q);
+        const free = picked[q.id] === OTHER || !opts.length;
+        const headerText = typeof q.header === 'string' ? q.header.trim() : '';
+        const questionText = typeof q.question === 'string' ? q.question : '';
         return (
           <div key={q.id} className="ask-q">
             <p>
-              {q.header && <span className="ask-chip">{q.header}</span>}
-              {q.question}
+              {headerText && <span className="ask-chip">{headerText}</span>}
+              {questionText}
             </p>
-            {!!q.options?.length && (
+            {!!opts.length && (
               <div className="ask-options" role={qs.length > 1 ? 'radiogroup' : undefined}>
-                {q.options.map((o) => {
+                {opts.map((o) => {
                   const rec = RECOMMENDED.test(o.label);
                   const on = picked[q.id] === o.label;
                   return (
@@ -230,7 +261,24 @@ function Commands({ items }: { items: Cmd[] }) {
   );
 }
 
-function Files({ items }: { items: FileChange[] }) {
+function Explores({ items }: { items: ExploreItem[] }) {
+  const { t } = useI18n();
+  const running = items.some((x) => x.status === 'in_progress');
+  return (
+    <Fold icon="search" label={t('wb.explored', { n: items.length })} running={running}>
+      <ul className="file-list">
+        {items.map((x) => (
+          <li key={x.id}>
+            <span className="change-kind">{x.kind}</span>
+            <code>{x.target || '.'}</code>
+          </li>
+        ))}
+      </ul>
+    </Fold>
+  );
+}
+
+function Files({ items, onInspectFile }: { items: FileChange[]; onInspectFile?: (path: string) => void }) {
   const { t } = useI18n();
   const running = items.some((f) => f.status === 'in_progress');
   const changes = items.flatMap((f) => f.changes);
@@ -246,7 +294,17 @@ function Files({ items }: { items: FileChange[] }) {
         {changes.map((c, i) => (
           <li key={i}>
             <span className={`change-kind ${c.kind}`}>{t(`change.${c.kind}` as MessageKey)}</span>
-            <code>{c.path}</code>
+            {onInspectFile ? (
+              <button
+                type="button"
+                className="min-w-0 truncate text-left hover:underline cursor-pointer"
+                onClick={() => onInspectFile(c.path)}
+              >
+                <code>{c.path}</code>
+              </button>
+            ) : (
+              <code>{c.path}</code>
+            )}
           </li>
         ))}
       </ul>
@@ -288,9 +346,20 @@ function Item({ item, live, onAnswer }: { item: AgentItem; live: boolean; onAnsw
   }
 }
 
-function BlockView({ block, live, onAnswer }: { block: Block; live: boolean; onAnswer: OnAnswer }) {
+function BlockView({
+  block,
+  live,
+  onAnswer,
+  onInspectFile,
+}: {
+  block: Block;
+  live: boolean;
+  onAnswer: OnAnswer;
+  onInspectFile?: (path: string) => void;
+}) {
   if (block.kind === 'commands') return <Commands items={block.items} />;
-  if (block.kind === 'files') return <Files items={block.items} />;
+  if (block.kind === 'files') return <Files items={block.items} onInspectFile={onInspectFile} />;
+  if (block.kind === 'explores') return <Explores items={block.items} />;
   return <Item item={block.item} live={live} onAnswer={onAnswer} />;
 }
 
@@ -324,7 +393,17 @@ function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
   );
 }
 
-function TurnView({ turn, onSignIn, onAnswer }: { turn: Turn; onSignIn: () => void; onAnswer: OnAnswer }) {
+function TurnView({
+  turn,
+  onSignIn,
+  onAnswer,
+  onInspectFile,
+}: {
+  turn: Turn;
+  onSignIn: () => void;
+  onAnswer: OnAnswer;
+  onInspectFile?: (path: string) => void;
+}) {
   const { t } = useI18n();
   // Models sometimes send a whitespace-only message before the real one; it would only leave a gap.
   const shown = turn.items.filter((x) => !(x.type === 'agent_message' && !x.text.trim()));
@@ -348,7 +427,7 @@ function TurnView({ turn, onSignIn, onAnswer }: { turn: Turn; onSignIn: () => vo
       </div>
       {blocks.map((b, i) => (
         <div key={i} className="turn-block">
-          <BlockView block={b} live={live} onAnswer={onAnswer} />
+          <BlockView block={b} live={live} onAnswer={onAnswer} onInspectFile={onInspectFile} />
         </div>
       ))}
       {turn.runtime !== undefined && (
@@ -363,7 +442,17 @@ function TurnView({ turn, onSignIn, onAnswer }: { turn: Turn; onSignIn: () => vo
   );
 }
 
-export function Conversation({ session, onSignIn, onAnswer }: { session: Session; onSignIn: () => void; onAnswer: OnAnswer }) {
+export function Conversation({
+  session,
+  onSignIn,
+  onAnswer,
+  onInspectFile,
+}: {
+  session: Session;
+  onSignIn: () => void;
+  onAnswer: OnAnswer;
+  onInspectFile?: (path: string) => void;
+}) {
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const last = session.turns[session.turns.length - 1];
@@ -388,7 +477,7 @@ export function Conversation({ session, onSignIn, onAnswer }: { session: Session
     >
       <div className="conversation-column">
         {session.turns.map((turn, i) => (
-          <TurnView key={i} turn={turn} onSignIn={onSignIn} onAnswer={onAnswer} />
+          <TurnView key={i} turn={turn} onSignIn={onSignIn} onAnswer={onAnswer} onInspectFile={onInspectFile} />
         ))}
         {last && <div className="h-2" />}
       </div>

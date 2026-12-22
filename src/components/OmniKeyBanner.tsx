@@ -116,8 +116,12 @@ export function OmniKeyBanner({
             <span className="cb-omni-glyph" aria-hidden>
               <Icon name="key" className="size-4" />
             </span>
-            <h3 className="text-[15px] font-semibold tracking-tight">{t('omni.title')}</h3>
-            <span className="cb-omni-pill">{t('omni.badge')}</span>
+            <h3 className="text-[14.5px] font-semibold tracking-tight">{t('omni.title')}</h3>
+            <span className="cb-omni-pill">
+              {entitlement.maxKeys === 0
+                ? t('omni.tierLockPill')
+                : t('omni.quotaPill', { used: omniKeys.length, max: entitlement.maxKeys })}
+            </span>
             <div className="cb-omni-vendors" aria-hidden>
               {visibleLogos.map((id) => (
                 <span key={id} className="cb-omni-vendor-dot">
@@ -126,13 +130,6 @@ export function OmniKeyBanner({
               ))}
             </div>
           </div>
-          <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-2">
-            {entitlement.maxKeys === 0
-              ? t('omni.descL0L1')
-              : !entitlement.externalAllowed
-                ? t('omni.descL2')
-                : t('omni.descL3', { used: omniKeys.length, max: entitlement.maxKeys })}
-          </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">

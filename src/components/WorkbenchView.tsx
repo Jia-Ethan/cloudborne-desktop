@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api } from '../api';
 import { useI18n, type MessageKey } from '../i18n';
 import type { Agent } from '../useAgent';
@@ -24,12 +24,11 @@ function basenameOf(p: string | null | undefined): string {
 
 export function WorkbenchView({
   agent,
-  isCnStation,
   onSignIn,
   onToast,
 }: {
   agent: Agent;
-  isCnStation: boolean;
+  isCnStation?: boolean;
   onSignIn: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -39,31 +38,106 @@ export function WorkbenchView({
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
+  const [focusDiffFile, setFocusDiffFile] = useState<{ seq: number; path: string } | null>(null);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [gitChangedCount, setGitChangedCount] = useState(0);
+  const folderMenuRef = useRef<HTMLDivElement>(null);
 
   // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
   const effectiveWorkdir = session ? (session.workdir ?? null) : agent.workdir;
   const primaryRunning = agent.isRunning(agent.currentId);
   const worktreePending = agent.isWorktreePending(agent.currentId);
   const [refreshTick, setRefreshTick] = useState(0);
+  const mountedRef = useRef(false);
 
-  // Refresh Git diff automatically whenever a turn finishes or worktree resolves.
+  const recentFolders = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const dir of [
+      ...agent.recentWorkdirs,
+      ...agent.summaries.map((s) => s.base_workdir || s.workdir || ''),
+    ]) {
+      if (dir && !seen.has(dir)) {
+        seen.add(dir);
+        list.push(dir);
+      }
+      if (list.length >= 6) break;
+    }
+    return list;
+  }, [agent.recentWorkdirs, agent.summaries]);
+
   useEffect(() => {
-    if (!primaryRunning) setRefreshTick((n) => n + 1);
-  }, [primaryRunning, session?.turns.length, effectiveWorkdir]);
+    if (!folderMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!folderMenuRef.current?.contains(e.target as Node)) setFolderMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setFolderMenuOpen(false);
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [folderMenuOpen]);
 
-  async function pickFolder() {
-    if (primaryRunning) return;
-    const chosen = await api.workbenchPickFolder().catch(() => null);
-    if (!chosen) return;
+  // Refresh Git diff count automatically whenever a turn finishes (skip initial mount duplicate).
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    if (!primaryRunning) setRefreshTick((n) => n + 1);
+  }, [primaryRunning, session?.turns.length]);
+
+  useEffect(() => {
+    setFocusDiffFile(null);
+  }, [effectiveWorkdir]);
+
+  useEffect(() => {
+    if (!effectiveWorkdir || worktreePending) {
+      setGitChangedCount(0);
+      return;
+    }
+    // When InspectorDrawer is open on Diff, it already fetches Git status and syncs count via onGitCountChange.
+    if (inspectorOpen && inspectorTab === 'diff') return;
+    let cancelled = false;
+    api
+      .workbenchGitStatus(effectiveWorkdir)
+      .then((info) => {
+        if (!cancelled) setGitChangedCount(info.is_git ? info.files.length : 0);
+      })
+      .catch(() => {
+        if (!cancelled) setGitChangedCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveWorkdir, worktreePending, refreshTick, inspectorOpen, inspectorTab]);
+
+  function inspectChangedFile(path: string) {
+    setFocusDiffFile((prev) => ({ seq: (prev?.seq ?? 0) + 1, path }));
+    setInspectorTab('diff');
+    setInspectorOpen(true);
+  }
+
+  function applyChosenFolder(chosen: string) {
+    setFolderMenuOpen(false);
     agent.setWorkdir(chosen);
     if (session) {
       if (session.turns.length === 0) {
         agent.setSessionWorkdir(session.id, chosen);
       } else if (session.workdir !== chosen) {
-        // Start a clean task in the newly selected project folder while keeping the prior session intact.
         void agent.select(null);
       }
     }
+  }
+
+  async function pickFolder() {
+    if (primaryRunning) return;
+    setFolderMenuOpen(false);
+    const chosen = await api.workbenchPickFolder().catch(() => null);
+    if (!chosen) return;
+    applyChosenFolder(chosen);
   }
 
   function openInspector(tab: InspectorTab) {
@@ -84,18 +158,48 @@ export function WorkbenchView({
       {/* Top Coding Workbench Toolbar */}
       <header className="cb-wb-toolbar">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <button
-            type="button"
-            className="cb-wb-folder-btn min-w-0"
-            disabled={primaryRunning}
-            title={effectiveWorkdir ?? t('wb.noFolder')}
-            onClick={() => void pickFolder()}
-          >
-            <Icon name="folder" className="size-3.5 shrink-0 text-ink-2" />
-            <span className="max-w-[180px] truncate font-medium">
-              {effectiveWorkdir ? basenameOf(effectiveWorkdir) : t('wb.pickFolder')}
-            </span>
-          </button>
+          <div ref={folderMenuRef} className="relative min-w-0">
+            <button
+              type="button"
+              className="cb-wb-folder-btn min-w-0"
+              disabled={primaryRunning}
+              title={effectiveWorkdir ?? t('wb.noFolder')}
+              onClick={() => {
+                if (recentFolders.length > 0) setFolderMenuOpen((o) => !o);
+                else void pickFolder();
+              }}
+            >
+              <Icon name="folder" className="size-3.5 shrink-0 text-ink-2" />
+              <span className="max-w-[180px] truncate font-medium">
+                {effectiveWorkdir ? basenameOf(effectiveWorkdir) : t('wb.pickFolder')}
+              </span>
+              {recentFolders.length > 0 && <Icon name="chevronDown" className="size-3 shrink-0 text-ink-3" />}
+            </button>
+
+            {folderMenuOpen && (
+              <div className="menu top-[calc(100%+6px)] left-0 w-64 origin-top-left" role="menu">
+                <div className="menu-label">{t('wb.recentProjects')}</div>
+                {recentFolders.map((dir) => (
+                  <button
+                    key={dir}
+                    type="button"
+                    className="menu-item"
+                    title={dir}
+                    onClick={() => applyChosenFolder(dir)}
+                  >
+                    <Icon name="folder" className="size-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{basenameOf(dir)}</span>
+                    {dir === effectiveWorkdir && <Icon name="check" className="size-3.5 shrink-0" />}
+                  </button>
+                ))}
+                <div className="menu-sep" />
+                <button type="button" className="menu-item" onClick={() => void pickFolder()}>
+                  <Icon name="plus" className="size-3.5 shrink-0" />
+                  <span>{t('wb.chooseOtherFolder')}</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Worktree Isolation Toggle (new session) or Active/Preparing Worktree Badge */}
           {worktreePending ? (
@@ -147,6 +251,7 @@ export function WorkbenchView({
             >
               <Icon name="gitBranch" className="size-3.5" />
               <span className="cb-wb-toolbar-label">{t('wb.inspectorDiff')}</span>
+              {gitChangedCount > 0 && <span className="cb-wb-tool-badge">{gitChangedCount}</span>}
             </button>
             <button
               type="button"
@@ -184,9 +289,6 @@ export function WorkbenchView({
                     <Logo id="cloudborne" className="size-6" />
                   </span>
                   <h1>{t('wb.heroTitle')}</h1>
-                  <p className="cb-wb-hero-sub">
-                    {isCnStation ? t('wb.heroSubCn') : t('wb.heroSubGlobal')}
-                  </p>
                 </div>
 
                 <div className="rise mt-5 min-w-0" style={{ '--i': 1 } as CSSProperties}>
@@ -216,14 +318,8 @@ export function WorkbenchView({
                       style={{ '--i': i + 2 } as CSSProperties}
                       onClick={() => agent.setDraft((d) => ({ ...d, text: t(item.promptKey) }))}
                     >
-                      <div className="cb-wb-starter-head">
-                        <span className="cb-wb-starter-icon">
-                          <Icon name={item.icon} className="size-3.5" />
-                        </span>
-                        <b>{t(item.titleKey)}</b>
-                        <Icon name="arrowUp" className="cb-wb-starter-arrow ml-auto size-3 rotate-45" />
-                      </div>
-                      <p>{t(item.promptKey)}</p>
+                      <Icon name={item.icon} className="size-3.5 shrink-0" />
+                      <span>{t(item.titleKey)}</span>
                     </button>
                   ))}
                 </div>
@@ -231,7 +327,12 @@ export function WorkbenchView({
             </div>
           ) : (
             <div className="task-session">
-              <Conversation session={session} onSignIn={onSignIn} onAnswer={(req, ans) => agent.answer(req, ans, session.id)} />
+              <Conversation
+                session={session}
+                onSignIn={onSignIn}
+                onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
+                onInspectFile={inspectChangedFile}
+              />
               <div className="composer-dock">
                 <Composer agent={agent} continuing slot="primary" />
               </div>
@@ -287,6 +388,9 @@ export function WorkbenchView({
                   session={splitSession}
                   onSignIn={onSignIn}
                   onAnswer={(req, ans) => agent.answer(req, ans, splitSession.id)}
+                  onInspectFile={
+                    splitSession.workdir && splitSession.workdir === effectiveWorkdir ? inspectChangedFile : undefined
+                  }
                 />
                 <div className="composer-dock">
                   <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} />
@@ -303,6 +407,7 @@ export function WorkbenchView({
             worktreePending={worktreePending}
             agentBusy={primaryRunning}
             tab={inspectorTab}
+            focusDiffFile={focusDiffFile}
             onTabChange={setInspectorTab}
             onClose={() => setInspectorOpen(false)}
             onSendReviewToAgent={(reviewPrompt) => agent.send(reviewPrompt, [], { slot: 'primary' })}
@@ -312,6 +417,9 @@ export function WorkbenchView({
                 text: d.text ? `${d.text} @${relPath} ` : `@${relPath} `,
               }));
               onToast(`@${relPath}`);
+            }}
+            onGitCountChange={(forDir, count) => {
+              if (forDir === effectiveWorkdir) setGitChangedCount(count);
             }}
             onToast={onToast}
             refreshTrigger={refreshTick}

@@ -18,9 +18,51 @@ const SPLIT_MODEL_KEY = 'cloudborne.agent.splitModel';
 const HARNESS_KEY = 'cloudborne.agent.harness';
 const SPLIT_HARNESS_KEY = 'cloudborne.agent.splitHarness';
 const WORKDIR_KEY = 'cloudborne.agent.workdir';
+const RECENT_WORKDIRS_KEY = 'cloudborne.agent.recentDirs';
+const CLARIFY_KEY = 'cloudborne.agent.clarify';
 const EFFORT_KEY = 'cloudborne.agent.effort';
 const NEW_TASK = '';
 const EMPTY_DRAFT: Draft = { text: '', images: [] };
+
+export function loadScopedWorkdir(accountKey: string | number | null): string | null {
+  if (!accountKey) return null;
+  try {
+    return localStorage.getItem(`${WORKDIR_KEY}.${accountKey}`) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveScopedWorkdir(accountKey: string | number | null, dir: string | null): void {
+  if (!accountKey) return;
+  try {
+    if (dir) localStorage.setItem(`${WORKDIR_KEY}.${accountKey}`, dir);
+    else localStorage.removeItem(`${WORKDIR_KEY}.${accountKey}`);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function loadClarifyPref(accountKey: string | number | null): boolean {
+  if (!accountKey) return true;
+  try {
+    return localStorage.getItem(`${CLARIFY_KEY}.${accountKey}`) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function loadRecentWorkdirs(accountKey: string | number | null): string[] {
+  if (!accountKey) return [];
+  try {
+    const raw = localStorage.getItem(`${RECENT_WORKDIRS_KEY}.${accountKey}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
 
 const FALLBACK_HARNESSES: HarnessInfo[] = [
   { id: 'builtin', name: 'Cloudborne Code', installed: true, builtin: true },
@@ -99,6 +141,7 @@ export interface PendingAgentStepUp {
   harness: string;
   workdir: string | null;
   useWorktree: boolean;
+  clarify: boolean;
   accountKey: string | number | null;
   slot: 'primary' | 'split';
 }
@@ -116,7 +159,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [splitHarness, setSplitHarnessState] = useState<string>(
     () => localStorage.getItem(`${SPLIT_HARNESS_KEY}.${st}`) || localStorage.getItem(`${HARNESS_KEY}.${st}`) || 'builtin',
   );
-  const [workdir, setWorkdirState] = useState<string | null>(() => localStorage.getItem(`${WORKDIR_KEY}.${st}`) || null);
+  const [workdir, setWorkdirState] = useState<string | null>(() => loadScopedWorkdir(accountKey));
+  const [recentWorkdirs, setRecentWorkdirs] = useState<string[]>(() => loadRecentWorkdirs(accountKey));
+  const [clarify, setClarifyState] = useState<boolean>(() => loadClarifyPref(accountKey));
   const [useWorktree, setUseWorktree] = useState(false);
   const [pendingWorktrees, setPendingWorktrees] = useState<ReadonlySet<string>>(new Set());
 
@@ -232,7 +277,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     const nextStation = stationOf(accountKey);
     const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${nextStation}`) || 'builtin';
     const savedSplitHarness = localStorage.getItem(`${SPLIT_HARNESS_KEY}.${nextStation}`) || savedHarness;
-    const savedWorkdir = localStorage.getItem(`${WORKDIR_KEY}.${nextStation}`) || null;
+    const savedWorkdir = loadScopedWorkdir(accountKey);
 
     setSummaries([]);
     setOpen({});
@@ -250,6 +295,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setHarnessState(savedHarness);
     setSplitHarnessState(savedSplitHarness);
     setWorkdirState(savedWorkdir);
+    setRecentWorkdirs(loadRecentWorkdirs(accountKey));
+    setClarifyState(loadClarifyPref(accountKey));
     setUseWorktree(false);
 
     if (accountKey === null) return;
@@ -340,10 +387,32 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [setHarness, setSplitHarness],
   );
 
+  const setClarify = useCallback((next: boolean) => {
+    const scope = accountKeyRef.current;
+    if (scope) {
+      try {
+        localStorage.setItem(`${CLARIFY_KEY}.${scope}`, next ? '1' : '0');
+      } catch {
+        /* ignore storage errors */
+      }
+    }
+    setClarifyState(next);
+  }, []);
+
   const setWorkdir = useCallback((dir: string | null) => {
-    const sKey = stationOf(accountKeyRef.current);
-    if (dir) localStorage.setItem(`${WORKDIR_KEY}.${sKey}`, dir);
-    else localStorage.removeItem(`${WORKDIR_KEY}.${sKey}`);
+    const scope = accountKeyRef.current;
+    saveScopedWorkdir(scope, dir);
+    if (dir && scope) {
+      setRecentWorkdirs((prev) => {
+        const next = [dir, ...prev.filter((p) => p !== dir)].slice(0, 6);
+        try {
+          localStorage.setItem(`${RECENT_WORKDIRS_KEY}.${scope}`, JSON.stringify(next));
+        } catch {
+          /* ignore storage errors */
+        }
+        return next;
+      });
+    }
     setWorkdirState(dir);
   }, []);
 
@@ -447,6 +516,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       useHarness: string,
       targetWorkdir: string | null,
       wantWorktree: boolean,
+      useClarify: boolean,
       existingTurn: boolean,
       targetSlot: 'primary' | 'split' = 'primary',
     ): Promise<boolean> => {
@@ -540,6 +610,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             harness: useHarness,
             workdir: targetWorkdir,
             use_worktree: wantWorktree,
+            clarify: useClarify,
           },
           (e) => {
             if (accountKeyRef.current !== scope) return;
@@ -601,6 +672,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             harness: useHarness,
             workdir: targetWorkdir,
             useWorktree: wantWorktree,
+            clarify: useClarify,
             accountKey: scope,
             slot: targetSlot,
           });
@@ -659,13 +731,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         effectiveHarness,
         effectiveWorkdir,
         effectiveWorktree,
+        clarify,
         false,
         slot,
       );
       if (accepted && effectiveWorktree) setUseWorktree(false);
       return accepted;
     },
-    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree],
+    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify],
   );
 
   const retryStepUp = useCallback(async () => {
@@ -681,6 +754,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       req.harness,
       req.workdir,
       req.useWorktree,
+      req.clarify,
       true,
       req.slot,
     );
@@ -764,8 +838,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setSplitHarness,
     setSessionHarness,
     workdir,
+    recentWorkdirs,
     setWorkdir,
     setSessionWorkdir,
+    clarify,
+    setClarify,
     useWorktree,
     setUseWorktree,
     models,

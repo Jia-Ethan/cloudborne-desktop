@@ -1,6 +1,5 @@
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import {
-  api,
   type ApiKey,
   type PublicStatusLevel,
   type PublicStatusV2,
@@ -15,7 +14,6 @@ import { dollars } from '../format';
 import { useI18n } from '../i18n';
 import { getOmniKeyEntitlement } from '../membership';
 import type { Updater } from '../update';
-import type { Agent } from '../useAgent';
 import { DiscountBar } from './DiscountBar';
 import { Icon } from './Icon';
 import { MemberDailyWelcomeBanner } from './MemberDailyWelcomeBanner';
@@ -40,13 +38,6 @@ function formatPlatformDiscount(platform: string, rates: Rates | null, isZh: boo
   return `${off}% off`;
 }
 
-function basenameOf(p: string | null): string {
-  if (!p) return '';
-  const clean = p.replace(/[\\/]+$/, '');
-  const parts = clean.split(/[\\/]/);
-  return parts[parts.length - 1] || clean;
-}
-
 export function HomeHubView({
   accountScopeKey,
   user,
@@ -59,7 +50,6 @@ export function HomeHubView({
   canQuickRecharge,
   refreshing,
   updater,
-  agent,
   onRefresh,
   onReloadTools,
   onReloadKeys,
@@ -79,7 +69,7 @@ export function HomeHubView({
   canQuickRecharge: boolean;
   refreshing: boolean;
   updater: Updater;
-  agent: Agent;
+  agent?: unknown;
   onRefresh: () => void;
   onReloadTools: () => Promise<void> | void;
   onReloadKeys: () => Promise<void> | void;
@@ -90,7 +80,6 @@ export function HomeHubView({
 }) {
   const { t, lang } = useI18n();
   const isZh = lang.startsWith('zh');
-  const [quickPrompt, setQuickPrompt] = useState('');
 
   const entitlement = useMemo(() => getOmniKeyEntitlement(membership, user.role), [membership, user.role]);
   const activeOmniKey = useMemo(
@@ -116,17 +105,6 @@ export function HomeHubView({
     }
     return map;
   }, [statusV2]);
-
-  async function handlePickFolder() {
-    const picked = await api.workbenchPickFolder().catch(() => null);
-    if (picked) agent.setWorkdir(picked);
-  }
-
-  function submitQuickStart() {
-    const text = quickPrompt.trim();
-    setQuickPrompt('');
-    onLaunchWorkbench({ prompt: text || undefined });
-  }
 
   return (
     <div className="main-scroll">
@@ -182,52 +160,8 @@ export function HomeHubView({
           </div>
         </div>
 
-        {/* Direct Coding Quick-Launch Bar */}
-        <div className="card cb-quick-launch rise mt-4" style={{ '--i': 1 } as CSSProperties}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="cb-quick-badge">
-                <Icon name="code" className="size-3.5" />
-              </span>
-              <h2 className="text-[14.5px] font-semibold tracking-tight">{t('hub.quickTitle')}</h2>
-              <span className="text-[12px] text-ink-3">
-                {agent.model ? `· ${agent.model}` : isCnStation ? '· DeepSeek' : ''}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="cb-folder-chip"
-              onClick={() => void handlePickFolder()}
-            >
-              <Icon name="folder" className="size-3.5" />
-              <span className="max-w-[200px] truncate">
-                {agent.workdir ? basenameOf(agent.workdir) : t('hub.quickFolder')}
-              </span>
-            </button>
-          </div>
-          <div className="mt-2.5 flex items-center gap-2">
-            <input
-              type="text"
-              className="field h-10 flex-1 text-[13.5px]"
-              value={quickPrompt}
-              placeholder={t('hub.quickPlaceholder')}
-              onChange={(e) => setQuickPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  submitQuickStart();
-                }
-              }}
-            />
-            <button type="button" className="btn btn-primary h-10 px-4 text-[13px]" onClick={submitQuickStart}>
-              <Icon name="arrowUp" className="size-4 rotate-45" />
-              {t('hub.quickStart')}
-            </button>
-          </div>
-        </div>
-
         {/* One-Click Omni Key Card */}
-        <div className="mt-3.5">
+        <div className="mt-4">
           <OmniKeyBanner
             user={user}
             membership={membership}
@@ -244,13 +178,10 @@ export function HomeHubView({
 
         {/* Vendor × Coding Harness Matrix */}
         <div
-          className="rise mb-3 mt-6 flex flex-wrap items-baseline justify-between gap-2 px-1"
+          className="rise mb-3 mt-5 flex flex-wrap items-center justify-between gap-2 px-1"
           style={{ '--i': 2 } as CSSProperties}
         >
-          <div>
-            <h2 className="text-[15.5px] font-semibold tracking-tight">{t('hub.matrixTitle')}</h2>
-            <p className="mt-0.5 text-[12px] text-ink-3">{t('hub.matrixHint')}</p>
-          </div>
+          <h2 className="text-[15px] font-semibold tracking-tight">{t('hub.matrixTitle')}</h2>
           <button
             className="inline-flex items-center gap-1.5 text-[12.5px] text-ink-3 transition-colors hover:text-ink"
             onClick={() => void onReloadTools()}

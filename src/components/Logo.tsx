@@ -1,7 +1,7 @@
 // Vendor marks from lobe-icons (MIT, github.com/lobehub/lobe-icons), 24×24.
 // Monochrome marks draw in the current text color.
 
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 
 export type LogoId =
   | 'codex'
@@ -39,23 +39,7 @@ const PATHS: Record<LogoId, ReactNode> = {
       <path clipRule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z" fill="#D97757" fillRule="evenodd"/>
     </>
   ),
-  antigravity: (
-    <>
-      <defs>
-        <linearGradient id="cb-agy-grad" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#4285F4" />
-          <stop offset="52%" stopColor="#8B5CF6" />
-          <stop offset="100%" stopColor="#06B6D4" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M12 2.1c.52 0 .99.3 1.22.77l7.95 16.22a1.25 1.25 0 0 1-1.72 1.66L12 17.3l-7.45 3.45a1.25 1.25 0 0 1-1.72-1.66L10.78 2.87A1.35 1.35 0 0 1 12 2.1Zm0 4.45-4.3 9.15L12 13.7l4.3 2-4.3-9.15Z"
-        fill="url(#cb-agy-grad)"
-        fillRule="evenodd"
-      />
-      <circle cx="12" cy="10.9" r="1.55" fill="#4285F4" />
-    </>
-  ),
+  antigravity: null,
   dsh: (
     <>
       <rect x="1.5" y="2.5" width="21" height="19" rx="5" fill="#EEF2FF" />
@@ -143,10 +127,45 @@ const PATHS: Record<LogoId, ReactNode> = {
   ),
 };
 
+const AGY_ARCH_PATH =
+  'M19.849 20.509C20.932 21.321 22.556 20.779 21.067 19.291C16.601 14.96 17.549 3.051 12 3.051C6.451 3.051 7.399 14.96 2.933 19.291C1.309 20.915 3.068 21.321 4.151 20.509C8.346 17.667 8.075 12.659 12 12.659C15.925 12.659 15.654 17.667 19.849 20.509Z';
+
+function AntigravityMark() {
+  const rawId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const gGreen = `cb-agy-g-${rawId}`;
+  const gYellow = `cb-agy-y-${rawId}`;
+  const gRed = `cb-agy-r-${rawId}`;
+  return (
+    <>
+      <defs>
+        <radialGradient id={gGreen} cx="5.2" cy="9.2" r="9.4" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#00B95C" />
+          <stop offset="46%" stopColor="#00B95C" stopOpacity="0.82" />
+          <stop offset="100%" stopColor="#00B95C" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={gYellow} cx="9.8" cy="3.2" r="7.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFE432" />
+          <stop offset="48%" stopColor="#FBBC04" stopOpacity="0.9" />
+          <stop offset="100%" stopColor="#FBBC04" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={gRed} cx="16.6" cy="5.6" r="8.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FC413D" />
+          <stop offset="46%" stopColor="#FC413D" stopOpacity="0.86" />
+          <stop offset="100%" stopColor="#FC413D" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <path d={AGY_ARCH_PATH} fill="#3186FF" fillRule="nonzero" />
+      <path d={AGY_ARCH_PATH} fill={`url(#${gGreen})`} fillRule="nonzero" />
+      <path d={AGY_ARCH_PATH} fill={`url(#${gYellow})`} fillRule="nonzero" />
+      <path d={AGY_ARCH_PATH} fill={`url(#${gRed})`} fillRule="nonzero" />
+    </>
+  );
+}
+
 export function Logo({ id, className = 'size-6' }: { id: LogoId; className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className={className} aria-hidden>
-      {PATHS[id]}
+      {id === 'antigravity' ? <AntigravityMark /> : PATHS[id]}
     </svg>
   );
 }

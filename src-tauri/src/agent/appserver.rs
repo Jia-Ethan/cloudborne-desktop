@@ -142,6 +142,9 @@ pub fn question_item(request: &str, params: &Value) -> Result<Value> {
         if !question["id"].is_string() || !question["question"].is_string() {
             return Err(Error::Other("Provide questions with id and question".into()));
         }
+        if question.get("header").is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(Error::Other("Question header must be a string".into()));
+        }
         // Free-text questions may omit options or supply null.
         let Some(options) = question.get_mut("options").filter(|v| !v.is_null()) else { continue };
         let options = options.as_array_mut()
@@ -419,6 +422,16 @@ async fn follow(
                 continue; // a response, e.g. to turn/interrupt
             }
             if method == "item/tool/requestUserInput" {
+                if opts.clarify == Some(false) {
+                    conn.write(&json!({
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32601,
+                            "message": "Direct execution mode is active: choose the most reasonable default and proceed without asking the user"
+                        }
+                    })).await?;
+                    continue;
+                }
                 let request = match &rpc_id {
                     Value::String(s) => s.clone(),
                     v => v.to_string(),

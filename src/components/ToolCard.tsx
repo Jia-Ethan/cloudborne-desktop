@@ -172,7 +172,6 @@ export function ToolCard({
 
   const meta = VENDOR_OF_TOOL[tool.id];
   const vendorTitleKey = `harness.${tool.id}.vendor` as MessageKey;
-  const taglineKey = `harness.${tool.id}.tagline` as MessageKey;
 
   const healthDot =
     healthLevel === 'disrupted'
@@ -228,7 +227,6 @@ export function ToolCard({
           <span className="text-ink-3/50">×</span>
           <h3 className="text-[16.5px] font-semibold tracking-tight text-ink">{tool.name}</h3>
         </div>
-        <p className="mt-1 text-[12.5px] leading-snug text-ink-2">{t(taglineKey)}</p>
 
         {/* Dual CLI & Desktop surface indicators */}
         {hasDualSurface && (
@@ -335,20 +333,15 @@ export function ToolCard({
           )}
 
           {canUseExternalOmni && omniKey && (
-            <div className="space-y-2">
-              <button
-                type="button"
-                className="cb-omni-fast-btn"
-                onClick={() => void connectOmni(omniKey)}
-              >
-                <Icon name="sparkle" className="size-3.5 text-amber-500" />
-                <span className="flex-1 text-left font-medium">{t('hub.useOmniFast')}</span>
-                <Icon name="chevronRight" className="size-3.5 text-ink-3" />
-              </button>
-              {groups.length > 0 && (
-                <p className="text-[11.5px] text-ink-3">{t('hub.orPickGroup')}</p>
-              )}
-            </div>
+            <button
+              type="button"
+              className="cb-omni-fast-btn"
+              onClick={() => void connectOmni(omniKey)}
+            >
+              <Icon name="sparkle" className="size-3.5 text-amber-500" />
+              <span className="flex-1 text-left font-medium">{t('hub.useOmniFast')}</span>
+              <Icon name="chevronRight" className="size-3.5 text-ink-3" />
+            </button>
           )}
 
           {groups.length > 0 && (

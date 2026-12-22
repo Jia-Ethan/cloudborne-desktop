@@ -45,6 +45,7 @@ import {
   tierRank,
 } from './membership';
 import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
+import { useTierTheme } from './theme';
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
@@ -685,6 +686,12 @@ export function App() {
     [tools, isCnStation],
   );
   const canQuickRecharge = canUseOnlineTopup(publicSettings, user);
+  const activeAuthScope = user && !adding ? accountScopeKey : null;
+  const resolvedMember = useMemo(
+    () => resolveDisplayMembership(user ? membership : null, user?.role),
+    [user, membership],
+  );
+  useTierTheme(activeAuthScope, resolvedMember.effectiveCode, resolvedMember.unlockAllPreviews);
 
   if (user === undefined) return <div className="h-full" data-tauri-drag-region />;
   if (user === null || adding)
@@ -718,7 +725,6 @@ export function App() {
     );
 
   const showMemberPlaque = canDisplayMembershipCard(membership, user.role);
-  const resolvedMember = resolveDisplayMembership(membership, user.role);
   const plaqueTierCode = resolvedMember.effectiveCode;
   const plaqueTierObj =
     resolvedMember.tiers.find((x) => normalizeTierCode(x.code) === plaqueTierCode) ?? { code: plaqueTierCode };
@@ -965,6 +971,7 @@ export function App() {
               />
             ) : view === 'settings' ? (
               <SettingsCenterView
+                scopeKey={accountScopeKey}
                 user={user}
                 membership={membership}
                 station={station}

@@ -53,10 +53,12 @@ export function InspectorDrawer({
   worktreePending = false,
   agentBusy = false,
   tab,
+  focusDiffFile,
   onTabChange,
   onClose,
   onSendReviewToAgent,
   onMentionFile,
+  onGitCountChange,
   onToast,
   refreshTrigger,
 }: {
@@ -64,10 +66,12 @@ export function InspectorDrawer({
   worktreePending?: boolean;
   agentBusy?: boolean;
   tab: InspectorTab;
+  focusDiffFile?: { seq: number; path: string } | null;
   onTabChange: (t: InspectorTab) => void;
   onClose: () => void;
   onSendReviewToAgent: (formattedPrompt: string) => Promise<boolean> | boolean;
   onMentionFile: (relPath: string) => void;
+  onGitCountChange?: (forWorkdir: string | null, count: number) => void;
   onToast: (msg: string) => void;
   refreshTrigger?: number;
 }) {
@@ -78,6 +82,10 @@ export function InspectorDrawer({
   const gitReqRef = useRef(0);
   const dirReqRef = useRef(0);
   const fileReadReqRef = useRef(0);
+  const pendingFocusPathRef = useRef<string | null>(null);
+  const consumedFocusSeqRef = useRef(0);
+  const onGitCountChangeRef = useRef(onGitCountChange);
+  onGitCountChangeRef.current = onGitCountChange;
   // Preserves unsaved file drafts within the same workdir when hopping back to the file tree.
   const draftsByPathRef = useRef<Record<string, OpenEditorDocument>>({});
 
@@ -103,11 +111,21 @@ export function InspectorDrawer({
 
   const fileDirty = openDoc !== null && openDoc.editRev !== openDoc.savedRev;
 
+  const matchDiffPath = useCallback((files: GitFileDiff[], rawTarget: string | null): string | null => {
+    if (!rawTarget) return null;
+    const norm = normalizeRelPath(rawTarget).replace(/^\.\//, '');
+    const exact = files.find((f) => normalizeRelPath(f.path) === norm);
+    if (exact) return exact.path;
+    const suffix = files.find((f) => norm.endsWith(`/${normalizeRelPath(f.path)}`) || normalizeRelPath(f.path).endsWith(`/${norm}`));
+    return suffix?.path ?? null;
+  }, []);
+
   const loadGit = useCallback(async () => {
     const targetWorkdir = workdir;
     const reqId = ++gitReqRef.current;
     if (!targetWorkdir) {
       setGitInfo(null);
+      onGitCountChangeRef.current?.(null, 0);
       return;
     }
     setGitBusy(true);
@@ -115,18 +133,24 @@ export function InspectorDrawer({
       const info = await api.workbenchGitStatus(targetWorkdir);
       if (reqId !== gitReqRef.current || workdirRef.current !== targetWorkdir) return;
       setGitInfo(info);
+      onGitCountChangeRef.current?.(targetWorkdir, info.is_git ? info.files.length : 0);
+      const wanted = pendingFocusPathRef.current;
+      pendingFocusPathRef.current = null;
       setActiveDiffFile((cur) => {
+        const focused = matchDiffPath(info.files, wanted);
+        if (focused) return focused;
         if (cur && info.files.some((f) => f.path === cur)) return cur;
         return info.files[0]?.path ?? null;
       });
     } catch {
       if (reqId === gitReqRef.current && workdirRef.current === targetWorkdir) {
         setGitInfo(null);
+        onGitCountChangeRef.current?.(targetWorkdir, 0);
       }
     } finally {
       if (reqId === gitReqRef.current) setGitBusy(false);
     }
-  }, [workdir]);
+  }, [workdir, matchDiffPath]);
 
   const loadDir = useCallback(
     async (rel: string) => {
@@ -159,6 +183,7 @@ export function InspectorDrawer({
     gitReqRef.current += 1;
     dirReqRef.current += 1;
     fileReadReqRef.current += 1;
+    pendingFocusPathRef.current = null;
     draftsByPathRef.current = {};
     setReviewComments([]);
     setCommentingLine(null);
@@ -167,12 +192,29 @@ export function InspectorDrawer({
     setCurrentDir('');
     setTermHistory([]);
     if (workdir) {
-      void loadGit();
       void loadDir('');
     } else {
       setGitInfo(null);
     }
-  }, [workdir, loadGit, loadDir]);
+    return () => {
+      gitReqRef.current += 1;
+      dirReqRef.current += 1;
+      fileReadReqRef.current += 1;
+    };
+  }, [workdir, loadDir]);
+
+  useEffect(() => {
+    if (!focusDiffFile || focusDiffFile.seq <= consumedFocusSeqRef.current) return;
+    consumedFocusSeqRef.current = focusDiffFile.seq;
+    if (gitInfo?.files.length && !gitBusy) {
+      const hit = matchDiffPath(gitInfo.files, focusDiffFile.path);
+      if (hit) {
+        setActiveDiffFile(hit);
+        return;
+      }
+    }
+    pendingFocusPathRef.current = focusDiffFile.path;
+  }, [focusDiffFile, gitInfo, gitBusy, matchDiffPath]);
 
   useEffect(() => {
     if (workdir && tab === 'diff') void loadGit();
