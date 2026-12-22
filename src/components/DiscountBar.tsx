@@ -55,14 +55,24 @@ export function DiscountBar({ rates }: { rates: Rates | null }) {
   const cur = items[i % items.length];
   return (
     <div className="discount">
-      <span key={cur.platform} className="discount-text">
-        {t('home.discount', { name: cur.name, value: cur.value, pct: cur.pct })}
-      </span>
+      <div className="discount-copy">
+        <span className="size-1.5 shrink-0 rounded-full bg-[#df7850]" aria-hidden />
+        <span className="discount-prefix">{t('hub.discountPrefix')}</span>
+        <span key={cur.platform} className="discount-text">
+          {t('hub.discountItem', { name: cur.name, value: cur.value, pct: cur.pct })}
+        </span>
+      </div>
       <div className="discount-logos">
         {items.map((b, n) => (
-          <span key={b.platform} className={`discount-logo ${n === i % items.length ? 'on' : ''}`} title={b.name}>
-            <Logo id={b.logo} className="size-[17px]" />
-          </span>
+          <button
+            key={b.platform}
+            type="button"
+            className={`discount-logo ${n === i % items.length ? 'on' : ''}`}
+            title={`${b.name} · ${t('hub.discountItem', { name: b.name, value: b.value, pct: b.pct })}`}
+            onClick={() => setI(n)}
+          >
+            <Logo id={b.logo} className="size-[14px]" />
+          </button>
         ))}
       </div>
     </div>

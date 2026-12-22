@@ -668,7 +668,7 @@ pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
 }
 
 pub fn harnesses() -> Vec<HarnessInfo> {
-    [("builtin","Built-in","Rust coding agent"),("claude","Claude Code","Anthropic CLI"),
+    [("builtin","Cloudborne Code","Cloudborne native coding agent"),("claude","Claude Code","Anthropic CLI"),
         ("codex","Codex","Codex app-server"),("antigravity","Antigravity","Google agy CLI"),
         ("dsh","DSH","DeepSeek Harness"),("pi","Pi","Pi coding agent")].into_iter()
         .map(|(id,name,description)| {

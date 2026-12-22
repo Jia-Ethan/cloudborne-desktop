@@ -4,6 +4,7 @@ import {
   errorText,
   type ApiKey,
   type LotteryStatus,
+  type MembershipOverdraftStatus,
   type PublicSettings,
   type PublicStatusLevel,
   type PublicStatusV2,
@@ -35,10 +36,12 @@ import { WalletUsageHubView, type WalletUsageSection } from './components/Wallet
 import { WorkbenchView } from './components/WorkbenchView';
 import { useI18n } from './i18n';
 import {
+  canDisplayMembershipCard,
   formatMembershipDiscount,
   getTierDisplayName,
   isMembershipActive,
   normalizeTierCode,
+  resolveDisplayMembership,
   tierRank,
 } from './membership';
 import { LatestSeqGuard, canUseOnlineTopup, runScopedLatestRefresh } from './paymentAccess';
@@ -296,11 +299,13 @@ export function App() {
 
   const loadMembership = useCallback((forUserId?: number, forStation?: string) => {
     const g = gen.current;
+    const expectedScope = forUserId != null ? `${forStation ?? 'cn'}:${forUserId}` : null;
     const seq = membershipFetchGuard.current.next();
     return api
       .membershipInfo()
       .then((info) => {
         if (g !== gen.current || !membershipFetchGuard.current.isLatest(seq)) return;
+        if (expectedScope !== null && activeScopeRef.current !== null && activeScopeRef.current !== expectedScope) return;
         setMembership(info);
         if (forUserId != null && info.enabled && info.eligible && !info.shadow_mode) {
           const code = normalizeTierCode(info.current_tier.code);
@@ -347,6 +352,11 @@ export function App() {
       membershipFetchGuard.current.invalidate();
       setUser(u);
       setView('home');
+      setWalletUsageSection('wallet');
+      setWalletInitialTab(null);
+      setAgentHubTab('keys');
+      setSettingsSection('member');
+      setKeysInitialGroupId(null);
       setLotteryOn(false);
       setChests(0);
       setRates(null);
@@ -549,6 +559,20 @@ export function App() {
     }
   }, [uid, sessionGen, accountScopeKey, loadMembership, stationKey]);
 
+  const scopedRefreshMembership = useCallback(() => {
+    if (uid == null || gen.current !== sessionGen || activeScopeRef.current !== accountScopeKey) return;
+    return loadMembership(uid, stationKey);
+  }, [uid, sessionGen, accountScopeKey, loadMembership, stationKey]);
+
+  const scopedOverdraftUpdated = useCallback(
+    (nextOd: MembershipOverdraftStatus) => {
+      if (gen.current !== sessionGen || activeScopeRef.current !== accountScopeKey) return;
+      membershipFetchGuard.current.invalidate();
+      setMembership((prev) => (prev ? { ...prev, overdraft: nextOd } : prev));
+    },
+    [sessionGen, accountScopeKey],
+  );
+
   const scopedLotteryStatus = useCallback(
     (s: LotteryStatus) => {
       if (gen.current !== sessionGen || activeScopeRef.current !== accountScopeKey) return;
@@ -596,6 +620,17 @@ export function App() {
     setSettingsSection('member');
     setView('settings');
   }, []);
+
+  const openMembershipCard = useCallback(() => {
+    if (canDisplayMembershipCard(membership, user?.role)) {
+      setWalletInitialTab(null);
+      setWalletUsageSection('membership');
+      setView('walletUsage');
+      return;
+    }
+    setSettingsSection('member');
+    setView('settings');
+  }, [membership, user?.role]);
 
   const openCreateKeyForGroup = useCallback((groupId: number) => {
     setKeysInitialGroupId(groupId);
@@ -682,17 +717,22 @@ export function App() {
       />
     );
 
-  const memberTierCode = isMembershipActive(membership) ? normalizeTierCode(membership.current_tier.code) : null;
+  const showMemberPlaque = canDisplayMembershipCard(membership, user.role);
+  const resolvedMember = resolveDisplayMembership(membership, user.role);
+  const plaqueTierCode = resolvedMember.effectiveCode;
+  const plaqueTierObj =
+    resolvedMember.tiers.find((x) => normalizeTierCode(x.code) === plaqueTierCode) ?? { code: plaqueTierCode };
   const memberDiscount = isMembershipActive(membership)
     ? formatMembershipDiscount(membership.current_tier.discount_percent, isZh)
     : '';
-
-  const healthDotClass =
-    statusV2?.overall === 'disrupted'
-      ? 'bg-[#dc2626]'
-      : statusV2?.overall === 'degraded'
-        ? 'bg-warn'
-        : 'bg-ok';
+  const plaqueRightLabel =
+    resolvedMember.specialBadge === 'admin'
+      ? t('member.adminBadge')
+      : resolvedMember.specialBadge === 'vip'
+        ? t('member.vipBadge')
+        : resolvedMember.specialBadge === 'partner'
+          ? t('member.partnerBadge')
+          : memberDiscount;
 
   return (
     <div className={`workspace ${rail ? 'rail' : ''}`}>
@@ -726,21 +766,8 @@ export function App() {
         </div>
 
         {!rail && station?.can_switch && (
-          <div className="flex items-center gap-1.5 px-2.5">
-            <div className="min-w-0 flex-1">
-              <StationSwitcher station={station} busy={switchingStation} variant="sidebar" onSwitch={handleSwitchStation} />
-            </div>
-            <button
-              type="button"
-              className="grid size-7 shrink-0 place-items-center rounded-lg hover:bg-black/5 dark:hover:bg-white/10"
-              title={t('agentHub.tabStatus')}
-              onClick={() => {
-                setAgentHubTab('status');
-                setView('agentHub');
-              }}
-            >
-              <span className={`size-2 rounded-full ${healthDotClass}`} />
-            </button>
+          <div className="px-2.5">
+            <StationSwitcher station={station} busy={switchingStation} variant="sidebar" onSwitch={handleSwitchStation} />
           </div>
         )}
 
@@ -835,43 +862,20 @@ export function App() {
         )}
 
         <div className="sidebar-footer">
-          {!rail && membership?.enabled && !membership.shadow_mode && (
+          {!rail && showMemberPlaque && (
             <button
               type="button"
               className="sidebar-tier-plaque"
-              data-tier={memberTierCode ?? 'L0'}
-              onClick={openMembershipSettings}
+              data-tier={plaqueTierCode}
+              onClick={openMembershipCard}
             >
               <span className="sidebar-tier-plaque__main">
-                {memberTierCode ? (
-                  <>
-                    {memberTierCode !== 'L0' ? (
-                      <svg className="size-3 shrink-0" viewBox="0 0 12 12" fill="none" aria-hidden>
-                        <path
-                          d="M6 1 11 6 6 11 1 6 6 1Z"
-                          stroke="currentColor"
-                          strokeWidth="1.2"
-                          fill="currentColor"
-                          fillOpacity="0.22"
-                        />
-                        <circle cx="6" cy="6" r="1.35" fill="currentColor" />
-                      </svg>
-                    ) : (
-                      <span className="size-1.5 shrink-0 rounded-full bg-current opacity-50" aria-hidden />
-                    )}
-                    <span className="sidebar-tier-plaque__label">
-                      {`${memberTierCode} · ${getTierDisplayName(membership.current_tier, isZh)}`}
-                    </span>
-                  </>
-                ) : membership.ineligible_reason === 'high_concurrency_vip' || membership.ineligible_reason === 'locked' ? (
-                  <span className="sidebar-tier-plaque__label">{t('member.vipBadge')}</span>
-                ) : membership.ineligible_reason === 'partner' ? (
-                  <span className="sidebar-tier-plaque__label">{t('member.partnerBadge')}</span>
-                ) : (
-                  <span className="sidebar-tier-plaque__label">{t('nav.settings')}</span>
-                )}
+                <Mark className="h-[11px] opacity-90" />
+                <span className="sidebar-tier-plaque__label">
+                  {`${plaqueTierCode} · ${getTierDisplayName({ ...plaqueTierObj, code: plaqueTierCode }, isZh)}`}
+                </span>
               </span>
-              {memberDiscount && <span className="sidebar-tier-plaque__sub">{memberDiscount}</span>}
+              {plaqueRightLabel && <span className="sidebar-tier-plaque__sub">{plaqueRightLabel}</span>}
             </button>
           )}
 
@@ -898,7 +902,9 @@ export function App() {
 
       <main
         key={`${stationKey}:${user.id}`}
-        className={`main-pane ${view === 'task' && agent.current?.turns.length ? 'in-session' : ''}`}
+        className={`main-pane ${view === 'home' ? 'is-home' : ''} ${
+          view === 'task' && agent.current?.turns.length ? 'in-session' : ''
+        }`}
       >
         <div className="aurora-header" aria-hidden />
         {switchingStation ? (
@@ -945,10 +951,14 @@ export function App() {
                 user={user}
                 membership={membership}
                 publicSettings={publicSettings}
-                initialSection={walletUsageSection}
+                section={walletUsageSection}
+                onSectionChange={setWalletUsageSection}
                 initialWalletTab={walletInitialTab}
                 onInitialTabConsumed={() => setWalletInitialTab(null)}
                 onBalanceChanged={refetchMeAndMembership}
+                onRefreshMembership={scopedRefreshMembership}
+                onOverdraftUpdated={scopedOverdraftUpdated}
+                onCreateKeyForGroup={openCreateKeyForGroup}
                 onSwitchToGlobal={station?.can_switch ? () => void handleSwitchStation('global') : undefined}
                 onOpenMembership={openMembershipSettings}
                 onToast={setToast}
@@ -963,11 +973,8 @@ export function App() {
                 initialSection={settingsSection}
                 onSwitchStation={(target) => void handleSwitchStation(target)}
                 onRefreshUser={refetchMeAndMembership}
-                onRefreshMembership={() => loadMembership(user.id, stationKey)}
-                onOverdraftUpdated={(nextOd) => {
-                  membershipFetchGuard.current.invalidate();
-                  setMembership((prev) => (prev ? { ...prev, overdraft: nextOd } : prev));
-                }}
+                onRefreshMembership={scopedRefreshMembership}
+                onOverdraftUpdated={scopedOverdraftUpdated}
                 onGoRecharge={openWalletRecharge}
                 onUseExclusiveGroup={openCreateKeyForGroup}
                 onToast={setToast}
@@ -1000,7 +1007,7 @@ export function App() {
                 onReloadTools={loadTools}
                 onReloadKeys={loadKeys}
                 onOpenRecharge={openWalletRecharge}
-                onOpenMembership={openMembershipSettings}
+                onOpenMembership={openMembershipCard}
                 onLaunchWorkbench={(opts) => {
                   if (opts?.harness) agent.setHarness(opts.harness);
                   void selectTask(null);
@@ -1046,7 +1053,7 @@ export function App() {
         <MemberTierUpgradeModal
           membership={celebrateMembership}
           onClose={() => setCelebrateMembership(null)}
-          onViewCard={openMembershipSettings}
+          onViewCard={openMembershipCard}
         />
       )}
 

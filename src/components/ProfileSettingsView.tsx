@@ -1,5 +1,5 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   api,
   errorText,
@@ -8,20 +8,17 @@ import {
   type MembershipOverdraftStatus,
   type PublicSettings,
   type StationInfo,
-  type ToolBackupsInfo,
   type User,
   type UserAlertWebhook,
   type UserAlertWebhooksResponse,
   type UserMembershipInfo,
 } from '../api';
-import { LANGS, useI18n, type Lang } from '../i18n';
-import { getEffectiveUserPerks } from '../membership';
+import { useI18n } from '../i18n';
+import { canDisplayMembershipCard, getEffectiveUserPerks } from '../membership';
 import { canUseOnlineTopup } from '../paymentAccess';
-import { useTheme, type ThemeMode } from '../theme';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 import { MembershipCard } from './MembershipCard';
-import { StationSwitcher } from './StationSwitcher';
 
 const WEBHOOK_CHANNELS: { id: AlertWebhookChannelType; label: string }[] = [
   { id: 'feishu', label: '飞书 / Feishu' },
@@ -32,18 +29,11 @@ const WEBHOOK_CHANNELS: { id: AlertWebhookChannelType; label: string }[] = [
   { id: 'generic', label: 'Generic Webhook' },
 ];
 
-function formatBytes(b: number): string {
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 export function ProfileSettingsView({
   user,
   membership,
   station,
   publicSettings,
-  switchingStation,
   onSwitchStation,
   onRefreshUser,
   onRefreshMembership,
@@ -65,9 +55,8 @@ export function ProfileSettingsView({
   onUseExclusiveGroup: (groupId: number) => void;
   onToast: (msg: string) => void;
 }) {
-  const { t, lang, setLang } = useI18n();
-  const perks = useMemo(() => getEffectiveUserPerks(membership), [membership]);
-  const { mode: theme, setMode: setThemeMode } = useTheme();
+  const { t } = useI18n();
+  const perks = useMemo(() => getEffectiveUserPerks(membership, user.role), [membership, user.role]);
 
   // Account password change
   const [oldPw, setOldPw] = useState('');
@@ -95,10 +84,6 @@ export function ProfileSettingsView({
   const [surgeBusy, setSurgeBusy] = useState(false);
   const [surgeError, setSurgeError] = useState('');
 
-  // Tool config backups
-  const [backups, setBackups] = useState<ToolBackupsInfo | null>(null);
-  const [pruning, setPruning] = useState(false);
-
   useEffect(() => {
     setNotifyEnabled(Boolean(user.balance_notify_enabled));
     if (user.balance_notify_threshold != null) {
@@ -116,22 +101,9 @@ export function ProfileSettingsView({
     }
   }, []);
 
-  const loadBackups = useCallback(async () => {
-    try {
-      setBackups(await api.toolBackupsInfo());
-    } catch {
-      // Ignore if backend not ready
-    }
-  }, []);
-
   useEffect(() => {
     void loadAlerts();
-    void loadBackups();
-  }, [loadAlerts, loadBackups]);
-
-  function handleTheme(mode: ThemeMode, e: MouseEvent<HTMLButtonElement>) {
-    setThemeMode(mode, { x: e.clientX, y: e.clientY });
-  }
+  }, [loadAlerts]);
 
   async function savePassword() {
     if (!oldPw || !newPw) return;
@@ -231,19 +203,6 @@ export function ProfileSettingsView({
     }
   }
 
-  async function pruneBackups() {
-    setPruning(true);
-    try {
-      const res = await api.toolBackupsPrune(3);
-      await loadBackups();
-      onToast(res.removed > 0 ? t('profile.backupsPruned', { removed: res.removed }) : t('profile.backupsClean'));
-    } catch (e) {
-      onToast(errorText(e, t('common.genericError')));
-    } finally {
-      setPruning(false);
-    }
-  }
-
   const extraEmails = user.balance_notify_extra_emails ?? [];
   const maxWebhooks = whState?.max_channels ?? perks.max_webhook_channels;
   const webhooks = whState?.items ?? [];
@@ -251,10 +210,11 @@ export function ProfileSettingsView({
   return (
     <div className="main-scroll">
       <div className="main-column space-y-5">
-        {membership && membership.enabled && (
+        {canDisplayMembershipCard(membership, user.role) && (
           <div className="rise" style={{ '--i': 0 } as CSSProperties}>
             <MembershipCard
               membership={membership}
+              userRole={user.role}
               canRecharge={canUseOnlineTopup(publicSettings, user)}
               onRecharge={onGoRecharge}
               onCreateKeyForGroup={onUseExclusiveGroup}
@@ -268,104 +228,6 @@ export function ProfileSettingsView({
             />
           </div>
         )}
-
-        {/* Desktop Preferences: Theme, Language, Station, Backups */}
-        <section className="card settings-section rise" style={{ '--i': 1 } as CSSProperties}>
-          <div className="flex items-center gap-2">
-            <Icon name="sliders" className="size-4 text-ink-2" />
-            <h2 className="text-[15px] font-semibold">{t('profile.prefsTitle')}</h2>
-          </div>
-
-          <div className="settings-row">
-            <div>
-              <div className="text-[13.5px] font-medium">{t('theme.label')}</div>
-            </div>
-            <div className="seg seg-sm" role="radiogroup">
-              {(['system', 'light', 'dark'] as ThemeMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  aria-checked={theme === m}
-                  className={theme === m ? 'on' : ''}
-                  onClick={(e) => handleTheme(m, e)}
-                >
-                  <Icon name={m === 'system' ? 'monitor' : m === 'light' ? 'sun' : 'moon'} className="mr-1 inline size-3.5" />
-                  {t(`theme.${m}`)}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="text-[13.5px] font-medium">{t('menu.language')}</div>
-            <div className="seg seg-sm" role="radiogroup">
-              {LANGS.map((l) => (
-                <button
-                  key={l.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={lang === l.id}
-                  className={lang === l.id ? 'on' : ''}
-                  onClick={() => setLang(l.id as Lang)}
-                >
-                  {l.name}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {station?.can_switch && (
-            <div className="settings-row">
-              <div>
-                <div className="text-[13.5px] font-medium">{station.id === 'cn' ? t('station.cn') : t('station.global')}</div>
-                <div className="text-xs text-ink-3 font-mono">{station.origin}</div>
-              </div>
-              <StationSwitcher station={station} busy={switchingStation} onSwitch={onSwitchStation} />
-            </div>
-          )}
-
-          {backups && (
-            <div className="settings-row">
-              <div>
-                <div className="text-[13.5px] font-medium">{t('profile.backupsTitle')}</div>
-                <div className="text-xs text-ink-3 tabular-nums">
-                  {t('profile.backupsSummary', { count: backups.count, size: formatBytes(backups.total_bytes) })}
-                </div>
-              </div>
-              <button className="btn btn-quiet h-8 px-3 text-xs" disabled={pruning || backups.count === 0} onClick={pruneBackups}>
-                {pruning ? t('common.wait') : t('profile.backupsPrune')}
-              </button>
-            </div>
-          )}
-
-          {(publicSettings?.icp_number || publicSettings?.public_security_beian_number) && (
-            <div className="settings-row text-xs text-ink-3">
-              <div className="flex flex-wrap gap-4">
-                {publicSettings.icp_number && (
-                  <button
-                    type="button"
-                    className="hover:underline"
-                    onClick={() => publicSettings.icp_url && openUrl(publicSettings.icp_url).catch(() => {})}
-                  >
-                    {publicSettings.icp_number}
-                  </button>
-                )}
-                {publicSettings.public_security_beian_number && (
-                  <button
-                    type="button"
-                    className="hover:underline"
-                    onClick={() =>
-                      publicSettings.public_security_beian_url && openUrl(publicSettings.public_security_beian_url).catch(() => {})
-                    }
-                  >
-                    {publicSettings.public_security_beian_number}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </section>
 
         {/* Low-Balance Email Alerts */}
         <section className="card settings-section rise" style={{ '--i': 2 } as CSSProperties}>
@@ -699,16 +561,27 @@ function WebhookDialog({
           <span>{t('profile.webhookName')}</span>
           <input className="field" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
         </label>
-        <label className="form-row">
+        <div className="form-row">
           <span>{t('profile.webhookType')}</span>
-          <select className="field" value={channelType} onChange={(e) => setChannelType(e.target.value as AlertWebhookChannelType)}>
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3" role="radiogroup">
             {WEBHOOK_CHANNELS.map((c) => (
-              <option key={c.id} value={c.id}>
+              <button
+                key={c.id}
+                type="button"
+                role="radio"
+                aria-checked={channelType === c.id}
+                className={`rounded-lg border px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                  channelType === c.id
+                    ? 'border-ink/30 bg-[var(--control-active)] text-ink shadow-xs'
+                    : 'border-line bg-[var(--control-bg)] text-ink-2 hover:text-ink'
+                }`}
+                onClick={() => setChannelType(c.id)}
+              >
                 {c.label}
-              </option>
+              </button>
             ))}
-          </select>
-        </label>
+          </div>
+        </div>
         <label className="form-row">
           <span>{t('profile.webhookUrl')}</span>
           <input

@@ -6,7 +6,12 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.0 为当前公开 Latest 版本（2026-12-22；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.243`）。已完成：
+v2.0.1 为当前公开 Latest 版本（2026-12-22；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.243`）。已完成：
+
+- 视觉交互精修、Cloudborne Code 命名、极简卡包与全身份宋韵会员卡（v2.0.1）：
+  - **Cloudborne Code 与工作台防穿模重设计**：内置编程智能体正式命名为 **Cloudborne Code**；重设计「新建任务」空状态为居中品牌工作台并前置输入框，增加容器查询与双栏窄屏自适应换行规则，彻底消除分屏下模型/执行器胶囊越界穿模。
+  - **全身份 3D 宋韵会员卡回归**：修复管理员（`non_user_role`）、高并发 VIP（`locked`）与合伙人账号不显示会员卡的问题，恢复侧边栏左下角宋韵会员铭牌并在「钱包与用量」新增独立「会员卡」页签（会员卡与账户安全均换用官方栖云云纹徽标，站点管理换用四宫格控制台图标）。
+  - **单屏极简卡包与首页/状态页/设置精修**：「卡包」精简为单屏 3D 撕包舞台 + 单行撕包/购买栏 + 右上角「查看奖池」弹窗（无开包记录时自动收起今日结果）；重设计已连接工具卡片与可关闭重启提示；移除侧栏与通道健康突兀红点，局部供应商波动改用暖琥珀态；修复深色模式控件明度反差、语言切换胶囊、原生网络单选键盘导航、「在线充值」高对比胶囊及「实时折扣」单行锁定不折行。
 
 - 多智能体编程工作台、全模型通用 Key、反重力双端一键接入与首页重设计（v2.0.0，对齐 Relay `.243`）：
   - **多智能体编程工作台（ADE）**：参考 Claude Code Desktop、Mira 与 Orca，升级为开箱即用的多智能体编程工具；内置零外部依赖 Rust 流式编程引擎（默认大陆站直连 + DeepSeek），并可按分栏独立驱动本机 Claude Code、Codex、反重力（`agy`）、DSH 与 Pi；支持一键开启 Git Worktree 分支隔离、双栏并行视图，以及右侧可折叠检查器抽屉（Git Diff 行级审阅批注一键发回 Agent、项目文件树与快编、工作区内嵌终端），完整兼容 v1 历史 Codex 会话线程续接。
@@ -240,6 +245,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.0`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.0)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。

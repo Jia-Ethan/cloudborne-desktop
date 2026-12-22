@@ -4,11 +4,16 @@ import { useI18n, type MessageKey } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
+import { Logo } from './Logo';
 import { TotpStepUpDialog } from './TotpStepUpDialog';
 
-const CODING_CASES: MessageKey[] = ['wb.case1', 'wb.case2', 'wb.case3'];
+const CODING_CASES: { icon: IconName; titleKey: MessageKey; promptKey: MessageKey }[] = [
+  { icon: 'layers', titleKey: 'wb.case1Title', promptKey: 'wb.case1' },
+  { icon: 'code', titleKey: 'wb.case2Title', promptKey: 'wb.case2' },
+  { icon: 'bolt', titleKey: 'wb.case3Title', promptKey: 'wb.case3' },
+];
 
 function basenameOf(p: string | null | undefined): string {
   if (!p) return '';
@@ -78,49 +83,49 @@ export function WorkbenchView({
     <div className="cb-workbench">
       {/* Top Coding Workbench Toolbar */}
       <header className="cb-wb-toolbar">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             type="button"
-            className="cb-wb-folder-btn"
+            className="cb-wb-folder-btn min-w-0"
             disabled={primaryRunning}
             title={effectiveWorkdir ?? t('wb.noFolder')}
             onClick={() => void pickFolder()}
           >
-            <Icon name="folder" className="size-3.5 text-ink-2" />
-            <span className="max-w-[210px] truncate font-medium">
+            <Icon name="folder" className="size-3.5 shrink-0 text-ink-2" />
+            <span className="max-w-[180px] truncate font-medium">
               {effectiveWorkdir ? basenameOf(effectiveWorkdir) : t('wb.pickFolder')}
             </span>
           </button>
 
           {/* Worktree Isolation Toggle (new session) or Active/Preparing Worktree Badge */}
           {worktreePending ? (
-            <span className="cb-wb-chip is-active">
-              <Icon name="gitBranch" className="size-3 animate-pulse" />
-              {t('wb.worktreePreparing')}
+            <span className="cb-wb-chip is-active min-w-0">
+              <Icon name="gitBranch" className="size-3 shrink-0 animate-pulse" />
+              <span className="truncate">{t('wb.worktreePreparing')}</span>
             </span>
           ) : session?.worktree_branch ? (
-            <span className="cb-wb-chip is-active" title={session.workdir ?? undefined}>
-              <Icon name="gitBranch" className="size-3" />
-              {t('wb.worktreeActive', { branch: session.worktree_branch })}
+            <span className="cb-wb-chip is-active min-w-0" title={session.workdir ?? undefined}>
+              <Icon name="gitBranch" className="size-3 shrink-0" />
+              <span className="max-w-[140px] truncate">{t('wb.worktreeActive', { branch: session.worktree_branch })}</span>
             </span>
           ) : (
             effectiveWorkdir &&
             (!session || session.turns.length === 0) && (
               <button
                 type="button"
-                className={`cb-wb-chip ${agent.useWorktree ? 'is-active' : ''}`}
+                className={`cb-wb-chip shrink-0 ${agent.useWorktree ? 'is-active' : ''}`}
                 title={t('wb.worktreeHint')}
                 onClick={() => agent.setUseWorktree(!agent.useWorktree)}
               >
-                <Icon name="gitBranch" className="size-3" />
-                {t('wb.worktreeToggle')}
+                <Icon name="gitBranch" className="size-3 shrink-0" />
+                <span className="cb-wb-toolbar-label">{t('wb.worktreeToggle')}</span>
               </button>
             )
           )}
         </div>
 
         {/* Right Toolbar Controls: Parallel Split + Diff / Files / Terminal Inspector */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             className={`cb-wb-tool-btn ${agent.splitOpen ? 'is-on' : ''}`}
@@ -128,35 +133,40 @@ export function WorkbenchView({
             onClick={() => agent.setSplitOpen(!agent.splitOpen)}
           >
             <Icon name="split" className="size-3.5" />
-            <span className="hidden sm:inline">{agent.splitOpen ? t('wb.splitClose') : t('wb.splitToggle')}</span>
+            <span className="cb-wb-toolbar-label">{agent.splitOpen ? t('wb.splitClose') : t('wb.splitToggle')}</span>
           </button>
 
-          <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+          <span className="mx-0.5 h-3.5 w-px bg-line" aria-hidden />
 
-          <button
-            type="button"
-            className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'diff' ? 'is-on' : ''}`}
-            onClick={() => openInspector('diff')}
-          >
-            <Icon name="gitBranch" className="size-3.5" />
-            <span>{t('wb.inspectorDiff')}</span>
-          </button>
-          <button
-            type="button"
-            className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'files' ? 'is-on' : ''}`}
-            onClick={() => openInspector('files')}
-          >
-            <Icon name="file" className="size-3.5" />
-            <span>{t('wb.inspectorFiles')}</span>
-          </button>
-          <button
-            type="button"
-            className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'terminal' ? 'is-on' : ''}`}
-            onClick={() => openInspector('terminal')}
-          >
-            <Icon name="terminal" className="size-3.5" />
-            <span>{t('wb.inspectorTerminal')}</span>
-          </button>
+          <div className="cb-wb-inspector-group">
+            <button
+              type="button"
+              className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'diff' ? 'is-on' : ''}`}
+              title={t('wb.inspectorDiff')}
+              onClick={() => openInspector('diff')}
+            >
+              <Icon name="gitBranch" className="size-3.5" />
+              <span className="cb-wb-toolbar-label">{t('wb.inspectorDiff')}</span>
+            </button>
+            <button
+              type="button"
+              className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'files' ? 'is-on' : ''}`}
+              title={t('wb.inspectorFiles')}
+              onClick={() => openInspector('files')}
+            >
+              <Icon name="file" className="size-3.5" />
+              <span className="cb-wb-toolbar-label">{t('wb.inspectorFiles')}</span>
+            </button>
+            <button
+              type="button"
+              className={`cb-wb-tool-btn ${inspectorOpen && inspectorTab === 'terminal' ? 'is-on' : ''}`}
+              title={t('wb.inspectorTerminal')}
+              onClick={() => openInspector('terminal')}
+            >
+              <Icon name="terminal" className="size-3.5" />
+              <span className="cb-wb-toolbar-label">{t('wb.inspectorTerminal')}</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -169,35 +179,23 @@ export function WorkbenchView({
           {!session || session.turns.length === 0 ? (
             <div className="task-empty">
               <div className="task-empty-column">
-                <h1 className="rise" style={{ '--i': 0 } as CSSProperties}>
-                  {t('wb.heroTitle')}
-                </h1>
-                <p className="rise mb-4 text-center text-[13px] text-ink-2" style={{ '--i': 1 } as CSSProperties}>
-                  {isCnStation ? t('wb.heroSubCn') : t('wb.heroSubGlobal')}
-                </p>
-
-                <div className="case-list">
-                  {CODING_CASES.map((k, i) => (
-                    <button
-                      key={k}
-                      type="button"
-                      className="case-item rise"
-                      style={{ '--i': i + 2 } as CSSProperties}
-                      onClick={() => agent.setDraft((d) => ({ ...d, text: t(k) }))}
-                    >
-                      <span className="flex-1">{t(k)}</span>
-                      <Icon name="arrowUp" className="size-3.5 rotate-45" />
-                    </button>
-                  ))}
+                <div className="cb-wb-hero rise" style={{ '--i': 0 } as CSSProperties}>
+                  <span className="cb-wb-hero-mark" aria-hidden>
+                    <Logo id="cloudborne" className="size-6" />
+                  </span>
+                  <h1>{t('wb.heroTitle')}</h1>
+                  <p className="cb-wb-hero-sub">
+                    {isCnStation ? t('wb.heroSubCn') : t('wb.heroSubGlobal')}
+                  </p>
                 </div>
 
-                <div className="rise mt-6" style={{ '--i': 5 } as CSSProperties}>
+                <div className="rise mt-5 min-w-0" style={{ '--i': 1 } as CSSProperties}>
                   {agent.modelsError || agent.models?.models.length === 0 ? (
-                    <div className="text-center">
+                    <div className="card p-5 text-center">
                       <p className="text-[13px] text-ink-3">{agent.modelsError || t('agent.noModels')}</p>
                       <button
                         type="button"
-                        className="btn btn-quiet mt-2.5 h-8 px-3 text-xs"
+                        className="btn btn-quiet mt-3 h-8 px-3 text-xs"
                         onClick={agent.reloadModels}
                       >
                         <Icon name="refresh" className="size-3.5" />
@@ -207,6 +205,27 @@ export function WorkbenchView({
                   ) : (
                     <Composer agent={agent} continuing={false} slot="primary" />
                   )}
+                </div>
+
+                <div className="cb-wb-starters">
+                  {CODING_CASES.map((item, i) => (
+                    <button
+                      key={item.promptKey}
+                      type="button"
+                      className="cb-wb-starter rise"
+                      style={{ '--i': i + 2 } as CSSProperties}
+                      onClick={() => agent.setDraft((d) => ({ ...d, text: t(item.promptKey) }))}
+                    >
+                      <div className="cb-wb-starter-head">
+                        <span className="cb-wb-starter-icon">
+                          <Icon name={item.icon} className="size-3.5" />
+                        </span>
+                        <b>{t(item.titleKey)}</b>
+                        <Icon name="arrowUp" className="cb-wb-starter-arrow ml-auto size-3 rotate-45" />
+                      </div>
+                      <p>{t(item.promptKey)}</p>
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -226,9 +245,15 @@ export function WorkbenchView({
             {!splitSession || splitSession.turns.length === 0 ? (
               <div className="task-empty">
                 <div className="task-empty-column">
-                  <p className="mb-3 text-center text-[13.5px] font-medium text-ink-2">{t('wb.splitEmpty')}</p>
+                  <div className="cb-wb-split-intro">
+                    <span className="cb-wb-split-badge">
+                      <Icon name="split" className="size-3.5" />
+                    </span>
+                    <p>{t('wb.splitEmpty')}</p>
+                  </div>
+                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} />
                   {agent.summaries.filter((s) => !s.archived && s.id !== agent.currentId).length > 0 && (
-                    <div className="mb-4 flex flex-wrap justify-center gap-1.5">
+                    <div className="mt-3.5 flex flex-wrap justify-center gap-1.5">
                       {agent.summaries
                         .filter((s) => !s.archived && s.id !== agent.currentId)
                         .slice(0, 4)
@@ -236,7 +261,7 @@ export function WorkbenchView({
                           <button
                             key={s.id}
                             type="button"
-                            className="cb-wb-chip"
+                            className="cb-wb-chip max-w-full"
                             onClick={() => void agent.selectSplit(s.id)}
                           >
                             <span className="max-w-[160px] truncate">{s.title || t('agent.untitled')}</span>
@@ -244,7 +269,6 @@ export function WorkbenchView({
                         ))}
                     </div>
                   )}
-                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} />
                 </div>
               </div>
             ) : (

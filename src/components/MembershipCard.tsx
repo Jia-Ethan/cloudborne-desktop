@@ -3,12 +3,15 @@ import { api, errorText, type MembershipOverdraftStatus, type UserMembershipInfo
 import { cny, dollars } from '../format';
 import { useI18n } from '../i18n';
 import {
+  canDisplayMembershipCard,
   ceilGapCny,
   formatMembershipDiscount,
+  getActiveCardDiscountPercent,
+  getEffectiveUserPerks,
   getTierDisplayName,
   getTierPerks,
-  isMembershipActive,
   normalizeTierCode,
+  resolveDisplayMembership,
   tenureDays,
   TIER_TILT_PROFILES,
   tierRank,
@@ -35,6 +38,7 @@ function formatDeadline(iso: string | null | undefined, lang: string): string {
 
 export function MembershipCard({
   membership,
+  userRole,
   canRecharge,
   onRecharge,
   onCreateKeyForGroup,
@@ -44,6 +48,7 @@ export function MembershipCard({
   onToast,
 }: {
   membership: UserMembershipInfo | null;
+  userRole?: string;
   canRecharge: boolean;
   onRecharge: () => void;
   onCreateKeyForGroup: (groupId: number) => void;
@@ -69,13 +74,14 @@ export function MembershipCard({
   const latestOdRef = useRef<MembershipOverdraftStatus | null>(overdraft);
   latestOdRef.current = overdraft;
 
-  const active = isMembershipActive(membership);
-  const currentCode: TierCode = normalizeTierCode(membership?.current_tier?.code);
+  const visible = canDisplayMembershipCard(membership, userRole);
+  const resolved = useMemo(() => resolveDisplayMembership(membership, userRole), [membership, userRole]);
+  const currentCode: TierCode = resolved.effectiveCode;
   const viewCode: TierCode = previewCode ?? currentCode;
   const isPreviewing = previewCode !== null && previewCode !== currentCode;
   const hasOverdraft = shouldShowCreditReserve(overdraft);
-  const isLiveChargeLine = Boolean(active && membership && !isPreviewing && viewCode === 'L3' && hasOverdraft);
-  const isPreviewChargeLine = Boolean(active && membership && isPreviewing && viewCode === 'L3' && currentCode !== 'L3');
+  const isLiveChargeLine = Boolean(visible && membership && !isPreviewing && viewCode === 'L3' && hasOverdraft);
+  const isPreviewChargeLine = Boolean(visible && membership && isPreviewing && viewCode === 'L3' && currentCode !== 'L3');
   const canFlip = isLiveChargeLine || isPreviewChargeLine;
   const isFlipped = canFlip && flipped;
   const profile = TIER_TILT_PROFILES[viewCode];
@@ -86,19 +92,16 @@ export function MembershipCard({
   useEffect(() => {
     mistCtrlRef.current?.destroy();
     mistCtrlRef.current = null;
-    if (active && viewCode === 'L1' && mistCanvasRef.current) {
+    if (visible && viewCode === 'L1' && mistCanvasRef.current) {
       mistCtrlRef.current = attachMistCanvas(mistCanvasRef.current);
     }
     return () => {
       mistCtrlRef.current?.destroy();
       mistCtrlRef.current = null;
     };
-  }, [active, viewCode]);
+  }, [visible, viewCode]);
 
-  const tiers = useMemo(
-    () => [...(membership?.tiers ?? [])].sort((a, b) => a.min_recharge_cny - b.min_recharge_cny),
-    [membership],
-  );
+  const tiers = resolved.tiers;
 
   const hasMembership = Boolean(membership);
   const lastTierRef = useRef<string | null>(null);
@@ -127,7 +130,7 @@ export function MembershipCard({
     }
   }, [canFlip]);
 
-  if (!active || !membership) return null;
+  if (!visible || !membership) return null;
 
   const graceHours = overdraft?.policy?.grace_hours ?? 72;
   const previewRatio = overdraft?.policy?.ratio_percent ?? 100;
@@ -138,7 +141,7 @@ export function MembershipCard({
   const isGrace = Boolean(overdraft && overdraft.in_overdraft && overdraft.in_grace_period);
   const isPaused = Boolean(overdraft && overdraft.enabled && overdraft.eligible && !isFrozen && !overdraft.user_enabled);
   const canConfigure = Boolean(overdraft && !overdraft.read_only && overdraft.enabled && overdraft.eligible && !isFrozen);
-  const hasRealL3ChargeLine = Boolean(active && membership && currentCode === 'L3' && hasOverdraft);
+  const hasRealL3ChargeLine = Boolean(visible && membership && currentCode === 'L3' && hasOverdraft);
   const needsAttention = Boolean(hasRealL3ChargeLine && overdraft && (isFrozen || overdraft.in_overdraft || overdraft.total_due > 0));
 
   const odTone: 'danger' | 'warn' | 'muted' | 'gold' = isFrozen
@@ -280,22 +283,46 @@ export function MembershipCard({
     void saveOverdraft(current.user_enabled, Math.round(parsed * 100) / 100);
   }
 
-  const viewTier = tiers.find((x) => normalizeTierCode(x.code) === viewCode) ?? membership.current_tier;
-  const viewPerks = getTierPerks(viewTier);
-  const heading = getTierDisplayName(viewTier, zh);
-  const discountLabel = formatMembershipDiscount(viewTier.discount_percent, zh);
+  const matchedViewTier = tiers.find((x) => normalizeTierCode(x.code) === viewCode);
+  const viewTier = matchedViewTier ?? membership.current_tier;
+  const viewPerks = !isPreviewing ? getEffectiveUserPerks(membership, userRole) : getTierPerks(viewTier);
+  const heading = getTierDisplayName(matchedViewTier ?? { code: viewCode }, zh);
+  const activeDiscountPct = !isPreviewing ? getActiveCardDiscountPercent(membership) : viewTier.discount_percent;
+  const discountLabel = formatMembershipDiscount(activeDiscountPct, zh);
+  const promoConc = isPreviewing
+    ? (viewTier.promotion_concurrency_bonus ?? viewPerks.promotion_concurrency_bonus)
+    : viewPerks.promotion_concurrency_bonus;
+  const showChargeLineChip =
+    viewCode === 'L3' && (isPreviewing ? true : Boolean(overdraft?.enabled && overdraft?.eligible));
+  const specialBadgeText =
+    !isPreviewing && resolved.specialBadge === 'admin'
+      ? t('member.adminBadge')
+      : !isPreviewing && resolved.specialBadge === 'vip'
+        ? t('member.vipBadge')
+        : !isPreviewing && resolved.specialBadge === 'partner'
+          ? t('member.partnerBadge')
+          : '';
+  const specialNoteText =
+    resolved.specialBadge === 'admin'
+      ? t('member.specialNoteAdmin')
+      : resolved.specialBadge === 'vip'
+        ? t('member.specialNoteVip')
+        : resolved.specialBadge === 'partner'
+          ? t('member.specialNotePartner')
+          : '';
   const savingsTotal = membership.member_savings_total_usd ?? 0;
   const savings30d = membership.member_savings_30d_usd ?? 0;
   const days = tenureDays(membership.member_since);
   const sinceDate = membership.member_since ? new Date(membership.member_since).toLocaleDateString(lang) : '';
 
-  const nextGap = membership.next_tier
-    ? ceilGapCny(membership.next_tier.min_recharge_cny, membership.qualified_recharge_total)
+  const effectiveNextTier = membership.eligible ? membership.next_tier : null;
+  const nextGap = effectiveNextTier
+    ? ceilGapCny(effectiveNextTier.min_recharge_cny, membership.qualified_recharge_total)
     : 0;
-  const nextPct = membership.next_tier
+  const nextPct = effectiveNextTier
     ? Math.min(
         nextGap > 0 ? 99 : 100,
-        Math.floor((membership.qualified_recharge_total / Math.max(1, membership.next_tier.min_recharge_cny)) * 100),
+        Math.floor((membership.qualified_recharge_total / Math.max(1, effectiveNextTier.min_recharge_cny)) * 100),
       )
     : 100;
   const tierGroups = (membership.tier_exclusive_groups ?? []).filter(
@@ -392,8 +419,11 @@ export function MembershipCard({
               </div>
               <div className="cbc-mcard__title-row">
                 <h2 className="cbc-mcard__tier">{heading}</h2>
+                {specialBadgeText && <span className="cbc-mcard__disc-chip">{specialBadgeText}</span>}
                 {discountLabel && <span className="cbc-mcard__disc-chip">{discountLabel}</span>}
-                {viewCode !== 'L0' && <span className="cbc-mcard__disc-chip">{t('member.permanent')}</span>}
+                {viewCode !== 'L0' && (isPreviewing || membership.eligible) && (
+                  <span className="cbc-mcard__disc-chip">{t('member.permanent')}</span>
+                )}
               </div>
               {!isPreviewing && days && sinceDate && (
                 <p className="cbc-mcard__tenure">
@@ -453,14 +483,12 @@ export function MembershipCard({
                 {viewPerks.monthly_statement_export && (
                   <span className="cbc-mcard__perk-chip">{t('member.perkStatement')}</span>
                 )}
-                {viewCode === 'L3' && (
+                {showChargeLineChip && (
                   <span className="cbc-mcard__perk-chip">{t('member.perkCreditReserve')}</span>
                 )}
-                {(viewTier.promotion_concurrency_bonus ?? viewPerks.promotion_concurrency_bonus) > 0 && (
+                {promoConc > 0 && (
                   <span className="cbc-mcard__perk-chip">
-                    {t('member.perkPromoConc', {
-                      n: viewTier.promotion_concurrency_bonus ?? viewPerks.promotion_concurrency_bonus,
-                    })}
+                    {t('member.perkPromoConc', { n: promoConc })}
                   </span>
                 )}
               </div>
@@ -748,23 +776,27 @@ export function MembershipCard({
         )}
       </div>
 
-      {/* Progress to next tier */}
-      <div className="mt-4 space-y-2">
-        <div className="flex items-center justify-between gap-2 text-[13px]">
-          <span className="font-medium text-ink">
-            {membership.next_tier
-              ? t('member.nextTierNeed', {
-                  amount: cny(nextGap, true),
-                  tier: getTierDisplayName(membership.next_tier, zh),
-                })
-              : t('member.topTierReached')}
-          </span>
-          {membership.next_tier && <span className="tabular-nums text-ink-2">{nextPct}%</span>}
+      {/* Progress to next tier (retail progression only) or special identity status */}
+      {membership.eligible ? (
+        <div className="mt-4 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[13px]">
+            <span className="font-medium text-ink">
+              {effectiveNextTier
+                ? t('member.nextTierNeed', {
+                    amount: cny(nextGap, true),
+                    tier: getTierDisplayName(effectiveNextTier, zh),
+                  })
+                : t('member.topTierReached')}
+            </span>
+            {effectiveNextTier && <span className="tabular-nums text-ink-2">{nextPct}%</span>}
+          </div>
+          <div className="cb-tier-bar h-2">
+            <div className="cb-tier-bar__fill" data-tier={currentCode} style={{ width: `${nextPct}%` }} />
+          </div>
         </div>
-        <div className="cb-tier-bar h-2">
-          <div className="cb-tier-bar__fill" data-tier={currentCode} style={{ width: `${nextPct}%` }} />
-        </div>
-      </div>
+      ) : (
+        specialNoteText && <p className="mt-3.5 text-[12.5px] font-medium text-ink-2">{specialNoteText}</p>
+      )}
 
       {/* 4-Color Micro-Material Swatch Ladder */}
       {tiers.length > 0 && (
@@ -773,9 +805,10 @@ export function MembershipCard({
             const tc = normalizeTierCode(tier.code);
             const selected = viewCode === tc;
             const isCurrent = currentCode === tc;
-            const unlocked = tierRank(currentCode) >= tierRank(tc);
+            const unlocked = resolved.unlockAllPreviews || tierRank(currentCode) >= tierRank(tc);
             const gap = ceilGapCny(tier.min_recharge_cny, membership.qualified_recharge_total);
-            const disc = formatMembershipDiscount(tier.discount_percent, zh);
+            const tileDiscPct = isCurrent ? getActiveCardDiscountPercent(membership) : tier.discount_percent;
+            const disc = formatMembershipDiscount(tileDiscPct, zh);
             return (
               <button
                 key={tc}
@@ -791,14 +824,23 @@ export function MembershipCard({
                   <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tc}>
                     {isCurrent
                       ? t('member.currentChip')
-                      : unlocked
-                        ? t('member.unlockedChip')
-                        : t('member.needChip', { amount: cny(gap, true) })}
+                      : !membership.eligible
+                        ? t('member.previewChip')
+                        : unlocked
+                          ? t('member.unlockedChip')
+                          : t('member.needChip', { amount: cny(gap, true) })}
                   </span>
                 </div>
                 <span className="text-[12px] text-ink-2 tabular-nums">
-                  {tier.min_recharge_cny > 0 ? cny(tier.min_recharge_cny, true) : '¥0'}
-                  {disc ? ` · ${disc}` : ''}
+                  {isCurrent && !membership.eligible
+                    ? disc || (resolved.specialBadge === 'admin'
+                        ? t('member.adminBadge')
+                        : resolved.specialBadge === 'vip'
+                          ? t('member.vipBadge')
+                          : resolved.specialBadge === 'partner'
+                            ? t('member.partnerBadge')
+                            : '¥0')
+                    : `${tier.min_recharge_cny > 0 ? cny(tier.min_recharge_cny, true) : '¥0'}${disc ? ` · ${disc}` : ''}`}
                 </span>
               </button>
             );

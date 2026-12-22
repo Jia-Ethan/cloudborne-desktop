@@ -772,7 +772,15 @@ export interface UserMembershipInfo {
   enabled: boolean;
   shadow_mode: boolean;
   eligible: boolean;
-  ineligible_reason?: 'partner' | 'partner_managed' | 'locked' | 'high_concurrency_vip' | 'admin' | '';
+  ineligible_reason?:
+    | 'partner'
+    | 'partner_managed'
+    | 'locked'
+    | 'high_concurrency_vip'
+    | 'admin'
+    | 'non_user_role'
+    | 'inactive'
+    | '';
   current_tier: UserMembershipTierInfo;
   next_tier: UserMembershipNextTier | null;
   qualified_recharge_total: number;

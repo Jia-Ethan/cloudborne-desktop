@@ -14,6 +14,7 @@ import {
 import { LANGS, useI18n, type Lang } from '../i18n';
 import { useTheme, type ThemeMode } from '../theme';
 import { Icon, type IconName } from './Icon';
+import { Mark } from './Mark';
 import { StationSwitcher } from './StationSwitcher';
 import { UsageRecordsView } from './UsageRecordsView';
 
@@ -132,12 +133,12 @@ export function SettingsCenterView({
     }
   }
 
-  const navItems: { id: SettingsSection; icon: IconName; label: string; show: boolean }[] = [
-    { id: 'member', icon: 'crown', label: t('settings.tabMember'), show: true },
+  const navItems: { id: SettingsSection; icon?: IconName; brandMark?: boolean; label: string; show: boolean }[] = [
+    { id: 'member', brandMark: true, label: t('settings.tabMember'), show: true },
     { id: 'general', icon: 'sliders', label: t('settings.tabGeneral'), show: true },
     { id: 'network', icon: 'network', label: t('settings.tabNetwork'), show: true },
     { id: 'partner', icon: 'shield', label: t('settings.tabPartner'), show: Boolean(user.is_partner) },
-    { id: 'admin', icon: 'gauge', label: t('settings.tabAdmin'), show: isAdmin(user) },
+    { id: 'admin', icon: 'adminConsole', label: t('settings.tabAdmin'), show: isAdmin(user) },
   ];
 
   return (
@@ -157,7 +158,13 @@ export function SettingsCenterView({
                 className={`cb-settings-tab ${section === item.id ? 'on' : ''}`}
                 onClick={() => setSection(item.id)}
               >
-                <Icon name={item.icon} className="size-4" />
+                {item.brandMark ? (
+                  <span className="grid size-4 shrink-0 place-items-center">
+                    <Mark className="h-[11.5px]" />
+                  </span>
+                ) : (
+                  item.icon && <Icon name={item.icon} className="size-4" />
+                )}
                 <span>{item.label}</span>
               </button>
             ))}
@@ -194,7 +201,7 @@ export function SettingsCenterView({
                   <div>
                     <div className="text-[14px] font-medium">{t('theme.label')}</div>
                   </div>
-                  <div className="seg seg-sm" role="radiogroup">
+                  <div className="seg seg-sm" role="radiogroup" aria-label={t('theme.label')}>
                     {(['system', 'light', 'dark'] as ThemeMode[]).map((m) => (
                       <button
                         key={m}
@@ -204,6 +211,10 @@ export function SettingsCenterView({
                         className={theme === m ? 'on' : ''}
                         onClick={(e) => handleTheme(m, e)}
                       >
+                        <Icon
+                          name={m === 'system' ? 'monitor' : m === 'light' ? 'sun' : 'moon'}
+                          className="mr-1.5 size-3.5"
+                        />
                         {t(`theme.${m}`)}
                       </button>
                     ))}
@@ -211,18 +222,24 @@ export function SettingsCenterView({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-                  <div className="text-[14px] font-medium">Language / 语言</div>
-                  <select
-                    className="field h-9 w-40 text-sm"
-                    value={lang}
-                    onChange={(e) => setLang(e.target.value as Lang)}
-                  >
+                  <div className="flex items-center gap-2 text-[14px] font-medium">
+                    <span>{t('menu.language')}</span>
+                    <span className="text-xs font-normal text-ink-3">Language</span>
+                  </div>
+                  <div className="seg seg-sm" role="radiogroup" aria-label={t('menu.language')}>
                     {LANGS.map((l) => (
-                      <option key={l.id} value={l.id}>
+                      <button
+                        key={l.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={lang === l.id}
+                        className={lang === l.id ? 'on' : ''}
+                        onClick={() => setLang(l.id as Lang)}
+                      >
                         {l.name}
-                      </option>
+                      </button>
                     ))}
-                  </select>
+                  </div>
                 </div>
 
                 {station?.can_switch && (
@@ -234,7 +251,6 @@ export function SettingsCenterView({
                     <StationSwitcher
                       station={station}
                       busy={Boolean(switchingStation)}
-                      variant="sidebar"
                       onSwitch={onSwitchStation}
                     />
                   </div>
@@ -274,29 +290,36 @@ export function SettingsCenterView({
               </div>
 
               <div className="card space-y-4 p-5">
-                <div className="grid gap-2" role="radiogroup">
+                <div className="grid gap-2.5" role="radiogroup" aria-label={t('settings.networkTitle')}>
                   {(
                     [
-                      { id: 'direct', label: t('settings.networkDirect') },
-                      { id: 'system', label: t('settings.networkSystem') },
-                      { id: 'custom', label: t('settings.networkCustom') },
+                      { id: 'direct', label: t('settings.networkDirect'), desc: t('settings.networkDirectDesc') },
+                      { id: 'system', label: t('settings.networkSystem'), desc: t('settings.networkSystemDesc') },
+                      { id: 'custom', label: t('settings.networkCustom'), desc: t('settings.networkCustomDesc') },
                     ] as const
-                  ).map((opt) => (
-                    <label
-                      key={opt.id}
-                      className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3.5 text-sm transition-colors ${
-                        netMode === opt.id ? 'border-ink/30 bg-black/[0.03] dark:bg-white/[0.05]' : 'border-line'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="cb-net-mode"
-                        checked={netMode === opt.id}
-                        onChange={() => setNetMode(opt.id)}
-                      />
-                      <span className="font-medium">{opt.label}</span>
-                    </label>
-                  ))}
+                  ).map((opt) => {
+                    const selected = netMode === opt.id;
+                    return (
+                      <label
+                        key={opt.id}
+                        className={`cb-net-option ${selected ? 'is-on' : ''}`}
+                      >
+                        <input
+                          type="radio"
+                          name="cb-network-mode"
+                          className="sr-only"
+                          value={opt.id}
+                          checked={selected}
+                          onChange={() => setNetMode(opt.id)}
+                        />
+                        <span className={`cb-net-radio ${selected ? 'is-on' : ''}`} aria-hidden />
+                        <span className="min-w-0 flex-1 text-left">
+                          <span className="block text-[13.5px] font-medium text-ink">{opt.label}</span>
+                          <span className="mt-0.5 block text-xs text-ink-3">{opt.desc}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
 
                 {netMode === 'custom' && (

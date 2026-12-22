@@ -136,17 +136,27 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
 
   const loadingInitial = busy && v2 === null && v1Items === null;
 
+  // Distinguish partial disruption (some providers up, some disrupted) from total outage so one
+  // degraded upstream doesn't paint a harsh alarm red across the entire page header.
+  const v2Tone: 'up' | 'slow' | 'down' | 'unknown' = useMemo(() => {
+    if (!v2 || v2.providers.length === 0) return 'unknown';
+    if (v2.overall === 'operational') return 'up';
+    if (v2.overall === 'degraded') return 'slow';
+    const anyUp = v2.providers.some((p) => p.status === 'operational');
+    return anyUp ? 'slow' : 'down';
+  }, [v2]);
+
+  const headerTone = mode === 'v2' ? v2Tone : v1Overall;
+
   return (
     <div className="main-scroll">
       <div className="main-column">
-        <div className="usage-head rise" style={{ '--i': 0 } as CSSProperties}>
-          <div
-            className={`status-overall s-${
-              mode === 'v2' ? (v2 ? v2Class(v2.overall) : 'unknown') : v1Overall
-            }`}
-          >
-            <span className="status-dot" />
-            <span>
+        <div className={`cb-status-banner s-${headerTone} rise`} style={{ '--i': 0 } as CSSProperties}>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="cb-status-badge-icon" aria-hidden>
+              <Icon name={headerTone === 'up' ? 'check' : 'pulse'} className="size-3.5" />
+            </span>
+            <span className="truncate text-[14px] font-semibold text-ink">
               {loadingInitial
                 ? t('common.wait')
                 : mode === 'v2'
@@ -158,13 +168,13 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
                     : t(`status.overall.${v1Overall}`)}
             </span>
             {mode === 'v2' && updatedLabel && (
-              <span className="ml-2 text-[12px] font-normal text-ink-3">
-                {t('status.v2.updatedAt', { time: updatedLabel })}
+              <span className="shrink-0 text-[12px] text-ink-3">
+                · {t('status.v2.updatedAt', { time: updatedLabel })}
               </span>
             )}
           </div>
           <button
-            className="usage-refresh"
+            className="usage-refresh shrink-0"
             title={t('status.refresh')}
             aria-label={t('status.refresh')}
             disabled={busy}

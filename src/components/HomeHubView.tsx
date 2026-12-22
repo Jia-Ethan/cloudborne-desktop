@@ -140,8 +140,8 @@ export function HomeHubView({
           />
         )}
 
-        {/* Top Balance & Live Discount Bar */}
-        <div className="balance-row rise flex-wrap" style={{ '--i': 0 } as CSSProperties}>
+        {/* Top Balance & Live Discount Bar — locked single-row layout */}
+        <div className="balance-row rise" style={{ '--i': 0 } as CSSProperties}>
           <div className="wallet">
             <span className="wallet-label">{t('home.balance')}</span>
             <span className={`wallet-amount ${user.balance < 0 ? 'text-err' : ''}`}>{dollars(user.balance)}</span>
@@ -167,16 +167,16 @@ export function HomeHubView({
               disabled={refreshing}
               onClick={onRefresh}
             >
-              <Icon name="refresh" className={`size-[15px] ${refreshing ? 'animate-spin' : ''}`} />
+              <Icon name="refresh" className={`size-[14px] ${refreshing ? 'animate-spin' : ''}`} />
             </button>
             {canQuickRecharge && (
-              <button className="btn btn-quiet ml-1.5 h-8 px-3 text-xs" onClick={onOpenRecharge}>
+              <button type="button" className="cb-recharge-btn" onClick={onOpenRecharge}>
                 <Icon name="wallet" className="size-3.5" />
                 {t('wallet.quickRecharge')}
               </button>
             )}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-2.5">
             <UpdateButton updater={updater} />
             <DiscountBar rates={rates} />
           </div>

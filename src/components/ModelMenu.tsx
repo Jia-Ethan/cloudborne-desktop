@@ -57,7 +57,7 @@ export function ModelMenu({
   }, [open]);
 
   return (
-    <div ref={wrap} className="relative">
+    <div ref={wrap} className="cb-picker-wrap">
       <button
         type="button"
         className="model-trigger"
@@ -70,11 +70,11 @@ export function ModelMenu({
         {activeVendor.logo ? (
           <Logo id={activeVendor.logo} className="size-3.5 shrink-0" />
         ) : (
-          <Icon name="bolt" className="size-[14px]" />
+          <Icon name="bolt" className="size-[14px] shrink-0" />
         )}
-        <span className="max-w-[160px] truncate">{model ? modelName(model) : '—'}</span>
-        <span className="text-ink-3">· {t(`effort.${effort}`)}</span>
-        <Icon name="chevronDown" className="size-3.5" />
+        <span className="min-w-0 max-w-[140px] truncate">{model ? modelName(model) : '—'}</span>
+        <span className="cb-effort-tag shrink-0 text-ink-3">· {t(`effort.${effort}`)}</span>
+        <Icon name="chevronDown" className="size-3 shrink-0" />
       </button>
       {open && models && (
         <div className="menu model-menu max-h-[380px] overflow-y-auto" role="menu">

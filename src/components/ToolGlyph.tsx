@@ -125,7 +125,7 @@ export function VendorHarnessGlyph({
 
       {/* Animated Link Bridge */}
       <div className="cb-vh-bridge">
-        <svg viewBox="0 0 28 16" className="w-7 h-4" fill="none">
+        <svg viewBox="0 0 28 16" className="h-4 w-7" fill="none">
           <path
             d="M2 8 H26"
             stroke="currentColor"
@@ -141,6 +141,9 @@ export function VendorHarnessGlyph({
             strokeLinecap="round"
             pathLength="100"
           />
+          {connected && !connecting && (
+            <circle cx="14" cy="8" r="2.6" fill="var(--vh-accent)" />
+          )}
         </svg>
       </div>
 
@@ -150,19 +153,6 @@ export function VendorHarnessGlyph({
           id={meta.harnessLogo}
           className={id === 'codex' || id === 'dsh' ? 'size-[28px]' : 'size-[23px]'}
         />
-        {connected && (
-          <span className="cb-vh-check">
-            <svg viewBox="0 0 12 12" className="size-2.5" fill="none">
-              <path
-                d="M2.4 6.2 5 8.7 9.6 3.5"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </span>
-        )}
       </div>
     </div>
   );

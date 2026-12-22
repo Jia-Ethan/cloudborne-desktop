@@ -23,7 +23,7 @@ const NEW_TASK = '';
 const EMPTY_DRAFT: Draft = { text: '', images: [] };
 
 const FALLBACK_HARNESSES: HarnessInfo[] = [
-  { id: 'builtin', name: 'Cloudborne Built-in', installed: true, builtin: true },
+  { id: 'builtin', name: 'Cloudborne Code', installed: true, builtin: true },
   { id: 'dsh', name: 'DSH', installed: false },
   { id: 'claude', name: 'Claude Code', installed: false },
   { id: 'codex', name: 'Codex', installed: false },

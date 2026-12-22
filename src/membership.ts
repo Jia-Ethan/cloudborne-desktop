@@ -99,11 +99,17 @@ export function getOmniKeyEntitlement(
   m: UserMembershipInfo | null | undefined,
   role?: string,
 ): { tier: TierCode; maxKeys: number; externalAllowed: boolean } {
-  if (role === 'admin' || m?.ineligible_reason === 'high_concurrency_vip' || m?.ineligible_reason === 'locked' || m?.ineligible_reason === 'admin') {
+  if (
+    role === 'admin' ||
+    m?.ineligible_reason === 'non_user_role' ||
+    m?.ineligible_reason === 'high_concurrency_vip' ||
+    m?.ineligible_reason === 'locked' ||
+    m?.ineligible_reason === 'admin'
+  ) {
     return { tier: 'L3', maxKeys: m?.perks?.max_omni_keys ?? 3, externalAllowed: m?.perks?.omni_key_external_allowed ?? true };
   }
   const tier = isMembershipActive(m) ? normalizeTierCode(m.current_tier?.code) : 'L0';
-  const perks = getEffectiveUserPerks(m);
+  const perks = getEffectiveUserPerks(m, role);
   const defaultMax = tier === 'L3' ? 3 : tier === 'L2' ? 1 : 0;
   const defaultExt = tier === 'L3';
   return {
@@ -113,9 +119,112 @@ export function getOmniKeyEntitlement(
   };
 }
 
-export function getEffectiveUserPerks(m: UserMembershipInfo | null | undefined): MembershipTierPerks {
-  if (!m) return DEFAULT_PERKS.L0;
+export const CANONICAL_TIERS: UserMembershipTierInfo[] = [
+  { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 100, perks: DEFAULT_PERKS.L0 },
+  { code: 'L1', name: '烟青', name_en: 'Celadon Mist', min_recharge_cny: 500, discount_percent: 95, perks: DEFAULT_PERKS.L1 },
+  { code: 'L2', name: '黛蓝', name_en: 'Indigo Silk', min_recharge_cny: 2000, discount_percent: 90, perks: DEFAULT_PERKS.L2 },
+  { code: 'L3', name: '墨玉', name_en: 'Obsidian Jade', min_recharge_cny: 10000, discount_percent: 85, perks: DEFAULT_PERKS.L3 },
+];
+
+export type SpecialMemberBadgeKind = 'admin' | 'vip' | 'partner' | null;
+
+/**
+ * True whenever the Song-Dynasty 3D Membership Card should be displayed — including
+ * regular L0–L3 users as well as Admin (`non_user_role`), High-Concurrency VIP (`locked`), and Partner accounts.
+ */
+export function canDisplayMembershipCard(
+  m: UserMembershipInfo | null | undefined,
+  role?: string,
+): m is UserMembershipInfo {
+  if (!m || !m.enabled || m.shadow_mode) return false;
+  if (m.eligible) return true;
+  if (role === 'admin') return true;
+  return (
+    m.ineligible_reason === 'non_user_role' ||
+    m.ineligible_reason === 'high_concurrency_vip' ||
+    m.ineligible_reason === 'locked' ||
+    m.ineligible_reason === 'partner' ||
+    m.ineligible_reason === 'admin'
+  );
+}
+
+export function resolveDisplayMembership(
+  m: UserMembershipInfo | null | undefined,
+  role?: string,
+): {
+  effectiveCode: TierCode;
+  tiers: UserMembershipTierInfo[];
+  specialBadge: SpecialMemberBadgeKind;
+  unlockAllPreviews: boolean;
+} {
+  if (!m) {
+    return { effectiveCode: 'L0', tiers: CANONICAL_TIERS, specialBadge: null, unlockAllPreviews: false };
+  }
+  const rawTiers =
+    m.tiers && m.tiers.length > 0
+      ? [...m.tiers].sort((a, b) => a.min_recharge_cny - b.min_recharge_cny)
+      : CANONICAL_TIERS;
+  const fullPreviewTiers = CANONICAL_TIERS.map(
+    (canon) => rawTiers.find((t) => normalizeTierCode(t.code) === canon.code) ?? canon,
+  );
+
+  if (m.eligible) {
+    return {
+      effectiveCode: normalizeTierCode(m.current_tier?.code),
+      tiers: rawTiers,
+      specialBadge: null,
+      unlockAllPreviews: false,
+    };
+  }
+
+  const rawCode = normalizeTierCode(m.current_tier?.code);
+  if (role === 'admin' || m.ineligible_reason === 'non_user_role' || m.ineligible_reason === 'admin') {
+    return {
+      effectiveCode: tierRank(rawCode) > 0 ? rawCode : 'L3',
+      tiers: fullPreviewTiers,
+      specialBadge: 'admin',
+      unlockAllPreviews: true,
+    };
+  }
+  if (m.ineligible_reason === 'high_concurrency_vip' || m.ineligible_reason === 'locked') {
+    return {
+      effectiveCode: tierRank(rawCode) > 0 ? rawCode : 'L3',
+      tiers: fullPreviewTiers,
+      specialBadge: 'vip',
+      unlockAllPreviews: true,
+    };
+  }
+  if (m.ineligible_reason === 'partner') {
+    return {
+      effectiveCode: tierRank(rawCode) > 0 ? rawCode : 'L2',
+      tiers: fullPreviewTiers,
+      specialBadge: 'partner',
+      unlockAllPreviews: true,
+    };
+  }
+  return {
+    effectiveCode: rawCode,
+    tiers: rawTiers,
+    specialBadge: null,
+    unlockAllPreviews: false,
+  };
+}
+
+export function getActiveCardDiscountPercent(m: UserMembershipInfo | null | undefined): number {
+  return m?.current_tier?.discount_percent ?? 100;
+}
+
+export function getEffectiveUserPerks(m: UserMembershipInfo | null | undefined, role?: string): MembershipTierPerks {
+  if (!m) return role === 'admin' ? DEFAULT_PERKS.L3 : DEFAULT_PERKS.L0;
   if (m.perks) return m.perks;
+  if (
+    role === 'admin' ||
+    m.ineligible_reason === 'non_user_role' ||
+    m.ineligible_reason === 'high_concurrency_vip' ||
+    m.ineligible_reason === 'locked'
+  ) {
+    return DEFAULT_PERKS.L3;
+  }
   if (!isMembershipActive(m)) return DEFAULT_PERKS.L0;
   const code = normalizeTierCode(m.current_tier?.code);
   return m.current_tier?.perks ?? DEFAULT_PERKS[code];

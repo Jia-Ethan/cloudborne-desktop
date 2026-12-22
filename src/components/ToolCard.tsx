@@ -206,7 +206,15 @@ export function ToolCard({
         <div className="flex flex-wrap items-center justify-end gap-1.5">
           {discountLabel && <span className="cb-bento-discount">{discountLabel}</span>}
           <span className={`cb-bento-status ${tool.connected ? 'is-ok' : ''}`}>
-            <span className={`size-1.5 rounded-full ${healthDot && tool.connected ? healthDot : status.dot} ${justConnected ? 'dot-pop' : ''}`} />
+            {tool.connected && !tool.error ? (
+              <Icon name="check" className={`size-3 ${justConnected ? 'dot-pop' : ''}`} />
+            ) : (
+              <span
+                className={`size-1.5 rounded-full ${healthDot && tool.connected ? healthDot : status.dot} ${
+                  justConnected ? 'dot-pop' : ''
+                }`}
+              />
+            )}
             {status.text}
           </span>
         </div>
@@ -241,17 +249,22 @@ export function ToolCard({
 
       {/* Action Footer */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-3">
-        <div className="flex items-center gap-1.5">
-          {canLaunchInWorkbench && (
+        <div className="flex min-w-0 items-center gap-1.5">
+          {canLaunchInWorkbench ? (
             <button
               type="button"
-              className="btn btn-quiet h-8 px-2.5 text-xs"
+              className={`btn h-8 px-3 text-xs ${tool.connected ? 'cb-bento-launch-connected' : 'btn-quiet'}`}
               onClick={() => onOpenWorkbench(tool.id)}
             >
               <Icon name="code" className="size-3.5" />
               {t('hub.openInWorkbench')}
             </button>
-          )}
+          ) : tool.connected ? (
+            <span className="cb-bento-ready-note">
+              <span className="size-1.5 rounded-full bg-ok" aria-hidden />
+              {t('hub.connectedActive')}
+            </span>
+          ) : null}
           {!tool.installed && !tool.connected && (
             <button
               type="button"
@@ -267,11 +280,12 @@ export function ToolCard({
         <div className="flex items-center gap-1.5">
           {tool.connected ? (
             <>
-              <button className="btn btn-quiet h-8 px-3 text-xs" disabled={busy} onClick={startConnect}>
-                {busy ? t(CONNECT_STEPS[stepIdx]) : t('tool.update')}
+              <button className="btn btn-quiet h-8 px-2.5 text-xs" disabled={busy} onClick={startConnect}>
+                <Icon name="sliders" className="size-3.5 text-ink-2" />
+                {busy ? t(CONNECT_STEPS[stepIdx]) : t('hub.reconfigure')}
               </button>
               <button
-                className="btn btn-quiet h-8 px-2.5 text-xs text-ink-2"
+                className="cb-disconnect-btn"
                 disabled={busy}
                 onClick={() => setPhase('confirm-disconnect')}
               >
@@ -418,7 +432,20 @@ export function ToolCard({
         </div>
       )}
 
-      {hint && !error && <p className="mt-2.5 text-[12px] text-ink-2">{hint}</p>}
+      {hint && !error && (
+        <div className="cb-restart-notice">
+          <Icon name="info" className="size-3.5 shrink-0 text-ink-2" />
+          <span className="min-w-0 flex-1">{hint}</span>
+          <button
+            type="button"
+            className="text-ink-3 hover:text-ink"
+            aria-label={t('common.close')}
+            onClick={() => setHint('')}
+          >
+            <Icon name="close" className="size-3" />
+          </button>
+        </div>
+      )}
       {tool.env_warning && !error && <p className="mt-2 text-[12px] text-warn">{tool.env_warning}</p>}
       {(error || tool.error) && <p className="mt-2.5 text-[12.5px] text-[#c2410c]">{error || tool.error}</p>}
     </div>

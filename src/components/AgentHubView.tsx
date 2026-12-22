@@ -27,7 +27,6 @@ export function AgentHubView({
   keys,
   tools,
   isCnStation,
-  overallStatus,
   initialTab = 'keys',
   initialGroupId,
   onInitialGroupConsumed,
@@ -62,13 +61,6 @@ export function AgentHubView({
     setTab(initialTab);
   }, [initialTab]);
 
-  const statusDot =
-    overallStatus === 'disrupted'
-      ? 'bg-[#dc2626]'
-      : overallStatus === 'degraded'
-        ? 'bg-warn'
-        : 'bg-ok';
-
   return (
     <div className="cb-hub-shell">
       <div className="cb-hub-topbar">
@@ -89,7 +81,7 @@ export function AgentHubView({
               </button>
             )}
             <button type="button" className={tab === 'status' ? 'on' : ''} onClick={() => setTab('status')}>
-              <span className={`mr-1.5 size-2 rounded-full ${statusDot}`} />
+              <Icon name="pulse" className="mr-1.5 size-3.5" />
               {t('agentHub.tabStatus')}
             </button>
           </div>

@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { UserMembershipInfo } from './api';
 import {
+  canDisplayMembershipCard,
   ceilGapCny,
   formatMembershipDiscount,
+  getActiveCardDiscountPercent,
   getEffectiveMemberIdentity,
   getEffectiveUserPerks,
   getOmniKeyEntitlement,
   projectMembershipAfterRecharge,
+  resolveDisplayMembership,
 } from './membership';
 
 const baseMembership: UserMembershipInfo = {
@@ -138,5 +141,62 @@ describe('membership helpers', () => {
       maxKeys: 3,
       externalAllowed: true,
     });
+
+    // Admin / VIP accounts with Relay `eligible: false` & `tiers: []` still display the L3 3D Membership Card
+    const adminMembership: UserMembershipInfo = {
+      ...baseMembership,
+      eligible: false,
+      ineligible_reason: 'non_user_role',
+      tiers: [],
+    };
+    expect(canDisplayMembershipCard(adminMembership, 'admin')).toBe(true);
+    const resolvedAdmin = resolveDisplayMembership(adminMembership, 'admin');
+    expect(resolvedAdmin.effectiveCode).toBe('L3');
+    expect(resolvedAdmin.specialBadge).toBe('admin');
+    expect(resolvedAdmin.tiers).toHaveLength(4);
+    expect(resolvedAdmin.unlockAllPreviews).toBe(true);
+
+    const vipMembership: UserMembershipInfo = {
+      ...baseMembership,
+      eligible: false,
+      ineligible_reason: 'locked',
+      tiers: [],
+    };
+    expect(canDisplayMembershipCard(vipMembership, 'user')).toBe(true);
+    expect(resolveDisplayMembership(vipMembership, 'user').specialBadge).toBe('vip');
+
+    // Partner account displays L2 Indigo Silk card material with all previews unlocked,
+    // without fabricating a 10% retail tier discount or L2 retail perks when server sets L0/100%.
+    const partnerMembership: UserMembershipInfo = {
+      ...baseMembership,
+      eligible: false,
+      ineligible_reason: 'partner',
+      tiers: [],
+      current_tier: { code: 'L0', name: '云白', name_en: 'Cloud White', min_recharge_cny: 0, discount_percent: 100 },
+    };
+    expect(canDisplayMembershipCard(partnerMembership, 'user')).toBe(true);
+    const resolvedPartner = resolveDisplayMembership(partnerMembership, 'user');
+    expect(resolvedPartner.effectiveCode).toBe('L2');
+    expect(resolvedPartner.specialBadge).toBe('partner');
+    expect(resolvedPartner.unlockAllPreviews).toBe(true);
+    expect(getActiveCardDiscountPercent(partnerMembership)).toBe(100);
+    expect(formatMembershipDiscount(getActiveCardDiscountPercent(partnerMembership), true)).toBe('');
+    expect(getEffectiveUserPerks(partnerMembership, 'user').usage_history_days).toBe(7);
+
+    // Eligible user with sparse/empty tiers preserves server current_tier discount rather than canonical fallback
+    const customRateUser: UserMembershipInfo = {
+      ...baseMembership,
+      tiers: [],
+      current_tier: { code: 'L2', name: '黛蓝', name_en: 'Indigo Silk', min_recharge_cny: 2000, discount_percent: 88 },
+    };
+    expect(getActiveCardDiscountPercent(customRateUser)).toBe(88);
+    expect(formatMembershipDiscount(getActiveCardDiscountPercent(customRateUser), true)).toBe('88折');
+
+    const managedSub: UserMembershipInfo = {
+      ...baseMembership,
+      eligible: false,
+      ineligible_reason: 'partner_managed',
+    };
+    expect(canDisplayMembershipCard(managedSub, 'user')).toBe(false);
   });
 });
