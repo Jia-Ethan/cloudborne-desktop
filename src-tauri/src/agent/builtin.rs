@@ -291,7 +291,7 @@ mod tests {
             api_key: "dummy".into(),
             agent_pat: None,
             vendor: vendor.into(),
-            http: reqwest::Client::new(),
+            network: Default::default(), http: reqwest::Client::new(),
         };
         (session, opts, prep)
     }

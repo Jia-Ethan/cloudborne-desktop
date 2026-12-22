@@ -237,7 +237,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let prep = Prepared {
             vendor: "deepseek".into(),
-            http: reqwest::Client::new(),
+            network: Default::default(), http: reqwest::Client::new(),
             api_key: "dummy-session-value".into(),
             agent_pat: None,
             owner: store::Owner {

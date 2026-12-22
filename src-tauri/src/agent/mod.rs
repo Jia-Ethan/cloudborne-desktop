@@ -205,6 +205,7 @@ fn is_retry_notice(msg: &str) -> bool {
 }
 
 pub struct Prepared {
+    pub network: crate::station::NetworkConfig,
     pub http: reqwest::Client,
     pub vendor: String,
     pub api_key: String,
@@ -289,7 +290,7 @@ pub async fn run_turn(runs: SharedRuns, mut opts: SendOptions, prep: Prepared, c
             "codex" => {
                 let bin = tokio::select! {
                     _ = &mut stop_rx => return Ok(Outcome::Stopped),
-                    bin = runtime_bin(&runs,&root,&ch) => bin?,
+                    bin = runtime_bin(&runs, &root, &ch, &prep.network) => bin?,
                 };
                 if std::env::var("CLOUDBORNE_AGENT_RUNNER").is_ok_and(|v| v=="exec") {
                     drive_exec(&root,&bin,&opts,&prep,&mut session,&ch,stop_rx).await
@@ -338,14 +339,14 @@ enum Outcome {
 }
 
 /// Our Codex binary, downloading it first if this is the first task.
-async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>) -> Result<PathBuf> {
+async fn runtime_bin(runs: &Runs, root: &Path, ch: &Channel<Event>, network: &crate::station::NetworkConfig) -> Result<PathBuf> {
     if let Some(b) = tools::detect::locate_cli(tools::ToolId::Codex,&tools::home_dir()).or_else(||runtime::installed(root)) {
         return Ok(b);
     }
     let _guard = runs.install.lock().await;
     let _ = ch.send(Event::Runtime { percent: None });
     let ch2 = ch.clone();
-    runtime::ensure(root, move |pct| {
+    runtime::ensure(root, network, move |pct| {
         let _ = ch2.send(Event::Runtime { percent: Some(pct) });
     })
     .await
@@ -733,7 +734,7 @@ mod tests {
         let root = dir.path();
         let work = root.join("work");
         let mut prep = Prepared {
-            http: reqwest::Client::new(), vendor: "openai".into(),
+            network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(),
             api_key: "dummy-key".into(),
             owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),

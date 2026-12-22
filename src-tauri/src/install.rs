@@ -63,9 +63,9 @@ fn script_for(tool: ToolId) -> Option<&'static str> {
     }
 }
 
-pub async fn install(tool: ToolId, home: &Path) -> Result<InstallStarted> {
+pub async fn install(tool: ToolId, home: &Path, network: &crate::station::NetworkConfig) -> Result<InstallStarted> {
     if tool == ToolId::Zcode {
-        let path = download_zcode().await?;
+        let path = download_zcode(network).await?;
         open_path(&path)?;
         return Ok(InstallStarted::Package {
             path: path.display().to_string(),
@@ -215,8 +215,8 @@ pub fn parse_zcode_version(html: &str) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-async fn download_zcode() -> Result<PathBuf> {
-    let http = reqwest::Client::new();
+async fn download_zcode(network: &crate::station::NetworkConfig) -> Result<PathBuf> {
+    let http = network.builder()?.build().map_err(|e| Error::Network(e.to_string()))?;
     let version = match http.get(ZCODE_PAGE).send().await {
         Ok(r) => r.text().await.ok().and_then(|h| parse_zcode_version(&h)),
         Err(_) => None,

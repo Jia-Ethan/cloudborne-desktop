@@ -81,12 +81,12 @@ pub fn installed(root: &Path) -> Option<PathBuf> {
 
 /// Downloads and unpacks the pinned Codex unless it is already there.
 /// `progress` gets whole percentages while downloading.
-pub async fn ensure(root: &Path, mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+pub async fn ensure(root: &Path, network: &crate::station::NetworkConfig, mut progress: impl FnMut(u8)) -> Result<PathBuf> {
     if let Some(bin) = installed(root) {
         return Ok(bin);
     }
     let p = platform().ok_or_else(|| Error::Other(tr("这台电脑的系统暂不支持", "This system is not supported yet").into()))?;
-    let http = reqwest::Client::builder()
+    let http = network.builder()?
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| Error::Network(e.to_string()))?;
@@ -198,7 +198,7 @@ mod tests {
     async fn downloads_verifies_and_runs() {
         let root = tempfile::tempdir().unwrap();
         let mut seen = 0;
-        let bin = ensure(root.path(), |p| seen = p).await.unwrap();
+        let bin = ensure(root.path(), &Default::default(), |p| seen = p).await.unwrap();
         assert_eq!(seen, 100);
         let out = std::process::Command::new(bin).arg("--version").output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains(VERSION));

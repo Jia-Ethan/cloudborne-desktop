@@ -1367,8 +1367,9 @@ pub async fn admin_lottery_draws(
 }
 
 #[tauri::command]
-pub async fn install_tool(tool: ToolId) -> Result<InstallStarted> {
-    install::install(tool, &tools::home_dir()).await
+pub async fn install_tool(s: State<'_, Session>, tool: ToolId) -> Result<InstallStarted> {
+    let network = s.current().await.client.network.clone();
+    install::install(tool, &tools::home_dir(), &network).await
 }
 
 #[tauri::command]
@@ -1495,7 +1496,7 @@ pub async fn agent_send(
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
-        Ok(agent::Prepared { api_key: key.key, owner, agent_pat, http: s.client.http.clone(), vendor: selected.vendor })
+        Ok(agent::Prepared { network: s.client.network.clone(), api_key: key.key, owner, agent_pat, http: s.client.http.clone(), vendor: selected.vendor })
     }.await;
     let prep = match prepared {
         Ok(prep) => prep,

@@ -796,6 +796,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn custom_proxy_applies_to_station_and_probe_and_direct_bypasses_it() {
+        use crate::station::NetworkMode;
+        let data = ("200 OK", json!({"data":[{"id":"deepseek-chat"}]}).to_string());
+        let (proxy, seen) = crate::api::test_relay::serve(vec![data.clone(), data.clone()]).await;
+        let (origin, direct) = crate::api::test_relay::serve(vec![data]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
+        let session = Session::start(store, Some(&origin)).unwrap();
+        session.set_network(NetworkConfig { mode: NetworkMode::Custom, proxy_url: Some(proxy) }).await.unwrap();
+        session.current().await.client.http.get(format!("{origin}/test")).send().await.unwrap();
+        session.current().await.client.probe_models("dummy", false).await.unwrap();
+        let requests = seen.await.unwrap();
+        assert!(requests[0].starts_with(&format!("GET {origin}/test ")));
+        assert!(requests[1].starts_with(&format!("GET {origin}/v1/models ")));
+        session.set_network(NetworkConfig { mode: NetworkMode::Direct, proxy_url: None }).await.unwrap();
+        session.current().await.client.probe_models("dummy", false).await.unwrap();
+        assert!(direct.await.unwrap()[0].starts_with("GET /v1/models "));
+    }
+
+    #[tokio::test]
     async fn switching_cancels_passkey_and_2fa_and_restores_station_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
