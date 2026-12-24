@@ -569,8 +569,9 @@ describe('useAgent IPC ordering', () => {
 
     await act(async () => {
       const promoting = agent.promoteSteerToInterrupt(id, queued.id);
-      // Backend removes the sole item (queue becomes empty), then turn fails before promote's microtask resumes!
+      // Backend removes the sole item (flush microtask so queue actually empties), then turn fails!
       cancelReply.resolve(true);
+      await Promise.resolve();
       send.mock.calls[0][1]({ type: 'failed', kind: 'network', message: 'boom' });
       await promoting;
     });

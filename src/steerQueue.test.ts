@@ -352,4 +352,22 @@ describe('turn ownership and terminal ordering', () => {
       expect(ctl.beginCancel(scope, session, id)).toMatchObject({ kind: 'removed_local', entry: pending(id) });
     }
   });
+
+  it('H-01/H-02: records disallowedPromoteTokens even when completeBackendCancel(true) already emptied the queue before failed', async () => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('sole'));
+    ctl.resolveSteerIpc(scope, session, 'sole', true);
+    const cancel = ctl.beginCancel(scope, session, 'sole');
+    if (cancel.kind !== 'await_backend') throw new Error('expected backend cancel');
+
+    // Remove the sole item first so the session queue is now completely deleted (`!list`)
+    ctl.completeBackendCancel(scope, session, 'sole', true);
+    const entry = await cancel.promise;
+    expect(entry).toMatchObject({ id: 'sole', originRunToken: run });
+    expect(ctl.snapshotAllVisible()).toEqual({});
+
+    // Now the original turn fails with an empty queue -> `run` MUST still be disallowed for promotion!
+    expect(ctl.settleTurn(scope, session, run, 'failed', 0)).toEqual({ kind: 'idle' });
+    expect(ctl.canPromoteAfterCancel(scope, run, run)).toBe(false);
+  });
 });
