@@ -421,7 +421,7 @@ pub(super) async fn drive(
 mod tests {
     use super::*;
     use crate::api::test_relay::serve;
-    use super::super::{reserve, steer, SharedRuns};
+    use super::super::{cancel_steer, reserve, steer, SharedRuns};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     fn stream(items: Vec<Value>) -> (&'static str, String) {
@@ -469,6 +469,180 @@ mod tests {
             session: session.into(), id: id.into(), prompt: format!("change {id}"),
             images: vec![], interrupt,
         }
+    }
+
+    async fn run_with_updates(
+        session: &mut store::Session,
+        opts: &SendOptions,
+        prep: &Prepared,
+        on_event: impl Fn(&Value, &SharedRuns, &store::Owner, &str) + Send + Sync + 'static,
+    ) -> Vec<Value> {
+        let runs = SharedRuns::default();
+        let active = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
+        let events = Arc::new(Mutex::new(vec![]));
+        let captured = events.clone();
+        let owner = prep.owner.clone();
+        let id = opts.session.clone();
+        let registry = runs.clone();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event = serde_json::from_str(&raw).unwrap();
+            on_event(&event, &registry, &owner, &id);
+            captured.lock().unwrap().push(event);
+            Ok(())
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            drive(opts, prep, &active.reservation, session, &ch, active.stop, active.answers),
+        ).await.expect("builtin stalled").unwrap();
+        assert!(matches!(result, Outcome::Done));
+        assert!(!steer(&runs, prep.owner.clone(), update(&opts.session, "late", true)).unwrap().accepted);
+        assert!(session.turns[0].items.iter().all(|i| i["type"] != "activity" && i["type"] != "steer_consumed"));
+        let captured = events.lock().unwrap();
+        captured.clone()
+    }
+
+    #[tokio::test]
+    async fn soft_queue_waits_for_reply_and_recall_removes_only_unconsumed_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, seen) = serve(vec![
+            stream(vec![
+                json!({"choices":[{"delta":{"content":"first"}}]}),
+                json!({"choices":[{"delta":{"content":" reply"},"finish_reason":"stop"}]}),
+            ]),
+            stream(vec![json!({"choices":[{"delta":{"content":"updated"},"finish_reason":"stop"}]})]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "deepseek");
+        let events = run_with_updates(&mut session, &opts, &prep, |e, runs, owner, id| {
+            if e["type"] == "delta" && e["text"] == "first" {
+                for (name, interrupt) in [("one", false), ("recall", false), ("cancel-now", true), ("two", false)] {
+                    assert!(steer(runs, owner.clone(), update(id, name, interrupt)).unwrap().accepted);
+                }
+                for name in ["cancel-now", "recall"] {
+                    assert!(cancel_steer(runs, owner.clone(), id.into(), name));
+                    assert!(!cancel_steer(runs, owner.clone(), id.into(), name));
+                }
+            }
+            if e["type"] == "steer_consumed" {
+                assert!(!cancel_steer(runs, owner.clone(), id.into(), "one"));
+            }
+        }).await;
+        let requests = seen.await.unwrap();
+        let messages = &body(&requests[1])["messages"];
+        assert_eq!(messages[2], json!({"role":"assistant","content":"first reply"}));
+        assert_eq!(messages[3], json!({"role":"user","content":"change one"}));
+        assert_eq!(messages[4], json!({"role":"user","content":"change two"}));
+        assert_eq!(messages.as_array().unwrap().len(), 5);
+        let consumed: Vec<_> = events.iter().filter(|e| e["type"] == "steer_consumed").collect();
+        assert_eq!(consumed, [&json!({"type":"steer_consumed","ids":["one","two"]})]);
+        session.account_id = Some(prep.owner.account_id);
+        session.origin = Some(prep.owner.origin.clone());
+        store::save(dir.path(), &session).unwrap();
+        let saved = store::load_visible(dir.path(), &opts.session, &prep.owner).unwrap();
+        let items = &saved.turns[0].items;
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["status"], "completed");
+        assert_eq!(items[3]["text"], "updated");
+        for (index, name) in [(1, "one"), (2, "two")] {
+            assert_eq!(items[index], json!({"type":"steer_message","id":name,"text":format!("change {name}"),
+                "images":[],"interrupt":false}));
+            assert!(events.iter().any(|e| e["type"] == "item" && e["item"] == items[index]));
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_interrupt_replaces_an_open_stream_without_replaying_partial_tools() {
+        use crate::api::test_relay::read_request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert!(read_request(&mut first).await.starts_with("POST /v1/messages "));
+            let partial = stream(vec![
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"pending","name":"write_file"}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"note"}}),
+            ]).1;
+            first.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{partial}").as_bytes()).await.unwrap();
+            // No message_stop or EOF until the replacement request arrives.
+            let (mut next, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut next).await;
+            drop(first);
+            let done = stream(vec![
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}),
+                json!({"type":"message_stop"}),
+            ]).1;
+            next.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{done}", done.len()).as_bytes()).await.unwrap();
+            request
+        });
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "gemini");
+        let events = run_with_updates(&mut session, &opts, &prep, |e, runs, owner, id| {
+            if e["phase"] == "editing" && e["target"] == "note" {
+                assert!(steer(runs, owner.clone(), update(id, "now", true)).unwrap().accepted);
+            }
+        }).await;
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /v1/messages "));
+        assert_eq!(body(&request)["messages"], json!([
+            {"role":"user","content":"test"},
+            {"role":"assistant","content":"partial"},
+            {"role":"user","content":"change now"}
+        ]));
+        let items = &session.turns[0].items;
+        assert_eq!(items[0]["status"], "stopped");
+        assert_eq!(items[1]["interrupt"], true);
+        assert_eq!(items[2]["text"], "done");
+        assert!(!dir.path().join("note").exists());
+        assert!(events.contains(&json!({"type":"steer_consumed","ids":["now"]})));
+        let last = events.iter().rev().find(|e| e["type"] == "activity").unwrap();
+        assert_eq!(last["streamed_chars"], "partial{\"path\":\"notedone".chars().count());
+    }
+
+    #[tokio::test]
+    async fn interrupt_expires_question_and_skips_stale_edits_with_paired_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, seen) = serve(vec![
+            stream(vec![
+                json!({"type":"content_block_start","index":0,"content_block":{
+                    "type":"tool_use","id":"pick","name":"request_user_input",
+                    "input":{"questions":[{"id":"q","question":"Which?"}]}
+                }}),
+                json!({"type":"content_block_start","index":1,"content_block":{
+                    "type":"tool_use","id":"save","name":"write_file","input":{"path":"stale.txt","content":"old"}
+                }}),
+                json!({"type":"message_stop"}),
+            ]),
+            stream(vec![
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"updated"}}),
+                json!({"type":"message_stop"}),
+            ]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "anthropic");
+        let events = run_with_updates(&mut session, &opts, &prep, |e, runs, owner, id| {
+            if e["item"]["status"] == "pending" {
+                let mut steer_now = update(id, "now", true);
+                steer_now.images.push(super::super::Attachment { data:"data:image/png;base64,SGk=".into() });
+                assert!(steer(runs, owner.clone(), steer_now).unwrap().accepted);
+            }
+        }).await;
+        let requests = seen.await.unwrap();
+        let messages = &body(&requests[1])["messages"];
+        assert_eq!(messages.as_array().unwrap().len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "user");
+        let blocks = &messages[2]["content"];
+        assert_eq!(blocks[0]["tool_use_id"], "pick");
+        assert_eq!(blocks[1]["tool_use_id"], "save");
+        assert_eq!(blocks[2], json!({"type":"text","text":"change now"}));
+        assert_eq!(blocks[3]["source"]["data"], "SGk=");
+        assert!(!dir.path().join("stale.txt").exists());
+        assert!(events.iter().any(|e| e["item"]["status"] == "expired"));
+        let items = &session.turns[0].items;
+        assert_eq!(items[0]["status"], "expired");
+        assert_eq!(items[1]["images"], json!(["data:image/png;base64,SGk="]));
+        assert_eq!(items[2]["text"], "updated");
     }
 
     #[tokio::test]
