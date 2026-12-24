@@ -269,6 +269,7 @@ impl<'a> Activity<'a> {
 // may itself contain JSON. Only top-level string arguments are previews.
 #[derive(Default)]
 pub(super) struct Preview {
+    scanned: usize,
     depth: usize,
     start: Option<usize>,
     escaped: bool,
@@ -278,7 +279,9 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    fn scan(&mut self, args: &str, offset: usize, name: &str) {
+    fn scan(&mut self, args: &str, name: &str) {
+        let offset = self.scanned;
+        self.scanned = args.len();
         for (i, byte) in args[offset..].bytes().enumerate() {
             let i = offset + i;
             if let Some(start) = self.start {
@@ -340,6 +343,17 @@ pub(super) struct Call {
 }
 
 impl Call {
+    fn response_item(&mut self, item: &Value, activity: &mut Activity<'_>) {
+        if let Some(id) = item["call_id"].as_str() {
+            self.id = id.into();
+        }
+        if let Some(name) = item["name"].as_str() {
+            self.name = name.into();
+        }
+        let args = s(&item["arguments"]);
+        self.arguments(args, !args.is_empty(), activity);
+    }
+
     fn arguments(&mut self, chunk: &str, snapshot: bool, activity: &mut Activity<'_>) {
         // Responses sends the full arguments again at completion.
         let delta = if snapshot {
@@ -353,11 +367,10 @@ impl Call {
         } else {
             chunk
         };
-        let offset = self.args.len();
         self.args.push_str(delta);
         activity.chars += delta.chars().count();
         if !self.name.is_empty() {
-            self.preview.scan(&self.args, offset, &self.name);
+            self.preview.scan(&self.args, &self.name);
             activity.tool(&self.name, self.preview.target.as_deref());
         }
     }
@@ -691,15 +704,7 @@ impl Reply {
                     "response.output_item.added" | "response.output_item.done" => {
                         let item = &v["item"];
                         if item["type"] == "function_call" {
-                            let call = self.calls.entry(index).or_default();
-                            if let Some(id) = item["call_id"].as_str() {
-                                call.id = id.into();
-                            }
-                            if let Some(name) = item["name"].as_str() {
-                                call.name = name.into();
-                            }
-                            let args = s(&item["arguments"]);
-                            call.arguments(args, !args.is_empty(), activity);
+                            self.calls.entry(index).or_default().response_item(item, activity);
                         }
                         if kind == "response.output_item.done" {
                             self.response_items.push(item.clone());
@@ -710,13 +715,13 @@ impl Reply {
                         if let Some(items) = v["response"]["output"].as_array() {
                             self.response_items = items.clone();
                             for (i, item) in items.iter().enumerate() {
-                                if item["type"] == "function_call"
-                                    && !self.calls.values().any(|c| c.id == item["call_id"])
-                                {
-                                    let call = self.calls.entry(i as u64).or_default();
-                                    call.id = s(&item["call_id"]).into();
-                                    call.name = s(&item["name"]).into();
-                                    call.arguments(s(&item["arguments"]), true, activity);
+                                if item["type"] == "function_call" {
+                                    let index = self.calls.iter().find(|(_, c)| c.id == item["call_id"])
+                                        .map_or(i as u64, |(&index, _)| index);
+                                    let call = self.calls.entry(index).or_default();
+                                    if call.id.is_empty() || call.name.is_empty() || call.args != s(&item["arguments"]) {
+                                        call.response_item(item, activity);
+                                    }
                                 }
                                 if self.text.is_empty() && item["type"] == "message" {
                                     text = s(&item["content"][0]["text"]);

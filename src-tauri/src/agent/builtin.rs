@@ -551,6 +551,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_completes_partial_arguments_before_following_with_a_soft_steer() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"pattern":"*.rs"}).to_string();
+        let (origin, seen) = serve(vec![
+            stream(vec![
+                json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"function_call","call_id":"list","name":"glob","arguments":""}}),
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"pattern\":\"*."}),
+                json!({"type":"response.completed","response":{"output":[
+                    {"type":"function_call","call_id":"list","name":"glob","arguments":args}
+                ]}}),
+            ]),
+            stream(vec![
+                json!({"type":"response.output_text.delta","delta":"done"}),
+                json!({"type":"response.completed"}),
+            ]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(dir.path(), origin, "openai");
+        let events = run_with_updates(&mut session, &opts, &prep, |e, runs, owner, id| {
+            if e["phase"] == "exploring" && e["target"] == "*." {
+                assert!(steer(runs, owner.clone(), update(id, "next", false)).unwrap().accepted);
+            }
+        }).await;
+        let requests = seen.await.unwrap();
+        let input = &body(&requests[1])["input"];
+        assert_eq!(input[1]["arguments"], args);
+        assert_eq!(input[2], json!({"type":"function_call_output","call_id":"list","output":"[]"}));
+        assert_eq!(input[3], json!({"role":"user","content":"change next"}));
+        assert_eq!(session.turns[0].items[0]["target"], "*.rs");
+        let last = events.iter().rev().find(|e| e["type"] == "activity").unwrap();
+        assert_eq!(last["streamed_chars"], args.chars().count() + 4);
+    }
+
+    #[tokio::test]
     async fn immediate_interrupt_replaces_an_open_stream_without_replaying_partial_tools() {
         use crate::api::test_relay::read_request;
         use tokio::{io::AsyncWriteExt, net::TcpListener};
