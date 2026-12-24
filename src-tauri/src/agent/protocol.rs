@@ -1,6 +1,7 @@
 //! Wire adapters for the built-in agent. Only the current turn needs provider
 //! tool call IDs, signatures and reasoning context. Keep them out of history.
-use super::{store, Prepared, SendOptions};
+use super::{store, Attachment, Prepared, SendOptions, SteerOptions};
+use base64::Engine;
 use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -28,6 +29,7 @@ pub enum Event {
         streamed_chars: usize,
     },
     Item { item: Value },
+    SteerConsumed { ids: Vec<String> },
     /// Streamed text for an item: `field` of the item with `id` grows by
     /// `text`, and the item is created with `item_type` if it isn't there yet.
     Delta { id: String, item_type: &'static str, field: &'static str, text: String },
@@ -145,6 +147,11 @@ fn previous_reply(turn: &store::Turn) -> String {
     for item in &turn.items {
         match s(&item["type"]) {
             "agent_message" => parts.push(s(&item["text"]).to_owned()),
+            "steer_message" => {
+                if let Some(text) = item["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    parts.push(format!("User added: {text}"));
+                }
+            }
             "question" if item["status"] == "answered" => {
                 // Only the transcript's masked values are eligible for replay.
                 let Some(answers) = item["answers"].as_object() else { continue };
@@ -367,6 +374,19 @@ pub(super) struct Reply {
     complete: bool,
 }
 
+impl Attachment {
+    pub(super) fn image_parts(&self) -> Result<(&str, &str)> {
+        let (prefix, data) = self.data.split_once(";base64,").ok_or_else(invalid)?;
+        let mime = prefix.strip_prefix("data:")
+            .filter(|m| m.starts_with("image/") && m.len() > "image/".len())
+            .ok_or_else(invalid)?;
+        if data.is_empty() || base64::engine::general_purpose::STANDARD.decode(data).is_err() {
+            return Err(Error::Other("Invalid base64 image".into()));
+        }
+        Ok((mime, data))
+    }
+}
+
 impl Wire {
     pub fn for_vendor(vendor: &str) -> Self {
         match vendor {
@@ -384,27 +404,58 @@ impl Wire {
                 history.push(json!({"role":"assistant","content":reply}));
             }
         }
-        let mut content = json!(opts.prompt);
-        if !opts.images.is_empty() {
-            let mut parts = vec![
-                json!({"type":if self==Self::Responses{"input_text"}else{"text"},"text":opts.prompt}),
-            ];
-            for image in &opts.images {
-                let (prefix, data) = image.data.split_once(";base64,").ok_or_else(invalid)?;
-                let mime = prefix
-                    .strip_prefix("data:")
-                    .filter(|m| m.starts_with("image/"))
-                    .ok_or_else(invalid)?;
-                parts.push(match self{
-                    Self::Chat=>json!({"type":"image_url","image_url":{"url":image.data}}),
-                    Self::Responses=>json!({"type":"input_image","image_url":image.data}),
-                    Self::Messages=>json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}),
-                });
-            }
-            content = Value::Array(parts);
-        }
+        let content = self.user_content(&opts.prompt, &opts.images)?;
         history.push(json!({"role":"user","content":content}));
         Ok(history)
+    }
+
+    fn user_content(self, prompt: &str, images: &[Attachment]) -> Result<Value> {
+        if images.is_empty() {
+            return Ok(json!(prompt));
+        }
+        let mut parts = vec![];
+        if !prompt.trim().is_empty() {
+            parts.push(json!({"type":if self == Self::Responses {"input_text"} else {"text"}, "text":prompt}));
+        }
+        for image in images {
+            let (mime, data) = image.image_parts()?;
+            parts.push(match self {
+                Self::Chat => json!({"type":"image_url","image_url":{"url":image.data}}),
+                Self::Responses => json!({"type":"input_image","image_url":image.data}),
+                Self::Messages => json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}),
+            });
+        }
+        Ok(Value::Array(parts))
+    }
+
+    // Some(text) closes a plain or interrupted reply. None follows a complete
+    // tool batch, where Messages already has an open user turn for its results.
+    pub fn steer(self, history: &mut Vec<Value>, assistant: Option<&str>, steers: &[SteerOptions]) -> Result<()> {
+        if let Some(text) = assistant {
+            let text = if text.trim().is_empty() {
+                "[Interrupted by user to receive updated instructions.]"
+            } else {
+                text
+            };
+            history.push(json!({"role":"assistant","content":text}));
+        }
+        for steer in steers {
+            let content = self.user_content(&steer.prompt, &steer.images)?;
+            if self == Self::Messages && history.last().is_some_and(|m| m["role"] == "user") {
+                let previous = &mut history.last_mut().unwrap()["content"];
+                if previous.is_string() {
+                    *previous = json!([{"type":"text","text":previous.take()}]);
+                }
+                let blocks = previous.as_array_mut().ok_or_else(invalid)?;
+                match content {
+                    Value::Array(parts) => blocks.extend(parts),
+                    text => blocks.push(json!({"type":"text","text":text})),
+                }
+            } else {
+                history.push(json!({"role":"user","content":content}));
+            }
+        }
+        Ok(())
     }
     pub async fn stream(
         self,
@@ -816,6 +867,67 @@ mod tests {
     }
 
     #[test]
+    fn steers_share_history_image_validation_and_close_unfinished_replies() {
+        let session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"test","updated_at":1,"turns":[{"prompt":"start","status":"running"}]
+        })).unwrap();
+        for wire in [Wire::Messages, Wire::Chat, Wire::Responses] {
+            for data in ["data:image/png;base64,SGk=", "data:text/plain;base64,SGk=", "data:image/png;base64,!?"] {
+                let input = json!({"id":"one","session":"s","prompt":"change","images":[{"data":data}]});
+                let opts: SendOptions = serde_json::from_value(input.clone()).unwrap();
+                let steer: SteerOptions = serde_json::from_value(input).unwrap();
+                let initial = wire.history(&session, &opts);
+                for partial in ["", "partial"] {
+                    let mut history = vec![json!({"role":"user","content":"start"})];
+                    let result = wire.steer(&mut history, Some(partial), std::slice::from_ref(&steer));
+                    if !data.ends_with("SGk=") || data.contains("plain") {
+                        assert!(initial.is_err() && result.is_err());
+                        continue;
+                    }
+                    result.unwrap();
+                    assert_eq!(history.len(), 3);
+                    assert_eq!(history[1]["role"], "assistant");
+                    assert_eq!(history[1]["content"], if partial.is_empty() {
+                        "[Interrupted by user to receive updated instructions.]"
+                    } else { partial });
+                    assert_eq!(history[2], initial.as_ref().unwrap()[0]);
+                    assert_eq!(history[2]["content"][1]["type"], match wire {
+                        Wire::Chat => "image_url", Wire::Responses => "input_image", Wire::Messages => "image",
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messages_merge_all_steers_after_all_tool_results() {
+        let mut history = vec![json!({"role":"user","content":"start"})];
+        let mut reply = Reply::default();
+        for i in 0..2 {
+            reply.calls.insert(i, Call { id: i.to_string(), name: "list_files".into(), args: "{}".into(), ..Default::default() });
+        }
+        Wire::Messages.follow(&mut history, &reply, &["first".into(), "second".into()]).unwrap();
+        let steers: Vec<SteerOptions> = serde_json::from_value(json!([
+            {"session":"s","id":"first","prompt":"change"},
+            {"session":"s","id":"second","prompt":"again","images":[{"data":"data:image/png;base64,SGk="}]}
+        ])).unwrap();
+        Wire::Messages.steer(&mut history, None, &steers).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2]["content"], json!([
+            {"type":"tool_result","tool_use_id":"0","content":"first"},
+            {"type":"tool_result","tool_use_id":"1","content":"second"},
+            {"type":"text","text":"change"},{"type":"text","text":"again"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}
+        ]));
+        Wire::Messages.steer(&mut history, Some("received"), &steers).unwrap();
+        assert_eq!(history.len(), 5);
+        for (index, item) in history.iter().enumerate() {
+            assert_eq!(item["role"], if index % 2 == 0 { "user" } else { "assistant" });
+        }
+        assert_eq!(history[4]["content"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
     fn history_retains_answers_and_edits_without_replaying_tool_data_or_secrets() {
         use super::super::appserver::{mark_answered, question_item};
         let mut question = question_item("private-call", &json!({"questions":[
@@ -841,6 +953,8 @@ mod tests {
                         "answers":{"run":["Allow for this task"]}}
                 ]},
                 {"prompt":"Apply","status":"done","items":[
+                    {"type":"steer_message","text":"Revise layout 字sk-secret Bearer opaque",
+                        "images":["data:image/png;base64,SGk="]},
                     {"type":"file_change","status":"completed","changes":[
                         {"kind":"update","path":"view.rs","diff":"private diff"},
                         {"kind":"add","path":"sk-file1.txt"}
@@ -859,6 +973,8 @@ mod tests {
                 assert_eq!(message["role"], if i % 2 == 0 { "user" } else { "assistant" });
             }
             let text = json!(history).to_string();
+            assert!(text.contains("Revise layout 字[redacted] [redacted]"));
+            assert!(!text.contains("SGk=") && !text.contains("opaque"));
             for expected in ["Adjust", "Ready", "How should it look?", "simple", "update", "view.rs", "add", "[redacted]"] {
                 assert!(text.contains(expected), "{expected}");
             }
@@ -880,6 +996,7 @@ mod tests {
             "turns":[
                 {"prompt":message,"status":"done","items":[
                     {"type":"agent_message","text":message},
+                    {"type":"steer_message","text":message},
                     {"type":"file_change","changes":[{"kind":"update","path":"src/task-list.tsx"}]}
                 ]},
                 {"prompt":"continue","status":"running"}
@@ -889,7 +1006,7 @@ mod tests {
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let history = wire.history(&session, &opts).unwrap();
             assert_eq!(history[0]["content"], expected);
-            assert_eq!(history[1]["content"], format!("{expected}\nFile change (update): src/task-list.tsx"));
+            assert_eq!(history[1]["content"], format!("{expected}\nUser added: {expected}\nFile change (update): src/task-list.tsx"));
         }
     }
 

@@ -32,10 +32,26 @@ pub use store::{Session as StoredSession, Summary};
 
 pub use protocol::Event;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Attachment {
     /// `data:image/...;base64,...`
     pub data: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SteerOptions {
+    pub session: String,
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<Attachment>,
+    #[serde(default)]
+    pub interrupt: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SteerResult {
+    pub accepted: bool,
 }
 
 #[derive(Debug, Deserialize)]
