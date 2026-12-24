@@ -12,6 +12,7 @@ export interface SteerRoutingSnapshot {
 }
 
 export interface SteerQueueEntry extends QueuedSteerItem {
+  orderSeq: number;
   originRunToken: number;
   delivery: 'pending_ipc' | 'backend' | 'awaiting_verdict' | 'local';
   resolveCancel?: (item: SteerQueueEntry | null) => void;
@@ -51,6 +52,8 @@ interface ScopeQueueState {
   // Only held while a successful turn is waiting for the FIFO head's IPC.
   autoHandoffAllowed: Map<string, number>;
   manualStoppedRunToken: Map<string, number>;
+  // Run tokens that were manually stopped, failed, or background-settled and must never auto-promote into a new turn.
+  disallowedPromoteTokens: Set<number>;
   programmaticStops: Map<string, ProgrammaticInterrupt>;
   queues: Map<string, SteerQueueEntry[]>;
   consumed: Map<string, Set<string>>;
@@ -62,6 +65,7 @@ function createScopeState(): ScopeQueueState {
     activeRoutes: new Map(),
     autoHandoffAllowed: new Map(),
     manualStoppedRunToken: new Map(),
+    disallowedPromoteTokens: new Set(),
     programmaticStops: new Map(),
     queues: new Map(),
     consumed: new Map(),
@@ -80,6 +84,7 @@ function scopeKeyOf(scope: string | number | null | undefined): string {
 export class SteerQueueController {
   private currentScopeKey?: string;
   private runSeq = 0;
+  private entrySeq = 0;
   private scopes = new Map<string, ScopeQueueState>();
 
   private stateFor(scope?: string | number | null): ScopeQueueState {
@@ -141,9 +146,29 @@ export class SteerQueueController {
   markManualStop(scope: string | number | null, sessionId: string): void {
     const st = this.stateFor(scope);
     const token = st.activeRuns.get(sessionId);
-    if (token !== undefined) st.manualStoppedRunToken.set(sessionId, token);
+    if (token !== undefined) {
+      st.manualStoppedRunToken.set(sessionId, token);
+      st.disallowedPromoteTokens.add(token);
+    }
     st.programmaticStops.delete(sessionId);
     st.autoHandoffAllowed.delete(sessionId);
+  }
+
+  currentRunToken(scope: string | number | null, sessionId: string): number | null {
+    const st = this.stateFor(scope);
+    return st.activeRuns.get(sessionId) ?? st.autoHandoffAllowed.get(sessionId) ?? null;
+  }
+
+  canPromoteAfterCancel(
+    scope: string | number | null,
+    entryOriginToken: number,
+    promoteStartToken: number | null,
+  ): boolean {
+    if (this.isBackgroundScope(scope)) return false;
+    const st = this.stateFor(scope);
+    if (st.disallowedPromoteTokens.has(entryOriginToken)) return false;
+    if (promoteStartToken !== null && st.disallowedPromoteTokens.has(promoteStartToken)) return false;
+    return true;
   }
 
   /** True if a turn is actively running OR holding the send lock while awaiting head `pending_ipc` handoff. */
@@ -227,6 +252,7 @@ export class SteerQueueController {
     const list = st.queues.get(sessionId) ?? [];
     list.push({
       id: item.id,
+      orderSeq: ++this.entrySeq,
       prompt: item.prompt,
       images: item.images,
       createdAt: item.createdAt,
@@ -238,6 +264,25 @@ export class SteerQueueController {
     });
     st.queues.set(sessionId, list);
     return true;
+  }
+
+  /** Restores a recalled/cancelled entry at its original FIFO `orderSeq` position (used on capacity rollback). */
+  restoreEntry(scope: string | number | null, sessionId: string, entry: SteerQueueEntry): void {
+    const st = this.stateFor(scope);
+    if (this.consumedSet(st, sessionId).has(entry.id)) return;
+    const list = st.queues.get(sessionId) ?? [];
+    const normalized: SteerQueueEntry = {
+      ...entry,
+      orderSeq: entry.orderSeq ?? ++this.entrySeq,
+      delivery: 'local',
+      backendAccepted: false,
+      resolveCancel: undefined,
+      interrupt: false,
+    };
+    const insertAt = list.findIndex((e) => e.orderSeq > normalized.orderSeq);
+    if (insertAt === -1) list.push(normalized);
+    else list.splice(insertAt, 0, normalized);
+    st.queues.set(sessionId, list);
   }
 
   /** Re-inserts a popped follow-up entry at the front if `dispatchSend` or TOTP Step-Up was cancelled. */
@@ -426,7 +471,10 @@ export class SteerQueueController {
     if (!list) return { kind: 'idle' };
 
     const keepQueued = opts?.keepQueued ?? this.isBackgroundScope(scope);
-    const canHandoff = !keepQueued && !manual && endKind !== 'failed';
+    const canHandoff = !keepQueued && !manual && endKind !== 'failed' && (endKind === 'done' || progStop?.runToken === runToken);
+    if (!canHandoff) {
+      st.disallowedPromoteTokens.add(runToken);
+    }
     const waitForIpc = canHandoff && endKind === 'done';
     // All consumed IDs have already left via the ordered event channel. Hand each
     // remaining cancellation to its sole waiter before considering draft or FIFO recovery.

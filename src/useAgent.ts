@@ -1153,7 +1153,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
       const cur = draftsRef.current[sessionId] ?? EMPTY_DRAFT;
       if (accountKeyRef.current !== scope || cur.images.length + entry.images.length > MAX_ATTACHMENTS_PER_TURN) {
-        queueCtl.current!.requeueFront(scope, sessionId, entry);
+        queueCtl.current!.restoreEntry(scope, sessionId, entry);
         syncQueueState();
         return false;
       }
@@ -1170,10 +1170,27 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     async (sessionId: string | null, steerId: string, slot: 'primary' | 'split' = 'primary'): Promise<void> => {
       if (!sessionId) return;
       const scope = accountKeyRef.current;
+      const startToken = queueCtl.current!.currentRunToken(scope, sessionId);
       const cancelled = await cancelSteer(sessionId, steerId);
       if (!cancelled || cancelled === 'capacity_exceeded') return;
-      if (accountKeyRef.current !== scope) {
-        queueCtl.current!.requeueFront(scope, sessionId, cancelled);
+      if (
+        accountKeyRef.current !== scope ||
+        !queueCtl.current!.canPromoteAfterCancel(scope, cancelled.originRunToken, startToken)
+      ) {
+        // If the turn already terminated via manual stop / failure while cancel was awaiting,
+        // recover into composer draft when foreground & within image budget, else preserve FIFO in queue.
+        if (accountKeyRef.current === scope && !queueCtl.current!.isRunning(sessionId, scope)) {
+          const cur = draftsRef.current[sessionId] ?? EMPTY_DRAFT;
+          if (cur.images.length + cancelled.images.length <= MAX_ATTACHMENTS_PER_TURN) {
+            setDraftFor(sessionId, (draft) => ({
+              text: draft.text.trim() ? `${cancelled.prompt}\n${draft.text}` : cancelled.prompt,
+              images: [...cancelled.images, ...draft.images],
+            }));
+            syncQueueState();
+            return;
+          }
+        }
+        queueCtl.current!.restoreEntry(scope, sessionId, cancelled);
         syncQueueState();
         return;
       }
@@ -1183,7 +1200,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         interrupt: true,
       });
     },
-    [cancelSteer, steer, syncQueueState],
+    [cancelSteer, steer, setDraftFor, syncQueueState],
   );
 
   const getQueuedSteers = useCallback(

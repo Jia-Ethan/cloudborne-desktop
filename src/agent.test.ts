@@ -522,4 +522,71 @@ describe('useAgent IPC ordering', () => {
     expect(agent.isRunning(id)).toBe(false);
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['manual_stop', 'failed'] as const)(
+    'H-01/H-02: promoteSteerToInterrupt never auto-starts a new turn on %s while cancel awaits',
+    async (end) => {
+      const { send } = await mount();
+      vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: true });
+      vi.spyOn(agentApi, 'cancelSteer').mockResolvedValue(false);
+      vi.spyOn(agentApi, 'stop').mockResolvedValue();
+
+      await act(async () => { await agent.send('start', []); });
+      const id = agent.currentId!;
+      await act(async () => { await agent.steer('queued-promote', []); });
+      const [queued] = agent.getQueuedSteers(id);
+
+      await act(async () => {
+        const promoting = agent.promoteSteerToInterrupt(id, queued.id);
+        if (end === 'manual_stop') {
+          agent.stop(id);
+          await Promise.resolve();
+          send.mock.calls[0][1]({ type: 'stopped' });
+        } else {
+          await Promise.resolve();
+          send.mock.calls[0][1]({ type: 'failed', kind: 'network', message: 'boom' });
+        }
+        await promoting;
+      });
+
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(agent.isRunning(id)).toBe(false);
+      expect(agent.draft).toEqual({ text: 'queued-promote', images: [] });
+      expect(agent.getQueuedSteers(id)).toEqual([]);
+    },
+  );
+
+  it('H-05: multi-item capacity rollback restores non-head entry to its original FIFO position', async () => {
+    const { send } = await mount();
+    const cancelReply = deferred<boolean>();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: true });
+    vi.spyOn(agentApi, 'cancelSteer').mockReturnValue(cancelReply.promise);
+    const imgs = ['1', '2', '3'].map((n) => ({ name: `${n}.png`, data: `data:image/png;base64,${n}` }));
+
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      await agent.steer('first-A', []);
+      await agent.steer('second-B', [imgs[0], imgs[1]]);
+    });
+    const [itemA, itemB] = agent.getQueuedSteers(id);
+    expect([itemA.prompt, itemB.prompt]).toEqual(['first-A', 'second-B']);
+
+    await act(async () => {
+      const recallB = agent.recallIntoDraft(id, itemB.id);
+      // Add 3 images to draft while cancel IPC is in flight so B (2 images) overflows MAX=4
+      agent.setDraft(() => ({ text: 'draft', images: imgs }));
+      cancelReply.resolve(true);
+      expect(await recallB).toBe(false);
+    });
+
+    // FIFO order [first-A, second-B] MUST be preserved!
+    expect(agent.getQueuedSteers(id).map((q) => q.prompt)).toEqual(['first-A', 'second-B']);
+
+    // Completing turn 1 must auto-dispatch `first-A`, NOT `second-B`!
+    await act(async () => send.mock.calls[0][1]({ type: 'done' }));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toMatchObject({ prompt: 'first-A' });
+    expect(agent.getQueuedSteers(id).map((q) => q.prompt)).toEqual(['second-B']);
+  });
 });
