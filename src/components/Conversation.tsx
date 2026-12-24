@@ -10,6 +10,7 @@ import { Markdown } from './Markdown';
 interface FoldSignal {
   gen: number;
   open: boolean;
+  sessionId: string;
 }
 
 /** Collapsible row: a quiet one-line summary that opens to the details. */
@@ -29,11 +30,13 @@ function Fold({
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const lastAppliedGen = useRef(0);
+  const lastAppliedKey = useRef('');
   const hasChildren = Boolean(children);
   useEffect(() => {
-    if (foldSignal && foldSignal.gen > 0 && foldSignal.gen !== lastAppliedGen.current) {
-      lastAppliedGen.current = foldSignal.gen;
+    if (!foldSignal || foldSignal.gen <= 0) return;
+    const key = `${foldSignal.sessionId}:${foldSignal.gen}`;
+    if (key !== lastAppliedKey.current) {
+      lastAppliedKey.current = key;
       if (hasChildren) setOpen(foldSignal.open);
     }
   }, [foldSignal, hasChildren]);
@@ -539,7 +542,7 @@ function TurnView({
         <AgentStatusLine
           turn={turn}
           hasFolds={hasFolds}
-          foldsExpanded={foldSignal.open}
+          foldsExpanded={foldSignal.gen > 0 && foldSignal.open}
           onToggleFolds={onToggleFolds}
           onStop={onStop}
         />
@@ -569,14 +572,24 @@ export function Conversation({
   const pinned = useRef(true);
   const last = session.turns[session.turns.length - 1];
   const isRunning = last?.status === 'running';
-  const [foldSignal, setFoldSignal] = useState<FoldSignal>({ gen: 0, open: false });
+  const [foldSignal, setFoldSignal] = useState<FoldSignal>({
+    gen: 0,
+    open: false,
+    sessionId: session.id,
+  });
 
   const toggleAllFolds = useCallback(() => {
-    setFoldSignal((prev) => ({ gen: prev.gen + 1, open: !prev.open }));
-  }, []);
+    setFoldSignal((prev) => ({
+      gen: prev.gen + 1,
+      open: prev.sessionId === session.id ? !prev.open : true,
+      sessionId: session.id,
+    }));
+  }, [session.id]);
 
   useEffect(() => {
-    setFoldSignal({ gen: 0, open: false });
+    setFoldSignal((prev) =>
+      prev.sessionId === session.id ? prev : { gen: prev.gen, open: false, sessionId: session.id },
+    );
   }, [session.id]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+O toggles all folds; Esc stops running turn when outside composer & IME.
@@ -634,7 +647,7 @@ export function Conversation({
       <div className="conversation-column">
         {session.turns.map((turn, i) => (
           <TurnView
-            key={i}
+            key={`${session.id}-${i}`}
             turn={turn}
             onSignIn={onSignIn}
             onAnswer={onAnswer}

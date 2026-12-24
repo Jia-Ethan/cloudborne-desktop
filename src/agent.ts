@@ -122,6 +122,8 @@ export interface Turn {
   started_at?: number;
   /** Real-time stage & stream telemetry for the active spinner bar (transient). */
   activity?: TurnActivity;
+  /** True when this turn failed locally before backend persistence (`begin_turn`). */
+  local_only?: boolean;
 }
 
 export interface Session {

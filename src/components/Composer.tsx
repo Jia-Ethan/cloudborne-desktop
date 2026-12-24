@@ -157,14 +157,18 @@ export function Composer({
 
   const recallSteer = async (steerId?: string) => {
     if (!targetSessionId) return;
+    const maxImages = Math.max(0, MAX_IMAGES - images.length);
     const item = steerId
-      ? await agent.cancelSteer(targetSessionId, steerId)
-      : await agent.recallLastSteer(targetSessionId);
-    if (!item) return;
-    updateDraft((cur) => ({
-      text: cur.text.trim() ? `${item.prompt}\n${cur.text}` : item.prompt,
-      images: [...item.images, ...cur.images].slice(0, MAX_IMAGES),
-    }));
+      ? await agent.cancelSteer(targetSessionId, steerId, { maxImages })
+      : await agent.recallLastSteer(targetSessionId, { maxImages });
+    if (!item || item === 'capacity_exceeded') return;
+    updateDraft((cur) => {
+      if (cur.images.length + item.images.length > MAX_IMAGES) return cur;
+      return {
+        text: cur.text.trim() ? `${item.prompt}\n${cur.text}` : item.prompt,
+        images: [...item.images, ...cur.images],
+      };
+    });
     textareaRef.current?.focus();
   };
 
@@ -264,7 +268,7 @@ export function Composer({
           }
         }}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229) return;
           if (e.key === 'ArrowUp' && draft === '' && images.length === 0 && queued.length > 0) {
             e.preventDefault();
             void recallSteer();
@@ -317,6 +321,7 @@ export function Composer({
             className="model-trigger"
             aria-haspopup="menu"
             aria-expanded={harnessMenu}
+            disabled={running}
             onClick={() => setHarnessMenu((v) => !v)}
           >
             <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />

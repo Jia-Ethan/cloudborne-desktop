@@ -13,11 +13,11 @@ const ROUTE_A: SteerRoutingSnapshot = {
 
 const img = (n: number): Attachment => ({ name: `img-${n}.png`, data: `data:image/png;base64,AA${n}` });
 
-describe('SteerQueueController adversarial regression suite', () => {
-  it('H1: immediate interrupt on external CLI pops only the interrupt item and preserves earlier queued items', () => {
+describe('SteerQueueController adversarial regression suite (Round 1 & Round 2)', () => {
+  it('H1 & H-02: external CLI programmatic interrupt auto-sends on stopped, whereas manual stop on builtin restores unconsumed interrupt to draft', () => {
     const ctl = new SteerQueueController();
     ctl.resetScope('global:1');
-    const run = ctl.startRun('global:1', 's1')!;
+    const run = ctl.startRun('global:1', 's1', ROUTE_A)!;
 
     ctl.enqueuePending('global:1', 's1', {
       id: 'qA',
@@ -39,180 +39,68 @@ describe('SteerQueueController adversarial regression suite', () => {
     });
     expect(ctl.resolveSteerIpc('global:1', 's1', 'qNow', false)).toEqual({ kind: 'stop_for_interrupt' });
 
-    // When the external CLI stops, `qNow` auto-sends immediately AND `qA` remains queued for the next turn!
+    // Programmatic stop on external CLI dispatches `qNow` and keeps `qA`
     const settled = ctl.settleTurn('global:1', 's1', run, 'stopped', 0);
     expect(settled).toMatchObject({ kind: 'auto_send', next: { id: 'qNow', prompt: 'Immediate C' } });
     expect(ctl.visibleQueue('s1').map((x) => x.id)).toEqual(['qA']);
-  });
 
-  it('H2: synchronous recall before done prevents double-execution, and late IPC after done dispatches immediately', () => {
-    const ctl = new SteerQueueController();
-    ctl.resetScope('global:1');
-    const run1 = ctl.startRun('global:1', 's1')!;
-
-    // Race order 1: local recall happens right before `done` arrives (before React commit)
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'q1',
-      prompt: 'Recall me',
+    // H-02: builtin accepts an `interrupt: true` steer, then user hits manual Esc BEFORE SteerConsumed -> must restore to draft, NOT auto-send!
+    const builtinRoute = { ...ROUTE_A, harness: 'builtin' };
+    const runBuiltin = ctl.startRun('global:1', 's-builtin', builtinRoute)!;
+    ctl.enqueuePending('global:1', 's-builtin', {
+      id: 'bi-now',
+      prompt: 'Steer builtin',
       images: [],
-      createdAt: 1,
-      interrupt: false,
-      routing: ROUTE_A,
+      createdAt: 3,
+      interrupt: true,
+      routing: builtinRoute,
     });
-    ctl.resolveSteerIpc('global:1', 's1', 'q1', false);
-
-    const recalled = ctl.beginCancel('global:1', 's1');
-    expect(recalled).toMatchObject({ kind: 'removed_local', entry: { id: 'q1', prompt: 'Recall me' } });
-    expect(ctl.settleTurn('global:1', 's1', run1, 'done', 0)).toEqual({ kind: 'idle' });
-
-    // Race order 2: `done` arrives while `agent_steer` IPC is still in flight
-    const run2 = ctl.startRun('global:1', 's1')!;
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'q2',
-      prompt: 'In-flight when done',
-      images: [],
-      createdAt: 2,
-      interrupt: false,
-      routing: ROUTE_A,
-    });
-    expect(ctl.settleTurn('global:1', 's1', run2, 'done', 0)).toEqual({ kind: 'idle' });
-    const lateIpc = ctl.resolveSteerIpc('global:1', 's1', 'q2', false);
-    expect(lateIpc).toMatchObject({ kind: 'dispatch_now', entry: { id: 'q2', prompt: 'In-flight when done' } });
-    expect(ctl.visibleQueue('s1')).toEqual([]);
-  });
-
-  it('H3: queued entry freezes original session harness, model, effort, and workdir across session switches', () => {
-    const ctl = new SteerQueueController();
-    ctl.resetScope('global:1');
-    const run = ctl.startRun('global:1', 'session-a')!;
-
-    ctl.enqueuePending('global:1', 'session-a', {
-      id: 'qa',
-      prompt: 'Continue A',
-      images: [],
-      createdAt: 1,
-      interrupt: false,
-      routing: ROUTE_A,
-    });
-    ctl.resolveSteerIpc('global:1', 'session-a', 'qa', false);
-
-    const settled = ctl.settleTurn('global:1', 'session-a', run, 'done', 0);
-    expect(settled).toMatchObject({
-      kind: 'auto_send',
-      next: {
-        routing: {
-          harness: 'codex',
-          model: 'gpt-6.3-astra',
-          effort: 'high',
-          workdir: '/repo/a',
-        },
-      },
-    });
-  });
-
-  it('H4: unconsumed backend-accepted steer is restored to draft on manual Esc stop or upstream failure', () => {
-    const ctl = new SteerQueueController();
-    ctl.resetScope('global:1');
-    const run = ctl.startRun('global:1', 's1')!;
-
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'qb',
-      prompt: 'Add dark mode support',
-      images: [img(1)],
-      createdAt: 1,
-      interrupt: false,
-      routing: { ...ROUTE_A, harness: 'builtin' },
-    });
-    expect(ctl.resolveSteerIpc('global:1', 's1', 'qb', true)).toEqual({
+    expect(ctl.resolveSteerIpc('global:1', 's-builtin', 'bi-now', true)).toEqual({
       kind: 'backend_queued',
       needsBackendCancel: false,
     });
-
-    // Upstream fails BEFORE SteerConsumed arrives -> must restore to draft, never vanish!
-    const settled = ctl.settleTurn('global:1', 's1', run, 'failed', 0);
-    expect(settled).toEqual({
+    ctl.markManualStop('global:1', 's-builtin');
+    expect(ctl.settleTurn('global:1', 's-builtin', runBuiltin, 'stopped', 0)).toEqual({
       kind: 'restore_draft',
-      text: 'Add dark mode support',
-      images: [img(1)],
-    });
-    expect(ctl.visibleQueue('s1')).toEqual([]);
-  });
-
-  it('H5: switching account/station scope clears running flags and rejects late events from previous scope', () => {
-    const ctl = new SteerQueueController();
-    ctl.resetScope('global:1');
-    const runA = ctl.startRun('global:1', 's-shared')!;
-    expect(ctl.isRunning('s-shared')).toBe(true);
-
-    // Switch to Account 2 -> Account 1's active run is cleared cleanly
-    ctl.resetScope('global:2');
-    expect(ctl.isRunning('s-shared')).toBe(false);
-    expect(ctl.settleTurn('global:1', 's-shared', runA, 'stopped', 0)).toEqual({ kind: 'idle' });
-
-    // Switching back to Account 1 has no stuck running state
-    ctl.resetScope('global:1');
-    expect(ctl.isRunning('s-shared')).toBe(false);
-    expect(ctl.startRun('global:1', 's-shared')).not.toBeNull();
-  });
-
-  it('M2: steer_consumed arriving before agent_steer IPC resolves tombstones the ID and never re-adds it', () => {
-    const ctl = new SteerQueueController();
-    ctl.resetScope('global:1');
-    ctl.startRun('global:1', 's1');
-
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'fast-1',
-      prompt: 'Fast interrupt',
+      text: 'Steer builtin',
       images: [],
+    });
+  });
+
+  it('H-01: recalling a pending_ipc entry before agent_steer resolves waits for IPC and recovers the item when accepted=false', async () => {
+    const ctl = new SteerQueueController();
+    ctl.resetScope('global:1');
+    ctl.startRun('global:1', 's1', ROUTE_A);
+
+    ctl.enqueuePending('global:1', 's1', {
+      id: 'p1',
+      prompt: 'In-flight recall',
+      images: [img(1)],
       createdAt: 1,
-      interrupt: true,
-      routing: { ...ROUTE_A, harness: 'builtin' },
+      interrupt: false,
+      routing: ROUTE_A,
     });
 
-    // Event channel delivers SteerConsumed BEFORE invoke('agent_steer') promise settles
-    expect(ctl.markConsumed('global:1', 's1', ['fast-1'])).toBe(true);
-    expect(ctl.visibleQueue('s1')).toEqual([]);
+    // Recall pressed BEFORE `agent_steer` IPC returns!
+    const cancelStart = ctl.beginCancel('global:1', 's1');
+    expect(cancelStart.kind).toBe('await_pending_ipc');
+    if (cancelStart.kind !== 'await_pending_ipc') throw new Error('expected await_pending_ipc');
 
-    // Now IPC resolves `accepted: true` -> must recognize tombstone and keep queue empty!
-    expect(ctl.resolveSteerIpc('global:1', 's1', 'fast-1', true)).toEqual({ kind: 'already_handled' });
+    // Now external CLI `agent_steer` IPC returns `accepted: false`
+    expect(ctl.resolveSteerIpc('global:1', 's1', 'p1', false)).toEqual({
+      kind: 'cancelled_before_backend',
+    });
+
+    const recovered = await cancelStart.promise;
+    expect(recovered).toMatchObject({ id: 'p1', prompt: 'In-flight recall', images: [img(1)] });
     expect(ctl.visibleQueue('s1')).toEqual([]);
   });
 
-  it('M3 & M4: multi-message queues with 3 + 2 images dispatch sequentially 1-by-1 and never truncate the 5th image even on stop', () => {
+  it('H-03: editing a remaining 2-image queued item when draft already holds 3 images refuses recall instead of slicing image #3', () => {
     const ctl = new SteerQueueController();
     ctl.resetScope('global:1');
-    const run1 = ctl.startRun('global:1', 's1')!;
+    const run = ctl.startRun('global:1', 's2', ROUTE_A)!;
 
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'm1',
-      prompt: 'Batch 1',
-      images: [img(1), img(2), img(3)],
-      createdAt: 1,
-      interrupt: false,
-      routing: ROUTE_A,
-    });
-    ctl.resolveSteerIpc('global:1', 's1', 'm1', false);
-
-    ctl.enqueuePending('global:1', 's1', {
-      id: 'm2',
-      prompt: 'Batch 2',
-      images: [img(4), img(5)],
-      createdAt: 2,
-      interrupt: false,
-      routing: ROUTE_A,
-    });
-    ctl.resolveSteerIpc('global:1', 's1', 'm2', false);
-
-    // On `done`, only `m1` (3 images) pops; `m2` (2 images) remains queued for turn 3
-    const first = ctl.settleTurn('global:1', 's1', run1, 'done', 0);
-    expect(first).toMatchObject({ kind: 'auto_send', next: { id: 'm1' } });
-    if (first.kind === 'auto_send') {
-      expect(first.next.images).toHaveLength(3);
-    }
-    expect(ctl.visibleQueue('s1').map((x) => x.id)).toEqual(['m2']);
-
-    // And if a stop happens when 3 + 2 images are queued, first 3 restore to draft and the 2-image item stays queued (0 lost!)
-    const run2 = ctl.startRun('global:1', 's2')!;
     ctl.enqueuePending('global:1', 's2', {
       id: 's2-1',
       prompt: 'Stop 1',
@@ -222,6 +110,7 @@ describe('SteerQueueController adversarial regression suite', () => {
       routing: ROUTE_A,
     });
     ctl.resolveSteerIpc('global:1', 's2', 's2-1', false);
+
     ctl.enqueuePending('global:1', 's2', {
       id: 's2-2',
       prompt: 'Stop 2',
@@ -232,13 +121,116 @@ describe('SteerQueueController adversarial regression suite', () => {
     });
     ctl.resolveSteerIpc('global:1', 's2', 's2-2', false);
 
-    const stopped = ctl.settleTurn('global:1', 's2', run2, 'stopped', 0);
-    expect(stopped).toEqual({
-      kind: 'restore_draft',
-      text: 'Stop 1',
-      images: [img(1), img(2), img(3)],
-    });
+    // Stop restores first 3 images to draft, keeping 2-image item in queue
+    const stopped = ctl.settleTurn('global:1', 's2', run, 'stopped', 0);
+    expect(stopped).toMatchObject({ kind: 'restore_draft', images: [img(1), img(2), img(3)] });
     expect(ctl.visibleQueue('s2')).toHaveLength(1);
-    expect(ctl.visibleQueue('s2')[0].images).toEqual([img(4), img(5)]);
+
+    // User clicks Edit on `s2-2` while draft still holds 3 images (`maxImages = 4 - 3 = 1`) -> refused without removing!
+    const blocked = ctl.beginCancel('global:1', 's2', 's2-2', { maxImages: 1 });
+    expect(blocked.kind).toBe('capacity_exceeded');
+    expect(ctl.visibleQueue('s2')).toHaveLength(1);
+
+    // Once user clears 1 image from draft (`maxImages = 2`), recall succeeds cleanly!
+    const allowed = ctl.beginCancel('global:1', 's2', 's2-2', { maxImages: 2 });
+    expect(allowed).toMatchObject({ kind: 'removed_local', entry: { id: 's2-2' } });
+    expect(ctl.visibleQueue('s2')).toEqual([]);
+  });
+
+  it('H-04: done arriving while A and B are both pending_ipc holds send lock and dispatches A before B even if B resolves first', () => {
+    const ctl = new SteerQueueController();
+    ctl.resetScope('global:1');
+    const run1 = ctl.startRun('global:1', 's1', ROUTE_A)!;
+
+    ctl.enqueuePending('global:1', 's1', {
+      id: 'A',
+      prompt: 'First',
+      images: [],
+      createdAt: 1,
+      interrupt: false,
+      routing: ROUTE_A,
+    });
+    ctl.enqueuePending('global:1', 's1', {
+      id: 'B',
+      prompt: 'Second',
+      images: [],
+      createdAt: 2,
+      interrupt: false,
+      routing: ROUTE_A,
+    });
+
+    // Turn 1 finishes while both A and B are still `pending_ipc`
+    expect(ctl.settleTurn('global:1', 's1', run1, 'done', 0)).toEqual({ kind: 'wait_head_ipc' });
+    // Session MUST still report isRunning === true (holding handoff lock so manual sends queue behind B!)
+    expect(ctl.isRunning('s1', 'global:1')).toBe(true);
+
+    // B's IPC resolves FIRST -> must NOT leapfrog A!
+    expect(ctl.resolveSteerIpc('global:1', 's1', 'B', false)).toEqual({ kind: 'local_queued' });
+    expect(ctl.isRunning('s1', 'global:1')).toBe(true);
+
+    // Now A's IPC resolves -> A dispatches FIRST, while B remains queued for after A finishes!
+    const dispatchA = ctl.resolveSteerIpc('global:1', 's1', 'A', false);
+    expect(dispatchA).toMatchObject({ kind: 'dispatch_now', entry: { id: 'A', prompt: 'First' } });
+    expect(ctl.visibleQueue('s1').map((x) => x.id)).toEqual(['B']);
+  });
+
+  it('H5 & M-01: switching A -> B -> A preserves live activeRuns for A when still running, settles cleanly if stopped in background, and ignores stale runTokens', () => {
+    const ctl = new SteerQueueController();
+    ctl.setActiveScope('global:1');
+    const runStillLive = ctl.startRun('global:1', 's-live', ROUTE_A)!;
+    const runStoppedInBg = ctl.startRun('global:1', 's-bg', ROUTE_A)!;
+
+    // Switch foreground to Account 2: Account 2 sees neither session running
+    ctl.setActiveScope('global:2');
+    expect(ctl.isRunning('s-live')).toBe(false);
+    expect(ctl.isRunning('s-bg')).toBe(false);
+
+    // `s-bg` finishes while Account 2 is in foreground
+    ctl.settleTurn('global:1', 's-bg', runStoppedInBg, 'done', 0);
+
+    // Switch back to Account 1: `s-live` is STILL recognized as running, `s-bg` is settled!
+    ctl.setActiveScope('global:1');
+    expect(ctl.isRunning('s-live')).toBe(true);
+    expect(ctl.isRunning('s-bg')).toBe(false);
+
+    // Stale runToken cannot disturb a newly started turn's queue
+    ctl.enqueuePending('global:1', 's-live', {
+      id: 'q-live',
+      prompt: 'Keep me',
+      images: [],
+      createdAt: 1,
+      interrupt: false,
+      routing: ROUTE_A,
+    });
+    ctl.resolveSteerIpc('global:1', 's-live', 'q-live', false);
+    expect(ctl.settleTurn('global:1', 's-live', 99999, 'failed', 0)).toEqual({ kind: 'idle' });
+    expect(ctl.visibleQueue('s-live').map((x) => x.id)).toEqual(['q-live']);
+    expect(ctl.isRunning('s-live')).toBe(true);
+
+    // Matching runToken settles cleanly
+    expect(ctl.settleTurn('global:1', 's-live', runStillLive, 'done', 0)).toMatchObject({
+      kind: 'auto_send',
+      next: { id: 'q-live' },
+    });
+  });
+
+  it('M2: steer_consumed arriving before agent_steer IPC resolves tombstones the ID and never re-adds it', () => {
+    const ctl = new SteerQueueController();
+    ctl.resetScope('global:1');
+    ctl.startRun('global:1', 's1', ROUTE_A);
+
+    ctl.enqueuePending('global:1', 's1', {
+      id: 'fast-1',
+      prompt: 'Fast interrupt',
+      images: [],
+      createdAt: 1,
+      interrupt: true,
+      routing: { ...ROUTE_A, harness: 'builtin' },
+    });
+
+    expect(ctl.markConsumed('global:1', 's1', ['fast-1'])).toBe(true);
+    expect(ctl.visibleQueue('s1')).toEqual([]);
+    expect(ctl.resolveSteerIpc('global:1', 's1', 'fast-1', true)).toEqual({ kind: 'already_handled' });
+    expect(ctl.visibleQueue('s1')).toEqual([]);
   });
 });

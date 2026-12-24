@@ -171,6 +171,63 @@ describe('session routing & refresh guards', () => {
     expect(merged.turns[1]).toEqual(failedTurn);
   });
 
+  it('H-05: preserves live in-memory question items during newer active turn and never duplicates turns after local_only failure', () => {
+    const liveAsk: AgentItem = {
+      id: 'q-live',
+      type: 'question',
+      request: 'req-live',
+      questions: [{ id: 'pick', header: '确认', question: '继续吗？' }],
+      status: 'pending',
+    };
+    const localWithLiveTurn: Session = {
+      id: 's1',
+      title: 'Live',
+      updated_at: 30,
+      turns: [
+        { prompt: 't1', images: [], items: [], status: 'done' },
+        { prompt: 't2', images: [], items: [liveAsk], status: 'running' },
+      ],
+    };
+    const diskWithEmptyRunningTurn: Session = {
+      id: 's1',
+      title: 'Live',
+      updated_at: 29,
+      worktree_branch: 'cb/wt-1',
+      turns: [
+        { prompt: 't1', images: [], items: [], status: 'done' },
+        { prompt: 't2', images: [], items: [], status: 'running' },
+      ],
+    };
+    const preserved = mergeRefreshedSession(localWithLiveTurn, diskWithEmptyRunningTurn, {
+      preserveLiveTurns: true,
+    });
+    expect(preserved.worktree_branch).toBe('cb/wt-1');
+    expect(preserved.turns[1].items).toEqual([liveAsk]);
+
+    // Scenario B: local had a `local_only` pre-persistence failure followed by a succeeded retry on disk
+    const localAfterRetry: Session = {
+      id: 's2',
+      title: 'Retry',
+      updated_at: 40,
+      turns: [
+        { prompt: 't1', images: [], items: [], status: 'done' },
+        { prompt: 't2-fail', images: [], items: [], status: 'failed', local_only: true },
+        { prompt: 't3-ok', images: [], items: [], status: 'done' },
+      ],
+    };
+    const diskAfterRetry: Session = {
+      id: 's2',
+      title: 'Retry',
+      updated_at: 40,
+      turns: [
+        { prompt: 't1', images: [], items: [], status: 'done' },
+        { prompt: 't3-ok', images: [], items: [], status: 'done' },
+      ],
+    };
+    const deduped = mergeRefreshedSession(localAfterRetry, diskAfterRetry);
+    expect(deduped.turns.map((t) => t.prompt)).toEqual(['t1', 't3-ok']);
+  });
+
   it('normalizes Windows backslash relative paths in Inspector file tree helpers', () => {
     expect(normalizeRelPath('src\\components\\App.tsx')).toBe('src/components/App.tsx');
     expect(parentRelDir('src\\components\\nested')).toBe('src/components');
