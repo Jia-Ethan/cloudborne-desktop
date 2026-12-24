@@ -467,14 +467,15 @@ export class SteerQueueController {
     st.programmaticStops.delete(sessionId);
     st.autoHandoffAllowed.delete(sessionId);
 
-    const list = st.queues.get(sessionId);
-    if (!list) return { kind: 'idle' };
-
     const keepQueued = opts?.keepQueued ?? this.isBackgroundScope(scope);
     const canHandoff = !keepQueued && !manual && endKind !== 'failed' && (endKind === 'done' || progStop?.runToken === runToken);
     if (!canHandoff) {
       st.disallowedPromoteTokens.add(runToken);
     }
+
+    const list = st.queues.get(sessionId);
+    if (!list) return { kind: 'idle' };
+
     const waitForIpc = canHandoff && endKind === 'done';
     // All consumed IDs have already left via the ordered event channel. Hand each
     // remaining cancellation to its sole waiter before considering draft or FIFO recovery.

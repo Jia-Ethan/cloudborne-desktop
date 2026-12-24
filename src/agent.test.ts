@@ -556,6 +556,31 @@ describe('useAgent IPC ordering', () => {
     },
   );
 
+  it('H-01/H-02: promoteSteerToInterrupt blocks auto-send even when cancelSteer=true empties queue right before turn fails', async () => {
+    const { send } = await mount();
+    const cancelReply = deferred<boolean>();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: true });
+    vi.spyOn(agentApi, 'cancelSteer').mockReturnValue(cancelReply.promise);
+
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    await act(async () => { await agent.steer('sole-item', []); });
+    const [queued] = agent.getQueuedSteers(id);
+
+    await act(async () => {
+      const promoting = agent.promoteSteerToInterrupt(id, queued.id);
+      // Backend removes the sole item (queue becomes empty), then turn fails before promote's microtask resumes!
+      cancelReply.resolve(true);
+      send.mock.calls[0][1]({ type: 'failed', kind: 'network', message: 'boom' });
+      await promoting;
+    });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(agent.isRunning(id)).toBe(false);
+    expect(agent.draft).toEqual({ text: 'sole-item', images: [] });
+    expect(agent.getQueuedSteers(id)).toEqual([]);
+  });
+
   it('H-05: multi-item capacity rollback restores non-head entry to its original FIFO position', async () => {
     const { send } = await mount();
     const cancelReply = deferred<boolean>();
