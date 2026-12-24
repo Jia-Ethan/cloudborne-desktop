@@ -1023,7 +1023,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const requestBackendCancel = useCallback(
     async (scope: string | number | null, sessionId: string, steerId: string) => {
-      const removed = await agentApi.cancelSteer(sessionId, steerId).catch(() => false);
+      const removed = accountKeyRef.current === scope
+        ? await agentApi.cancelSteer(sessionId, steerId).catch(() => false)
+        : false;
       queueCtl.current!.completeBackendCancel(scope, sessionId, steerId, removed);
     },
     [],
@@ -1100,12 +1102,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         accepted = false;
       }
 
-      const resolved = queueCtl.current!.resolveSteerIpc(scope, target, steerId, accepted);
+      const resolved = queueCtl.current!.resolveSteerIpc(scope, target, steerId, accepted, accountKeyRef.current !== scope);
       syncQueueState();
 
       if (resolved.kind === 'backend_queued' && resolved.needsBackendCancel) {
         void requestBackendCancel(scope, target, steerId);
-      } else if (resolved.kind === 'stop_for_interrupt' && accountKeyRef.current === scope) {
+      } else if (resolved.kind === 'stop_for_interrupt') {
         agentApi.stop(target).catch(() => {});
       } else if (resolved.kind === 'dispatch_now') {
         dispatchAutoFollowUp(target, scope, resolved.entry);

@@ -78,18 +78,22 @@ function scopeKeyOf(scope: string | number | null | undefined): string {
  * live background turn tracking (`A -> B -> A`) without leaking across accounts.
  */
 export class SteerQueueController {
-  private currentScopeKey = scopeKeyOf(null);
+  private currentScopeKey?: string;
   private runSeq = 0;
   private scopes = new Map<string, ScopeQueueState>();
 
   private stateFor(scope?: string | number | null): ScopeQueueState {
-    const key = scope === undefined ? this.currentScopeKey : scopeKeyOf(scope);
+    const key = scope === undefined ? this.currentScopeKey ?? scopeKeyOf(null) : scopeKeyOf(scope);
     let st = this.scopes.get(key);
     if (!st) {
       st = createScopeState();
       this.scopes.set(key, st);
     }
     return st;
+  }
+
+  private isBackgroundScope(scope: string | number | null): boolean {
+    return this.currentScopeKey !== undefined && this.currentScopeKey !== scopeKeyOf(scope);
   }
 
   /** Switches the active foreground `<station>:<userId>` scope without destroying background scopes' live run tokens. */
@@ -290,6 +294,7 @@ export class SteerQueueController {
     sessionId: string,
     steerId: string,
     accepted: boolean,
+    isBackgroundScope = this.isBackgroundScope(scope),
   ): ResolveSteerOutcome {
     const st = this.stateFor(scope);
     const entry = st.queues.get(sessionId)?.find((e) => e.id === steerId);
@@ -308,6 +313,11 @@ export class SteerQueueController {
     if (cancelling) {
       this.removeById(st, sessionId, steerId);
       this.resolveCancel(entry, entry);
+    }
+    // The foreground account owns the stop IPC. Never record a stop that it cannot issue.
+    if (isBackgroundScope) {
+      if (st.autoHandoffAllowed.get(sessionId) === token) st.autoHandoffAllowed.delete(sessionId);
+      return cancelling ? { kind: 'cancelled_before_backend' } : { kind: 'local_queued' };
     }
     const head = this.tryPopHandoffHead(st, sessionId, token);
     if (head) return { kind: 'dispatch_now', entry: head };
@@ -415,7 +425,8 @@ export class SteerQueueController {
     const list = st.queues.get(sessionId);
     if (!list) return { kind: 'idle' };
 
-    const canHandoff = !opts?.keepQueued && !manual && endKind !== 'failed';
+    const keepQueued = opts?.keepQueued ?? this.isBackgroundScope(scope);
+    const canHandoff = !keepQueued && !manual && endKind !== 'failed';
     const waitForIpc = canHandoff && endKind === 'done';
     // All consumed IDs have already left via the ordered event channel. Hand each
     // remaining cancellation to its sole waiter before considering draft or FIFO recovery.
@@ -434,7 +445,7 @@ export class SteerQueueController {
       return { kind: 'idle' };
     }
     st.queues.set(sessionId, remaining);
-    if (opts?.keepQueued) return { kind: 'idle' };
+    if (keepQueued) return { kind: 'idle' };
 
     if (canHandoff && progStop?.runToken === runToken) {
       const next = this.removeById(st, sessionId, progStop.steerId);

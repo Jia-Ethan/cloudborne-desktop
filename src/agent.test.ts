@@ -486,6 +486,28 @@ describe('useAgent IPC ordering', () => {
     expect(agent.getQueuedSteers(id)).toEqual([]);
   });
 
+  it('H-01/H-04: an interrupt reply in B cannot authorize a stopped handoff after returning to A', async () => {
+    const { send, render } = await mount();
+    const pending = deferred<{ accepted: boolean }>();
+    vi.spyOn(agentApi, 'steer').mockReturnValue(pending.promise);
+    const stop = vi.spyOn(agentApi, 'stop').mockResolvedValue();
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    let steering!: Promise<boolean>;
+    act(() => { steering = agent.steer('save me', [], { interrupt: true }); });
+    await render('global:2');
+    await act(async () => {
+      pending.resolve({ accepted: false });
+      await steering;
+    });
+    expect(stop).not.toHaveBeenCalled();
+    await render('global:1');
+    await act(async () => send.mock.calls[0][1]({ type: 'stopped' }));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(agent.getDraftFor(id)).toEqual({ text: 'save me', images: [] });
+    expect(agent.getQueuedSteers(id)).toEqual([]);
+  });
+
   it('H-04: finish in B keeps A’s pending follow-up visible on return without sending in B', async () => {
     const { send, render } = await mount();
     vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: false });
