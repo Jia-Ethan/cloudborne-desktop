@@ -1565,6 +1565,27 @@ pub async fn agent_send(
 }
 
 #[tauri::command]
+pub async fn agent_steer(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    options: agent::SteerOptions,
+) -> Result<agent::SteerResult> {
+    let s = &*s.current().await;
+    agent::steer(&runs, agent_owner(s).await?, options)
+}
+
+#[tauri::command]
+pub async fn agent_cancel_steer(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    session: String,
+    steer_id: String,
+) -> Result<bool> {
+    let s = &*s.current().await;
+    Ok(agent::cancel_steer(&runs, agent_owner(s).await?, session, &steer_id))
+}
+
+#[tauri::command]
 pub async fn agent_stop(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
     let s = &*s.current().await;
     agent::stop(&runs, agent_owner(s).await?, id).await;

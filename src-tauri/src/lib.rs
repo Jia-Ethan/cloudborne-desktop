@@ -160,6 +160,8 @@ pub fn run() {
             commands::agent_update_session,
             commands::agent_delete_session,
             commands::agent_send,
+            commands::agent_steer,
+            commands::agent_cancel_steer,
             commands::agent_stop,
             commands::agent_answer,
         ])

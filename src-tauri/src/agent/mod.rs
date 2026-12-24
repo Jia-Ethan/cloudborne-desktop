@@ -22,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 use crate::error::{Error, Result};
 use crate::lang::tr;
@@ -84,6 +84,26 @@ struct RunningTurn {
     deleted: Option<oneshot::Sender<Option<(String, String)>>>,
     stop: Option<oneshot::Sender<()>>,
     answers: mpsc::UnboundedSender<appserver::Answer>,
+    builtin_active: bool,
+    steers: Vec<SteerOptions>,
+    interrupt: Arc<Notify>,
+}
+
+impl RunningTurn {
+    fn accepts_steers(&self) -> bool {
+        self.builtin_active && self.stop.is_some()
+    }
+
+    fn close_builtin(&mut self) {
+        self.builtin_active = false;
+        self.steers.clear();
+    }
+}
+
+enum Drain {
+    Interrupt,
+    AfterTools,
+    Finish,
 }
 
 /// Guard task approvals and turn lifecycle with the same lock so a late
@@ -129,6 +149,43 @@ struct Reservation {
 }
 
 impl Reservation {
+    fn begin_builtin(&self) {
+        if let Some(turn) = self.runs.state().turns.get_mut(&self.key) {
+            turn.builtin_active = turn.stop.is_some();
+        }
+    }
+
+    fn end_builtin(&self) {
+        if let Some(turn) = self.runs.state().turns.get_mut(&self.key) {
+            turn.close_builtin();
+        }
+    }
+
+    fn drain(&self, when: Drain) -> Vec<SteerOptions> {
+        let mut state = self.runs.state();
+        let turn = state.turns.get_mut(&self.key).expect("reserved turn");
+        match when {
+            Drain::Interrupt if !turn.steers.iter().any(|s| s.interrupt) => return vec![],
+            // Checking for the last steer and closing intake must be atomic.
+            Drain::Finish if turn.steers.is_empty() => turn.builtin_active = false,
+            _ => (),
+        }
+        std::mem::take(&mut turn.steers)
+    }
+
+    async fn interrupted(&self) -> Vec<SteerOptions> {
+        let wake = self.runs.state().turns[&self.key].interrupt.clone();
+        loop {
+            // A notification may belong to a recalled or already consumed
+            // steer. Only a successful drain can cancel the current operation.
+            let steers = self.drain(Drain::Interrupt);
+            if !steers.is_empty() {
+                return steers;
+            }
+            wake.notified().await;
+        }
+    }
+
     fn exec_allowed(&self) -> bool {
         self.runs.state().exec_approvals.contains(&self.key)
     }
@@ -164,7 +221,10 @@ pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Regis
         if state.turns.contains_key(&key) {
             return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
         }
-        state.turns.insert(key.clone(), RunningTurn { deleted: None, stop: Some(stop_tx), answers: answer_tx });
+        state.turns.insert(key.clone(), RunningTurn {
+            deleted: None, stop: Some(stop_tx), answers: answer_tx,
+            builtin_active: false, steers: vec![], interrupt: Arc::new(Notify::new()),
+        });
     }
     Ok(Registered { reservation: Reservation { runs, key }, stop, answers })
 }
@@ -659,9 +719,43 @@ pub fn title_of(prompt: &str) -> String {
 }
 
 fn signal_stop(turn: Option<&mut RunningTurn>) {
-    if let Some(tx) = turn.and_then(|turn| turn.stop.take()) {
-        let _ = tx.send(());
+    if let Some(turn) = turn {
+        turn.close_builtin();
+        if let Some(tx) = turn.stop.take() {
+            let _ = tx.send(());
+        }
     }
+}
+
+pub fn steer(runs: &Runs, owner: store::Owner, options: SteerOptions) -> Result<SteerResult> {
+    if options.prompt.trim().is_empty() && options.images.is_empty() {
+        return Err(Error::Other(tr("请输入消息或添加图片", "Enter a message or attach an image").into()));
+    }
+    for image in &options.images {
+        image.image_parts()?;
+    }
+    let mut state = runs.state();
+    let Some(turn) = state.turns.get_mut(&(owner, options.session.clone())).filter(|t| t.accepts_steers()) else {
+        return Ok(SteerResult { accepted: false });
+    };
+    let interrupt = options.interrupt;
+    turn.steers.push(options);
+    if interrupt {
+        turn.interrupt.notify_one();
+    }
+    Ok(SteerResult { accepted: true })
+}
+
+pub fn cancel_steer(runs: &Runs, owner: store::Owner, session: String, steer_id: &str) -> bool {
+    let mut state = runs.state();
+    let Some(turn) = state.turns.get_mut(&(owner, session)).filter(|t| t.accepts_steers()) else {
+        return false;
+    };
+    let Some(index) = turn.steers.iter().position(|s| s.id == steer_id) else {
+        return false;
+    };
+    turn.steers.remove(index);
+    true
 }
 
 pub async fn stop(runs: &Runs, owner: store::Owner, id: String) {
@@ -742,6 +836,75 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn steer_and_recall_require_a_live_builtin_in_the_same_account_and_origin() {
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+        let id = "project";
+        let mut active = reserve(runs.clone(), &owner, id).unwrap();
+        let mut options: SteerOptions = serde_json::from_value(serde_json::json!({
+            "session":id,"id":"update","prompt":"edit"
+        })).unwrap();
+        let enqueue = |owner: &store::Owner, options: &SteerOptions| {
+            steer(&runs, owner.clone(), options.clone()).unwrap().accepted
+        };
+        let recall = |owner: &store::Owner| cancel_steer(&runs, owner.clone(), id.into(), "update");
+        assert!(!enqueue(&owner, &options)); // preparing or external driver
+        active.reservation.begin_builtin();
+        assert!(enqueue(&owner, &options));
+        for other in [
+            store::Owner { account_id: 2, ..owner.clone() },
+            store::Owner { origin: "https://other.example".into(), ..owner.clone() },
+        ] {
+            assert!(!enqueue(&other, &options));
+            assert!(!recall(&other));
+            let other_turn = reserve(runs.clone(), &other, id).unwrap();
+            other_turn.reservation.begin_builtin();
+            assert!(!recall(&other));
+            assert!(enqueue(&other, &options));
+            runs.clear_owner(&other);
+            assert!(runs.state().turns[&other_turn.reservation.key].steers.is_empty());
+            assert!(!recall(&other));
+        }
+        assert!(recall(&owner));
+        assert!(!recall(&owner));
+        options.prompt = "  ".into();
+        assert!(steer(&runs, owner.clone(), options.clone()).is_err());
+        options.images.push(Attachment { data: "data:image/png;base64,!".into() });
+        assert!(steer(&runs, owner.clone(), options.clone()).is_err());
+        options.images[0].data = "data:image/png;base64,SGk=".into();
+        assert!(enqueue(&owner, &options));
+        stop(&runs, owner.clone(), id.into()).await;
+        assert!(active.stop.try_recv().is_ok());
+        assert!(runs.state().turns[&active.reservation.key].steers.is_empty());
+        assert!(!recall(&owner));
+        assert!(!enqueue(&owner, &options));
+    }
+
+    #[test]
+    fn recall_and_consumption_are_mutually_exclusive_and_finish_closes_intake() {
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+        let runs = SharedRuns::default();
+        let active = reserve(runs.clone(), &owner, "project").unwrap();
+        active.reservation.begin_builtin();
+        let options: SteerOptions = serde_json::from_value(serde_json::json!({
+            "session":"project","id":"update","prompt":"edit","interrupt":true
+        })).unwrap();
+        assert!(steer(&runs, owner.clone(), options.clone()).unwrap().accepted);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let recalled = scope.spawn(|| {
+                barrier.wait();
+                cancel_steer(&runs, owner.clone(), "project".into(), "update")
+            });
+            barrier.wait();
+            let consumed = active.reservation.drain(Drain::Interrupt);
+            assert_eq!(recalled.join().unwrap(), consumed.is_empty());
+        });
+        assert!(active.reservation.drain(Drain::Finish).is_empty());
+        assert!(!steer(&runs, owner, options).unwrap().accepted);
+    }
 
     #[tokio::test]
     async fn signing_out_stops_only_that_owner_and_relogin_inherits_no_approvals() {

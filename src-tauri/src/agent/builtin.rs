@@ -1,7 +1,7 @@
 use super::{
     appserver::{self, emit, Answer},
     protocol::{Activity, Call, Wire},
-    instructions, store, Event, Outcome, Prepared, Reservation, SendOptions,
+    instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
 };
 use crate::{
     error::{Error, Result},
@@ -106,6 +106,7 @@ struct Turn<'a> {
     work: &'a Path,
     opts: &'a SendOptions,
     reservation: &'a Reservation,
+    interrupted: Vec<SteerOptions>,
 }
 
 impl Turn<'_> {
@@ -115,7 +116,18 @@ impl Turn<'_> {
             appserver::question_item(&request, &json!({"questions":params["questions"]}))?;
         self.activity.tool("request_user_input", None);
         emit(self.session, self.ch, item.clone());
-        while let Some((id, answers)) = self.answers.recv().await {
+        loop {
+            let answer = tokio::select! {
+                biased;
+                steers = self.reservation.interrupted() => {
+                    self.interrupted = steers;
+                    item["status"] = "expired".into();
+                    emit(self.session, self.ch, item);
+                    return Err(fail("Question interrupted by updated user instructions"));
+                }
+                answer = self.answers.recv() => answer,
+            };
+            let (id, answers) = answer.ok_or_else(|| fail("Answer channel closed"))?;
             if id == request {
                 appserver::mark_answered(&mut item, &answers);
                 let shown = item["answers"].clone();
@@ -130,7 +142,6 @@ impl Turn<'_> {
                 return Ok(shown);
             }
         }
-        Err(fail("Answer channel closed"))
     }
     async fn confirm_exec(&mut self, cmd: &str) -> Result<bool> {
         if self.reservation.exec_allowed() {
@@ -258,24 +269,59 @@ impl Turn<'_> {
         );
         Ok(output)
     }
+    fn consume(&mut self, wire: Wire, history: &mut Vec<Value>, assistant: Option<&str>, steers: Vec<SteerOptions>) -> Result<()> {
+        if steers.is_empty() {
+            return Ok(());
+        }
+        wire.steer(history, assistant, &steers)?;
+        let ids = steers.iter().map(|s| s.id.clone()).collect();
+        let _ = self.ch.send(Event::SteerConsumed { ids });
+        for steer in steers {
+            let images: Vec<_> = steer.images.into_iter().map(|image| image.data).collect();
+            emit(self.session, self.ch, json!({
+                "id":steer.id, "type":"steer_message", "text":steer.prompt,
+                "images":images, "interrupt":steer.interrupt,
+            }));
+        }
+        Ok(())
+    }
+
     async fn run(&mut self, prep: &Prepared) -> Result<Outcome> {
         let opts = self.opts;
         let wire = Wire::for_vendor(&prep.vendor);
         let system = instructions::for_builtin(&opts.lang, self.work, opts.clarify);
         let mut history = wire.history(self.session, opts)?;
-        for _ in 0..32 {
+        let mut tool_rounds = 0;
+        while tool_rounds < 32 {
             let reasoning = uid();
             let message = uid();
-            let reply = wire
-                .stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
+            let reply = tokio::select! {
+                biased;
+                steers = self.reservation.interrupted() => {
+                    // Dropping the stream discards incomplete calls and signatures.
+                    // Only visible assistant text belongs in the next request.
+                    let mut partial = String::new();
+                    for item in &mut self.session.turns.last_mut().unwrap().items {
+                        if item["id"] == message || item["id"] == reasoning {
+                            if item["id"] == message {
+                                partial = item["text"].as_str().unwrap_or_default().to_owned();
+                            }
+                            item["status"] = "stopped".into();
+                            let _ = self.ch.send(Event::Item { item: item.clone() });
+                        }
+                    }
+                    self.consume(wire, &mut history, Some(&partial), steers)?;
+                    continue;
+                }
+                result = wire.stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
                     let id = if kind == "reasoning" {
                         &reasoning
                     } else {
                         &message
                     };
                     appserver::append(self.session, self.ch, id, kind, "text", text);
-                })
-                .await?;
+                }) => result?,
+            };
             for (id, kind, text) in [
                 (reasoning, "reasoning", &reply.reasoning),
                 (message, "agent_message", &reply.text),
@@ -289,13 +335,27 @@ impl Turn<'_> {
                 }
             }
             if reply.calls.is_empty() {
-                return Ok(Outcome::Done);
+                let steers = self.reservation.drain(Drain::Finish);
+                if steers.is_empty() {
+                    return Ok(Outcome::Done);
+                }
+                self.consume(wire, &mut history, Some(&reply.text), steers)?;
+                continue;
             }
             if reply.calls.len() > 32 {
                 return Err(fail("Too many tool calls"));
             }
             let mut results = vec![];
             for call in reply.calls.values() {
+                if self.interrupted.is_empty() {
+                    self.interrupted = self.reservation.drain(Drain::Interrupt);
+                }
+                if !self.interrupted.is_empty() {
+                    // Every tool_use still requires a matching result, even for
+                    // calls superseded before they could run.
+                    results.push("Skipped due to updated user instructions".into());
+                    continue;
+                }
                 let output = self
                     .tool(call)
                     .await
@@ -303,6 +363,10 @@ impl Turn<'_> {
                 results.push(bounded(output));
             }
             wire.follow(&mut history, &reply, &results)?;
+            let mut steers = std::mem::take(&mut self.interrupted);
+            steers.extend(self.reservation.drain(Drain::AfterTools));
+            self.consume(wire, &mut history, None, steers)?;
+            tool_rounds += 1;
         }
         Err(fail("Tool call limit reached"))
     }
@@ -330,12 +394,15 @@ pub(super) async fn drive(
         work: &root,
         opts,
         reservation,
+        interrupted: vec![],
     };
+    reservation.begin_builtin();
     let outcome = tokio::select! {
         biased;
         _=stop=>Ok(Outcome::Stopped),
         result=turn.run(prep)=>result,
     };
+    reservation.end_builtin();
     for item in &mut session.turns.last_mut().unwrap().items {
         if item["status"] == "pending" || item["status"] == "in_progress" {
             item["status"] = if item["type"] == "question" {
@@ -354,7 +421,7 @@ pub(super) async fn drive(
 mod tests {
     use super::*;
     use crate::api::test_relay::serve;
-    use super::super::{reserve, SharedRuns};
+    use super::super::{reserve, steer, SharedRuns};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     fn stream(items: Vec<Value>) -> (&'static str, String) {
@@ -397,6 +464,13 @@ mod tests {
         Call { id: uid(), name: name.into(), args: args.to_string(), ..Default::default() }
     }
 
+    fn update(session: &str, id: &str, interrupt: bool) -> SteerOptions {
+        SteerOptions {
+            session: session.into(), id: id.into(), prompt: format!("change {id}"),
+            images: vec![], interrupt,
+        }
+    }
+
     #[tokio::test]
     async fn tools_explore_edit_and_keep_json_intact_across_wire_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -405,7 +479,7 @@ mod tests {
         let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &reservation(&opts, &prep) };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -457,7 +531,7 @@ mod tests {
         workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &project, opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &project, opts: &opts, reservation: &reservation(&opts, &prep) };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -487,7 +561,7 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep) };
         let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
         let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
         assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
@@ -528,7 +602,7 @@ mod tests {
                 }
                 Ok(())
             });
-            let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &active.reservation };
+            let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &active.reservation };
             let command = |name| call(name, json!({"command":"echo hello"}));
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
@@ -569,9 +643,13 @@ mod tests {
         let runs = SharedRuns::default();
         let mut active = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
         assert!(active.reservation.allow_task_exec());
+        active.reservation.begin_builtin();
+        assert!(steer(&runs, prep.owner.clone(), update(&opts.session, "queued", false)).unwrap().accepted);
         let deletion = super::super::delete_at(dir.path(), &runs, prep.owner.clone(), opts.session.clone());
         let worker = async {
             (&mut active.stop).await.unwrap();
+            assert!(runs.state().turns[&active.reservation.key].steers.is_empty());
+            assert!(!steer(&runs, prep.owner.clone(), update(&opts.session, "late", true)).unwrap().accepted);
             assert!(!active.reservation.exec_allowed());
             assert!(!active.reservation.allow_task_exec());
             drop(active);
