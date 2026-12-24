@@ -234,3 +234,122 @@ describe('SteerQueueController adversarial regression suite (Round 1 & Round 2)'
     expect(ctl.visibleQueue('s1')).toEqual([]);
   });
 });
+
+describe('turn ownership and terminal ordering', () => {
+  const scope = 'global:1';
+  const session = 's1';
+  const pending = (id: string, interrupt = false) => ({
+    id, prompt: `note ${id}`, images: [img(1)], createdAt: 42, interrupt, routing: ROUTE_A,
+  });
+
+  function start() {
+    const ctl = new SteerQueueController();
+    ctl.setActiveScope(scope);
+    const run = ctl.startRun(scope, session, ROUTE_A)!;
+    return { ctl, run };
+  }
+
+  it('H-01: Stop before an interrupt reply wins until the run settles', () => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('first'));
+    ctl.enqueuePending(scope, session, pending('now', true));
+    ctl.markManualStop(scope, session);
+    expect(ctl.resolveSteerIpc(scope, session, 'now', false)).toEqual({ kind: 'local_queued' });
+    expect(ctl.settleTurn(scope, session, run, 'stopped', 0)).toEqual({
+      kind: 'restore_draft', text: 'note first\nnote now', images: [img(1), img(1)],
+    });
+    expect(ctl.visibleQueue(session)).toEqual([]);
+
+    const next = ctl.startRun(scope, session, ROUTE_A)!;
+    ctl.enqueuePending(scope, session, pending('new', true));
+    expect(ctl.resolveSteerIpc(scope, session, 'new', false)).toEqual({ kind: 'stop_for_interrupt' });
+    expect(ctl.settleTurn(scope, session, next, 'stopped', 0)).toMatchObject({
+      kind: 'auto_send', next: { id: 'new', originRunToken: next },
+    });
+  });
+
+  it.each(['failed', 'stopped'] as const)('H-02: %s with a four-image draft cannot dispatch on late IPC', (end) => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('late', true));
+    if (end === 'stopped') ctl.markManualStop(scope, session);
+    expect(ctl.settleTurn(scope, session, run, end, 4)).toEqual({ kind: 'idle' });
+    expect(ctl.resolveSteerIpc(scope, session, 'late', false).kind).not.toBe('dispatch_now');
+    expect(ctl.isRunning(session)).toBe(false);
+    expect(ctl.visibleQueue(session)).toMatchObject([{ id: 'late', images: [img(1)], backendAccepted: false }]);
+    expect(ctl.beginCancel(scope, session)).toMatchObject({
+      kind: 'removed_local', entry: { prompt: 'note late', routing: ROUTE_A, originRunToken: run },
+    });
+  });
+
+  it('H-02: pending replies from a previous turn cannot interrupt or claim the next turn', () => {
+    const { ctl, run } = start();
+    for (const id of ['head', 'late-stop', 'late-accept']) ctl.enqueuePending(scope, session, pending(id, true));
+    expect(ctl.settleTurn(scope, session, run, 'done', 0)).toEqual({ kind: 'wait_head_ipc' });
+    expect(ctl.resolveSteerIpc(scope, session, 'head', false)).toMatchObject({ kind: 'dispatch_now' });
+    const next = ctl.startRun(scope, session, ROUTE_A)!;
+    expect(ctl.resolveSteerIpc(scope, session, 'late-stop', false)).toEqual({ kind: 'local_queued' });
+    expect(ctl.resolveSteerIpc(scope, session, 'late-accept', true)).toEqual({ kind: 'local_queued' });
+    expect(ctl.settleTurn(scope, session, next, 'stopped', 0)).toMatchObject({
+      kind: 'restore_draft', text: 'note late-stop\nnote late-accept',
+    });
+  });
+
+  it.each(['stopped', 'steer_consumed'])('H-03: cancel=false waits for %s and resolves exactly once', async (event) => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('edit'));
+    ctl.resolveSteerIpc(scope, session, 'edit', true);
+    const cancel = ctl.beginCancel(scope, session, 'edit');
+    if (cancel.kind !== 'await_backend') throw new Error('expected backend cancellation');
+    ctl.completeBackendCancel(scope, session, 'edit', false);
+    expect(cancel.entry.delivery).toBe('awaiting_verdict');
+    expect(await Promise.race([cancel.promise, Promise.resolve('waiting')])).toBe('waiting');
+    expect(ctl.beginCancel(scope, session, 'edit')).toEqual({ kind: 'none' });
+
+    if (event === 'steer_consumed') {
+      expect(ctl.markConsumed(scope, session, ['edit'])).toBe(true);
+      expect(await cancel.promise).toBeNull();
+    }
+    expect(ctl.settleTurn(scope, session, run, 'stopped', 0)).toEqual({ kind: 'idle' });
+    if (event === 'stopped') {
+      const recovered = await cancel.promise;
+      expect(recovered).toMatchObject(pending('edit'));
+      ctl.requeueFront(scope, session, recovered!);
+      ctl.completeBackendCancel(scope, session, 'edit', false);
+      expect(ctl.visibleQueue(session)).toMatchObject([{ id: 'edit' }]);
+    } else {
+      expect(ctl.visibleQueue(session)).toEqual([]);
+    }
+  });
+
+  it('H-03: recall started before acceptance survives a terminal event before the cancel reply', async () => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('edit'));
+    const cancel = ctl.beginCancel(scope, session);
+    if (cancel.kind !== 'await_pending_ipc') throw new Error('expected pending recall');
+    expect(ctl.resolveSteerIpc(scope, session, 'edit', true)).toEqual({
+      kind: 'backend_queued', needsBackendCancel: true,
+    });
+    expect(ctl.settleTurn(scope, session, run, 'stopped', 0)).toEqual({ kind: 'idle' });
+    expect(await cancel.promise).toMatchObject(pending('edit'));
+    ctl.completeBackendCancel(scope, session, 'edit', false);
+    expect(ctl.visibleQueue(session)).toEqual([]);
+  });
+
+  it.each(['done', 'failed', 'stopped'] as const)('H-04: background %s leaves A’s queue local across A → B → A', (end) => {
+    const { ctl, run } = start();
+    for (const id of ['backend', 'pending', 'local']) ctl.enqueuePending(scope, session, pending(id));
+    ctl.resolveSteerIpc(scope, session, 'backend', true);
+    ctl.resolveSteerIpc(scope, session, 'local', false);
+    ctl.setActiveScope('global:2');
+    expect(ctl.settleTurn(scope, session, run, end, 0, { keepQueued: true })).toEqual({ kind: 'idle' });
+    expect(ctl.snapshotAllVisible()).toEqual({});
+    ctl.setActiveScope(scope);
+    expect(ctl.isRunning(session)).toBe(false);
+    expect(ctl.resolveSteerIpc(scope, session, 'pending', false)).toEqual({ kind: 'already_handled' });
+    const ids = ['backend', 'pending', 'local'];
+    expect(ctl.snapshotAllVisible()[session]).toMatchObject(ids.map((id) => ({ id, backendAccepted: false })));
+    for (const id of ids) {
+      expect(ctl.beginCancel(scope, session, id)).toMatchObject({ kind: 'removed_local', entry: pending(id) });
+    }
+  });
+});

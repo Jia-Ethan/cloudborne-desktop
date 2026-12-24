@@ -658,7 +658,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const dispatchAutoFollowUp = useCallback(
     (sessionId: string, scope: string | number | null, entry: SteerQueueEntry) => {
       const fn = dispatchSendRef.current;
-      if (!fn || accountKeyRef.current !== scope) return;
+      if (!fn || accountKeyRef.current !== scope) {
+        queueCtl.current!.requeueFront(scope, sessionId, entry);
+        syncQueueState();
+        return;
+      }
       const stillVisibleInSlot =
         (entry.routing.slot === 'split' && splitIdRef.current === sessionId) ||
         (entry.routing.slot === 'primary' && currentIdRef.current === sessionId);
@@ -677,7 +681,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         !stillVisibleInSlot,
         entry,
       ).then((started) => {
-        if (!started && accountKeyRef.current === scope) {
+        if (!started) {
           queueCtl.current!.requeueFront(scope, sessionId, entry);
           syncQueueState();
         }
@@ -788,7 +792,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
         const isForegroundScope = accountKeyRef.current === scope;
         const existingDraftImages = isForegroundScope ? (draftsRef.current[id]?.images ?? []).length : 0;
-        const settled = queueCtl.current!.settleTurn(scope, id, runToken, endKind, existingDraftImages);
+        const settled = queueCtl.current!.settleTurn(scope, id, runToken, endKind, existingDraftImages, {
+          keepQueued: !isForegroundScope,
+        });
 
         if (!isForegroundScope) {
           return;
@@ -1014,6 +1020,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify],
   );
 
+  const requestBackendCancel = useCallback(
+    async (scope: string | number | null, sessionId: string, steerId: string) => {
+      const removed = await agentApi.cancelSteer(sessionId, steerId).catch(() => false);
+      queueCtl.current!.completeBackendCancel(scope, sessionId, steerId, removed);
+    },
+    [],
+  );
+
   /** Queues a follow-up note or immediately interrupts & steers an active turn. */
   const steer = useCallback(
     async (
@@ -1093,11 +1107,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       syncQueueState();
 
       if (resolved.kind === 'backend_queued' && resolved.needsBackendCancel) {
-        const removed = await agentApi.cancelSteer(target, steerId).catch(() => false);
-        const { unblockedNext } = queueCtl.current!.completeBackendCancel(scope, target, steerId, removed);
-        syncQueueState();
-        if (unblockedNext) dispatchAutoFollowUp(target, scope, unblockedNext);
-      } else if (resolved.kind === 'stop_for_interrupt') {
+        void requestBackendCancel(scope, target, steerId);
+      } else if (resolved.kind === 'stop_for_interrupt' && accountKeyRef.current === scope) {
         agentApi.stop(target).catch(() => {});
       } else if (resolved.kind === 'dispatch_now') {
         dispatchAutoFollowUp(target, scope, resolved.entry);
@@ -1105,15 +1116,15 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
       return true;
     },
-    [send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp],
+    [send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp, requestBackendCancel],
   );
 
   const cancelSteer = useCallback(
     async (
       sessionId: string | null,
-      steerId: string,
+      steerId?: string,
       opts?: { maxImages?: number },
-    ): Promise<QueuedSteerItem | 'capacity_exceeded' | null> => {
+    ): Promise<SteerQueueEntry | 'capacity_exceeded' | null> => {
       if (!sessionId) return null;
       const scope = accountKeyRef.current;
       const outcome = queueCtl.current!.beginCancel(scope, sessionId, steerId, opts);
@@ -1121,70 +1132,37 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       if (outcome.kind === 'none') return null;
       if (outcome.kind === 'capacity_exceeded') return 'capacity_exceeded';
       if (outcome.kind === 'removed_local') return outcome.entry;
-      if (outcome.kind === 'await_pending_ipc') {
-        const res = await outcome.promise;
-        syncQueueState();
-        return res;
+      if (outcome.kind === 'await_backend') {
+        void requestBackendCancel(scope, sessionId, outcome.entry.id);
       }
-
-      const removed = await agentApi.cancelSteer(sessionId, outcome.entry.id).catch(() => false);
-      const { cancelled, unblockedNext } = queueCtl.current!.completeBackendCancel(
-        scope,
-        sessionId,
-        outcome.entry.id,
-        removed,
-      );
-      syncQueueState();
-      if (unblockedNext) dispatchAutoFollowUp(sessionId, scope, unblockedNext);
-      return cancelled;
+      return outcome.promise;
     },
-    [syncQueueState, dispatchAutoFollowUp],
+    [syncQueueState, requestBackendCancel],
   );
 
   const recallLastSteer = useCallback(
-    async (
-      sessionId: string | null,
-      opts?: { maxImages?: number },
-    ): Promise<QueuedSteerItem | 'capacity_exceeded' | null> => {
-      if (!sessionId) return null;
-      const scope = accountKeyRef.current;
-      const outcome = queueCtl.current!.beginCancel(scope, sessionId, undefined, opts);
-      syncQueueState();
-      if (outcome.kind === 'none') return null;
-      if (outcome.kind === 'capacity_exceeded') return 'capacity_exceeded';
-      if (outcome.kind === 'removed_local') return outcome.entry;
-      if (outcome.kind === 'await_pending_ipc') {
-        const res = await outcome.promise;
-        syncQueueState();
-        return res;
-      }
-
-      const removed = await agentApi.cancelSteer(sessionId, outcome.entry.id).catch(() => false);
-      const { cancelled, unblockedNext } = queueCtl.current!.completeBackendCancel(
-        scope,
-        sessionId,
-        outcome.entry.id,
-        removed,
-      );
-      syncQueueState();
-      if (unblockedNext) dispatchAutoFollowUp(sessionId, scope, unblockedNext);
-      return cancelled;
-    },
-    [syncQueueState, dispatchAutoFollowUp],
+    (sessionId: string | null, opts?: { maxImages?: number }) => cancelSteer(sessionId, undefined, opts),
+    [cancelSteer],
   );
 
   const promoteSteerToInterrupt = useCallback(
     async (sessionId: string | null, steerId: string, slot: 'primary' | 'split' = 'primary'): Promise<void> => {
       if (!sessionId) return;
+      const scope = accountKeyRef.current;
       const cancelled = await cancelSteer(sessionId, steerId);
       if (!cancelled || cancelled === 'capacity_exceeded') return;
+      if (accountKeyRef.current !== scope) {
+        queueCtl.current!.requeueFront(scope, sessionId, cancelled);
+        syncQueueState();
+        return;
+      }
       await steer(cancelled.prompt, cancelled.images, {
         sessionId,
         slot,
         interrupt: true,
       });
     },
-    [cancelSteer, steer],
+    [cancelSteer, steer, syncQueueState],
   );
 
   const getQueuedSteers = useCallback(

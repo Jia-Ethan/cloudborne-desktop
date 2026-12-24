@@ -12,11 +12,11 @@ export interface SteerRoutingSnapshot {
 }
 
 export interface SteerQueueEntry extends QueuedSteerItem {
-  delivery: 'pending_ipc' | 'backend' | 'local';
-  cancelling?: boolean;
+  originRunToken: number;
+  delivery: 'pending_ipc' | 'backend' | 'awaiting_verdict' | 'local';
+  resolveCancel?: (item: SteerQueueEntry | null) => void;
   interrupt?: boolean;
   routing: SteerRoutingSnapshot;
-  pendingCancelResolvers?: ((item: SteerQueueEntry | null) => void)[];
 }
 
 export type ResolveSteerOutcome =
@@ -32,7 +32,7 @@ export type BeginCancelOutcome =
   | { kind: 'capacity_exceeded'; entry: SteerQueueEntry }
   | { kind: 'removed_local'; entry: SteerQueueEntry }
   | { kind: 'await_pending_ipc'; promise: Promise<SteerQueueEntry | null> }
-  | { kind: 'await_backend'; entry: SteerQueueEntry };
+  | { kind: 'await_backend'; entry: SteerQueueEntry; promise: Promise<SteerQueueEntry | null> };
 
 export type SettleTurnOutcome =
   | { kind: 'idle' }
@@ -48,7 +48,9 @@ interface ProgrammaticInterrupt {
 interface ScopeQueueState {
   activeRuns: Map<string, number>;
   activeRoutes: Map<string, SteerRoutingSnapshot>;
-  handoffPending: Set<string>;
+  // Only held while a successful turn is waiting for the FIFO head's IPC.
+  autoHandoffAllowed: Map<string, number>;
+  manualStoppedRunToken: Map<string, number>;
   programmaticStops: Map<string, ProgrammaticInterrupt>;
   queues: Map<string, SteerQueueEntry[]>;
   consumed: Map<string, Set<string>>;
@@ -58,7 +60,8 @@ function createScopeState(): ScopeQueueState {
   return {
     activeRuns: new Map(),
     activeRoutes: new Map(),
-    handoffPending: new Set(),
+    autoHandoffAllowed: new Map(),
+    manualStoppedRunToken: new Map(),
     programmaticStops: new Map(),
     queues: new Map(),
     consumed: new Map(),
@@ -112,7 +115,7 @@ export class SteerQueueController {
     const st = this.stateFor(scope);
     if (st.activeRuns.has(sessionId)) return null;
     const token = ++this.runSeq;
-    st.handoffPending.delete(sessionId);
+    st.autoHandoffAllowed.delete(sessionId);
     st.programmaticStops.delete(sessionId);
     st.activeRuns.set(sessionId, token);
     if (route) st.activeRoutes.set(sessionId, route);
@@ -126,33 +129,36 @@ export class SteerQueueController {
   abortRun(scope: string | number | null, sessionId: string, token?: number): void {
     const st = this.stateFor(scope);
     if (token !== undefined && st.activeRuns.get(sessionId) !== token) return;
-    st.activeRuns.delete(sessionId);
-    st.activeRoutes.delete(sessionId);
-    st.handoffPending.delete(sessionId);
-    st.programmaticStops.delete(sessionId);
+    const active = st.activeRuns.get(sessionId);
+    if (active !== undefined) this.settleTurn(scope, sessionId, active, 'failed', 0, { keepQueued: true });
   }
 
-  /** Clears any programmatic external-CLI interrupt marker when the user explicitly clicks Stop / presses Esc. */
+  /** Remember intent even if the interrupt request has not come back yet. */
   markManualStop(scope: string | number | null, sessionId: string): void {
-    this.stateFor(scope).programmaticStops.delete(sessionId);
+    const st = this.stateFor(scope);
+    const token = st.activeRuns.get(sessionId);
+    if (token !== undefined) st.manualStoppedRunToken.set(sessionId, token);
+    st.programmaticStops.delete(sessionId);
+    st.autoHandoffAllowed.delete(sessionId);
   }
 
   /** True if a turn is actively running OR holding the send lock while awaiting head `pending_ipc` handoff. */
   isRunning(sessionId: string | null | undefined, scope?: string | number | null): boolean {
     if (!sessionId) return false;
     const st = this.stateFor(scope);
-    return st.activeRuns.has(sessionId) || st.handoffPending.has(sessionId);
+    return st.activeRuns.has(sessionId) || st.autoHandoffAllowed.has(sessionId);
   }
 
   deleteSession(scope: string | number | null, sessionId: string): void {
     const st = this.stateFor(scope);
     const list = st.queues.get(sessionId) ?? [];
     for (const entry of list) {
-      this.resolvePendingCancels(entry, null);
+      this.resolveCancel(entry, null);
     }
     st.activeRuns.delete(sessionId);
     st.activeRoutes.delete(sessionId);
-    st.handoffPending.delete(sessionId);
+    st.autoHandoffAllowed.delete(sessionId);
+    st.manualStoppedRunToken.delete(sessionId);
     st.programmaticStops.delete(sessionId);
     st.queues.delete(sessionId);
     st.consumed.delete(sessionId);
@@ -163,7 +169,7 @@ export class SteerQueueController {
     const list = st.queues.get(sessionId);
     if (!list || list.length === 0) return [];
     return list
-      .filter((e) => !e.cancelling)
+      .filter((e) => !e.resolveCancel)
       .map((e) => ({
         id: e.id,
         prompt: e.prompt,
@@ -192,13 +198,10 @@ export class SteerQueueController {
     return set;
   }
 
-  private resolvePendingCancels(entry: SteerQueueEntry, result: SteerQueueEntry | null): void {
-    const resolvers = entry.pendingCancelResolvers;
-    if (!resolvers || resolvers.length === 0) return;
-    entry.pendingCancelResolvers = [];
-    for (const resolve of resolvers) {
-      resolve(result);
-    }
+  private resolveCancel(entry: SteerQueueEntry, result: SteerQueueEntry | null): void {
+    const resolve = entry.resolveCancel;
+    entry.resolveCancel = undefined;
+    resolve?.(result);
   }
 
   /** Insert synchronously BEFORE invoking `agent_steer` IPC so early `steer_consumed` events win cleanly. */
@@ -215,7 +218,8 @@ export class SteerQueueController {
     },
   ): boolean {
     const st = this.stateFor(scope);
-    if (this.consumedSet(st, sessionId).has(item.id)) return false;
+    const originRunToken = st.activeRuns.get(sessionId) ?? st.autoHandoffAllowed.get(sessionId);
+    if (originRunToken === undefined || this.consumedSet(st, sessionId).has(item.id)) return false;
     const list = st.queues.get(sessionId) ?? [];
     list.push({
       id: item.id,
@@ -224,6 +228,7 @@ export class SteerQueueController {
       createdAt: item.createdAt,
       backendAccepted: false,
       delivery: 'pending_ipc',
+      originRunToken,
       interrupt: item.interrupt,
       routing: item.routing,
     });
@@ -240,9 +245,8 @@ export class SteerQueueController {
       ...entry,
       delivery: 'local',
       backendAccepted: false,
-      cancelling: false,
+      resolveCancel: undefined,
       interrupt: false,
-      pendingCancelResolvers: undefined,
     });
     st.queues.set(sessionId, list);
   }
@@ -260,7 +264,7 @@ export class SteerQueueController {
     for (const entry of list) {
       if (set.has(entry.id)) {
         changed = true;
-        this.resolvePendingCancels(entry, null);
+        this.resolveCancel(entry, null);
       } else {
         next.push(entry);
       }
@@ -271,32 +275,16 @@ export class SteerQueueController {
     return true;
   }
 
-  /** Pops the ready FIFO head when no active run is holding the session (H-04 unified handoff). */
-  private tryPopHandoffHead(st: ScopeQueueState, sessionId: string): SteerQueueEntry | null {
-    if (st.activeRuns.has(sessionId)) return null;
+  /** A permission is single-use. Only the matching turn can release a waiting FIFO head. */
+  private tryPopHandoffHead(st: ScopeQueueState, sessionId: string, runToken: number): SteerQueueEntry | null {
+    if (st.autoHandoffAllowed.get(sessionId) !== runToken) return null;
     const list = st.queues.get(sessionId);
-    if (!list || list.length === 0) {
-      st.handoffPending.delete(sessionId);
-      return null;
-    }
-    const headIdx = list.findIndex((e) => !e.cancelling);
-    if (headIdx === -1) {
-      st.handoffPending.delete(sessionId);
-      return null;
-    }
-    if (list[headIdx].delivery === 'pending_ipc') {
-      // Hold send lock until the FIFO head's IPC settles so later items cannot leapfrog it!
-      st.handoffPending.add(sessionId);
-      return null;
-    }
-    const [picked] = list.splice(headIdx, 1);
-    picked.interrupt = false;
-    if (list.length === 0) st.queues.delete(sessionId);
-    st.handoffPending.delete(sessionId);
-    return picked;
+    const head = list?.find((e) => !e.resolveCancel);
+    if (head?.delivery === 'pending_ipc') return null;
+    st.autoHandoffAllowed.delete(sessionId);
+    return head ? this.removeById(st, sessionId, head.id) : null;
   }
 
-  /** Reconciles the result of `agent_steer` IPC with current run, cancellation, and consumption state. */
   resolveSteerIpc(
     scope: string | number | null,
     sessionId: string,
@@ -304,50 +292,30 @@ export class SteerQueueController {
     accepted: boolean,
   ): ResolveSteerOutcome {
     const st = this.stateFor(scope);
-    if (this.consumedSet(st, sessionId).has(steerId)) {
-      const removed = this.removeById(st, sessionId, steerId);
-      if (removed) this.resolvePendingCancels(removed, null);
-      return { kind: 'already_handled' };
-    }
-    const list = st.queues.get(sessionId);
-    const entry = list?.find((e) => e.id === steerId);
-    if (!entry) return { kind: 'already_handled' };
+    const entry = st.queues.get(sessionId)?.find((e) => e.id === steerId);
+    if (!entry || entry.delivery !== 'pending_ipc') return { kind: 'already_handled' };
 
-    // If the turn already terminated on the ordered event channel without emitting
-    // `SteerConsumed` for `steerId`, the backend dropped its reservation without consuming it.
-    const effectiveAccepted = accepted && st.activeRuns.has(sessionId);
-
-    if (effectiveAccepted) {
+    const token = entry.originRunToken;
+    const sameRun = st.activeRuns.get(sessionId) === token;
+    if (accepted && sameRun) {
       entry.delivery = 'backend';
       entry.backendAccepted = true;
-      return { kind: 'backend_queued', needsBackendCancel: Boolean(entry.cancelling) };
-    }
-
-    // `accepted === false`: backend never took ownership (external CLI harness or turn already finished).
-    if (entry.cancelling) {
-      const removed = this.removeById(st, sessionId, steerId);
-      if (removed) this.resolvePendingCancels(removed, removed);
-      // Removing a cancelling head may unblock a ready second item waiting in handoffPending!
-      const unblocked = this.tryPopHandoffHead(st, sessionId);
-      if (unblocked) return { kind: 'dispatch_now', entry: unblocked };
-      return { kind: 'cancelled_before_backend' };
+      return { kind: 'backend_queued', needsBackendCancel: Boolean(entry.resolveCancel) };
     }
 
     entry.delivery = 'local';
-    entry.backendAccepted = false;
-
-    const activeRunToken = st.activeRuns.get(sessionId);
-    if (activeRunToken === undefined) {
-      // Turn already finished (`done` or programmatic stop): strictly dispatch FIFO head only!
-      const head = this.tryPopHandoffHead(st, sessionId);
-      if (head) return { kind: 'dispatch_now', entry: head };
-      return { kind: 'local_queued' };
+    const cancelling = Boolean(entry.resolveCancel);
+    if (cancelling) {
+      this.removeById(st, sessionId, steerId);
+      this.resolveCancel(entry, entry);
     }
+    const head = this.tryPopHandoffHead(st, sessionId, token);
+    if (head) return { kind: 'dispatch_now', entry: head };
+    if (cancelling) return { kind: 'cancelled_before_backend' };
 
-    if (entry.interrupt) {
-      // Record explicit programmatic interrupt on external CLI so manual stop vs steer-stop are never confused (H-02).
+    if (entry.interrupt && sameRun && st.manualStoppedRunToken.get(sessionId) !== token) {
       if (!st.programmaticStops.has(sessionId)) {
-        st.programmaticStops.set(sessionId, { runToken: activeRunToken, steerId: entry.id });
+        st.programmaticStops.set(sessionId, { runToken: token, steerId });
       }
       return { kind: 'stop_for_interrupt' };
     }
@@ -371,10 +339,10 @@ export class SteerQueueController {
 
     let idx = -1;
     if (steerId !== undefined) {
-      idx = list.findIndex((e) => e.id === steerId && !e.cancelling);
+      idx = list.findIndex((e) => e.id === steerId && !e.resolveCancel);
     } else {
       for (let i = list.length - 1; i >= 0; i--) {
-        if (!list[i].cancelling) {
+        if (!list[i].resolveCancel) {
           idx = i;
           break;
         }
@@ -394,150 +362,104 @@ export class SteerQueueController {
     if (entry.delivery === 'local') {
       list.splice(idx, 1);
       if (list.length === 0) st.queues.delete(sessionId);
-      if (!st.activeRuns.has(sessionId) && !st.queues.get(sessionId)?.some((e) => !e.cancelling)) {
-        st.handoffPending.delete(sessionId);
-      }
+      if (!list.some((e) => !e.resolveCancel)) st.autoHandoffAllowed.delete(sessionId);
       return { kind: 'removed_local', entry };
     }
 
-    entry.cancelling = true;
-    if (entry.delivery === 'pending_ipc') {
-      // Wait for `agent_steer` IPC to finish first instead of calling `agent_cancel_steer` prematurely (H-01)!
-      const promise = new Promise<SteerQueueEntry | null>((resolve) => {
-        if (!entry.pendingCancelResolvers) entry.pendingCancelResolvers = [];
-        entry.pendingCancelResolvers.push(resolve);
-      });
-      return { kind: 'await_pending_ipc', promise };
-    }
-
-    return { kind: 'await_backend', entry };
+    // One caller owns the entry until removal, consumption or terminal reconciliation.
+    const promise = new Promise<SteerQueueEntry | null>((resolve) => {
+      entry.resolveCancel = resolve;
+    });
+    return entry.delivery === 'pending_ipc'
+      ? { kind: 'await_pending_ipc', promise }
+      : { kind: 'await_backend', entry, promise };
   }
 
-  /** Finalizes an async `agent_cancel_steer` call for an entry that WAS `accepted: true` on the backend. */
   completeBackendCancel(
     scope: string | number | null,
     sessionId: string,
     steerId: string,
     removedByBackend: boolean,
-  ): { cancelled: SteerQueueEntry | null; unblockedNext: SteerQueueEntry | null } {
+  ): void {
     const st = this.stateFor(scope);
-    const alreadyConsumed = this.consumedSet(st, sessionId).has(steerId);
-    const turnEndedUnconsumed = !removedByBackend && !st.activeRuns.has(sessionId) && !alreadyConsumed;
-    const effectivelyRemoved = removedByBackend || turnEndedUnconsumed;
-    if (!effectivelyRemoved) {
-      this.consumedSet(st, sessionId).add(steerId);
+    const entry = st.queues.get(sessionId)?.find((e) => e.id === steerId);
+    // Consumption or settlement may already have resolved the original cancellation.
+    if (!entry?.resolveCancel || entry.delivery !== 'backend') return;
+    if (!removedByBackend) {
+      // close_builtin clears steers on teardown too. Only the ordered channel can tell us which won.
+      entry.delivery = 'awaiting_verdict';
+      return;
     }
-    const entry = this.removeById(st, sessionId, steerId);
-    const result = effectivelyRemoved ? (entry ?? null) : null;
-    if (entry) this.resolvePendingCancels(entry, result);
-    const unblockedNext = this.tryPopHandoffHead(st, sessionId);
-    return { cancelled: result, unblockedNext };
+    this.removeById(st, sessionId, steerId);
+    this.resolveCancel(entry, entry);
   }
 
-  /**
-   * Settles a finished turn (`done` | `stopped` | `failed`) atomically:
-   * - Rejects stale `runToken` before touching any state (M-01)
-   * - Auto-sends an interrupt item on `stopped` ONLY if we programmatically initiated the stop for that `runToken` (H-02)
-   * - Holds `handoffPending` lock on `done` if FIFO head is still `pending_ipc` (H-04)
-   * - On manual `stopped` or `failed`, restores unconsumed entries (including unconsumed builtin interrupt/queue entries!)
-   *   up to `MAX_ATTACHMENTS_PER_TURN` without losing extra image entries.
-   */
   settleTurn(
     scope: string | number | null,
     sessionId: string,
     runToken: number,
     endKind: 'done' | 'stopped' | 'failed',
     existingDraftImagesCount: number,
+    opts?: { keepQueued?: boolean },
   ): SettleTurnOutcome {
     const st = this.stateFor(scope);
-    if (st.activeRuns.get(sessionId) !== runToken) {
-      return { kind: 'idle' };
-    }
+    if (st.activeRuns.get(sessionId) !== runToken) return { kind: 'idle' };
+    const manual = st.manualStoppedRunToken.get(sessionId) === runToken;
+    const progStop = st.programmaticStops.get(sessionId);
     st.activeRuns.delete(sessionId);
     st.activeRoutes.delete(sessionId);
-
-    const progStop = st.programmaticStops.get(sessionId);
+    st.manualStoppedRunToken.delete(sessionId);
     st.programmaticStops.delete(sessionId);
+    st.autoHandoffAllowed.delete(sessionId);
 
     const list = st.queues.get(sessionId);
-    if (!list || list.length === 0) {
-      st.handoffPending.delete(sessionId);
-      return { kind: 'idle' };
-    }
+    if (!list) return { kind: 'idle' };
 
-    // Downgrade any surviving unconsumed backend entries to local since the backend turn has ended.
-    for (const e of list) {
-      if (e.delivery === 'backend') {
-        e.delivery = 'local';
-        e.backendAccepted = false;
-      }
-    }
-
-    // 1. Programmatic external-CLI interrupt stop (or `done` before stop landed): pop ONLY the designated interrupt entry!
-    if (
-      progStop &&
-      progStop.runToken === runToken &&
-      (endKind === 'stopped' || endKind === 'done')
-    ) {
-      const interruptIdx = list.findIndex((e) => !e.cancelling && e.id === progStop.steerId);
-      if (interruptIdx !== -1) {
-        const [picked] = list.splice(interruptIdx, 1);
-        picked.interrupt = false;
-        if (list.length === 0) st.queues.delete(sessionId);
-        st.handoffPending.delete(sessionId);
-        return { kind: 'auto_send', next: picked };
-      }
-    }
-
-    // 2. Normal turn completion (`done`): strictly pop FIFO head or hold `handoffPending` if head is `pending_ipc` (H-04).
-    if (endKind === 'done') {
-      const head = this.tryPopHandoffHead(st, sessionId);
-      if (head) return { kind: 'auto_send', next: head };
-      return st.handoffPending.has(sessionId) ? { kind: 'wait_head_ipc' } : { kind: 'idle' };
-    }
-
-    // 3. Manual `stopped` or `failed`: clear `interrupt` flags and restore unconsumed entries safely without image loss.
-    st.handoffPending.delete(sessionId);
-    const restoredPrompts: string[] = [];
-    const restoredImages: Attachment[] = [];
-    let currentImageBudget = Math.max(0, MAX_ATTACHMENTS_PER_TURN - existingDraftImagesCount);
-
-    let i = 0;
-    while (i < list.length) {
-      const entry = list[i];
+    const canHandoff = !opts?.keepQueued && !manual && endKind !== 'failed';
+    const waitForIpc = canHandoff && endKind === 'done';
+    // All consumed IDs have already left via the ordered event channel. Hand each
+    // remaining cancellation to its sole waiter before considering draft or FIFO recovery.
+    const remaining = list.filter((entry) => {
       entry.interrupt = false;
-      if (entry.cancelling) {
-        i++;
-        continue;
-      }
-      if (entry.delivery === 'pending_ipc') {
-        // Mark as local so when its in-flight IPC returns `accepted: false`, it doesn't auto-dispatch after stop/fail!
+      entry.backendAccepted = false;
+      if (!waitForIpc || entry.originRunToken !== runToken || entry.delivery !== 'pending_ipc' || entry.resolveCancel) {
         entry.delivery = 'local';
       }
-      const neededImages = entry.images.length;
-      const canFitImages =
-        neededImages === 0 ||
-        neededImages <= currentImageBudget ||
-        (existingDraftImagesCount === 0 && restoredImages.length === 0 && neededImages <= MAX_ATTACHMENTS_PER_TURN);
-      if (!canFitImages) {
-        i++;
-        continue;
-      }
-      list.splice(i, 1);
-      if (entry.prompt) restoredPrompts.push(entry.prompt);
-      restoredImages.push(...entry.images);
-      currentImageBudget = Math.max(0, currentImageBudget - neededImages);
-    }
-
-    if (list.length === 0) st.queues.delete(sessionId);
-    if (restoredPrompts.length === 0 && restoredImages.length === 0) {
+      if (!entry.resolveCancel) return true;
+      this.resolveCancel(entry, entry);
+      return false;
+    });
+    if (!remaining.length) {
+      st.queues.delete(sessionId);
       return { kind: 'idle' };
     }
-    return {
-      kind: 'restore_draft',
-      text: restoredPrompts.join('\n'),
-      images: restoredImages,
-    };
+    st.queues.set(sessionId, remaining);
+    if (opts?.keepQueued) return { kind: 'idle' };
+
+    if (canHandoff && progStop?.runToken === runToken) {
+      const next = this.removeById(st, sessionId, progStop.steerId);
+      if (next) return { kind: 'auto_send', next };
+    }
+    if (waitForIpc) {
+      st.autoHandoffAllowed.set(sessionId, runToken);
+      const head = this.tryPopHandoffHead(st, sessionId, runToken);
+      return head ? { kind: 'auto_send', next: head } : { kind: 'wait_head_ipc' };
+    }
+
+    const prompts: string[] = [];
+    const images: Attachment[] = [];
+    const budget = Math.max(0, MAX_ATTACHMENTS_PER_TURN - existingDraftImagesCount);
+    const overflow = remaining.filter((entry) => {
+      if (images.length + entry.images.length > budget) return true;
+      if (entry.prompt) prompts.push(entry.prompt);
+      images.push(...entry.images);
+      return false;
+    });
+    if (overflow.length) st.queues.set(sessionId, overflow);
+    else st.queues.delete(sessionId);
+    return prompts.length || images.length
+      ? { kind: 'restore_draft', text: prompts.join('\n'), images }
+      : { kind: 'idle' };
   }
 
   private removeById(st: ScopeQueueState, sessionId: string, steerId: string): SteerQueueEntry | null {
