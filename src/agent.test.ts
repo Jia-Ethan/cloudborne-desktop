@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvent, toBlocks, type AgentItem, type Session, type Turn } from './agent';
+import { applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type Session, type Turn } from './agent';
+import { formatElapsed, formatStreamedVolume, resolveEffectivePhase } from './components/AgentStatusLine';
 import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
 import { loadScopedWorkdir, mergeRefreshedSession, resolveTurnRouting, saveScopedWorkdir } from './useAgent';
@@ -44,6 +45,64 @@ describe('applyEvent', () => {
       model: 'gpt-6.3-astra',
     });
     expect(next).toBe(initial);
+  });
+
+  it('tracks transient activity phase, pre-stream tool targets, and clears on completion', () => {
+    let t = turn();
+    t = applyEvent(t, {
+      type: 'activity',
+      phase: 'editing',
+      tool: 'edit_file',
+      target: 'src/components/ModelMenu.tsx',
+      streamed_chars: 480,
+    });
+    expect(resolveEffectivePhase(t)).toEqual({
+      phase: 'editing',
+      tool: 'edit_file',
+      target: 'src/components/ModelMenu.tsx',
+      streamedChars: 480,
+    });
+
+    t = applyEvent(t, {
+      type: 'item',
+      item: {
+        id: 's1',
+        type: 'steer_message',
+        text: '顺便把暗色模式检查一下',
+        interrupt: false,
+      },
+    });
+    expect(t.items).toHaveLength(1);
+    expect(t.items[0]).toMatchObject({ type: 'steer_message', text: '顺便把暗色模式检查一下' });
+
+    t = applyEvent(t, { type: 'done' });
+    expect(t.status).toBe('done');
+    expect(t.activity).toBeUndefined();
+  });
+
+  it('detects awaiting user input accurately and formats status telemetry cleanly', () => {
+    const ask: AgentItem = {
+      id: 'q1',
+      type: 'question',
+      request: 'r1',
+      questions: [{ id: 'a', header: '确认', question: '选择方案？' }],
+      status: 'pending',
+    };
+    const waitingTurn = turn([ask]);
+    expect(isTurnAwaitingInput(waitingTurn)).toBe(true);
+    expect(resolveEffectivePhase(waitingTurn).phase).toBe('asking');
+
+    const answeredTurn = applyEvent(waitingTurn, {
+      type: 'item',
+      item: { ...ask, status: 'answered', answers: { a: ['方案 A'] } },
+    });
+    expect(isTurnAwaitingInput(answeredTurn)).toBe(false);
+
+    expect(formatElapsed(9)).toBe('9s');
+    expect(formatElapsed(74)).toBe('1m 14s');
+    expect(formatStreamedVolume(10)).toBeNull();
+    expect(formatStreamedVolume(360)).toBe('↓ 100');
+    expect(formatStreamedVolume(5040)).toBe('↓ 1.4k');
   });
 });
 

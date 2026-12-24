@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { api, errorText, type ModelPlazaGroup, type ModelPlazaResponse, type PublicSettings } from '../api';
 import { brandOf } from '../brands';
+import { canonicalModelLabel, curatePlazaModels } from '../curatedModels';
 import { useI18n } from '../i18n';
 import { normalizeTierCode } from '../membership';
 import { BrandMark } from './BrandMark';
@@ -29,6 +30,7 @@ export function ModelPlazaView({
   const [error, setError] = useState('');
   const [platform, setPlatform] = useState('all');
   const [query, setQuery] = useState('');
+  const [curatedOnly, setCuratedOnly] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -64,15 +66,28 @@ export function ModelPlazaView({
     return (data?.groups ?? [])
       .filter((g) => platform === 'all' || g.platform.toLowerCase() === platform)
       .map((g) => {
-        if (!q) return g;
+        const rawModels = g.models ?? [];
+        if (!q) {
+          const shownModels = curatedOnly ? curatePlazaModels(rawModels, g.platform) : rawModels;
+          return { ...g, models: shownModels };
+        }
         const groupMatch = g.name.toLowerCase().includes(q) || (g.description ?? '').toLowerCase().includes(q);
-        const matchingModels = (g.models ?? []).filter((m) => m.name.toLowerCase().includes(q));
-        if (groupMatch) return g;
+        const matchingModels = rawModels.filter(
+          (m) =>
+            m.name.toLowerCase().includes(q) ||
+            canonicalModelLabel(m.name).toLowerCase().includes(q),
+        );
         if (matchingModels.length > 0) return { ...g, models: matchingModels };
+        if (groupMatch) {
+          return {
+            ...g,
+            models: curatedOnly ? curatePlazaModels(rawModels, g.platform) : rawModels,
+          };
+        }
         return null;
       })
       .filter((x): x is ModelPlazaGroup => x !== null);
-  }, [data, platform, query]);
+  }, [data, platform, query, curatedOnly]);
 
   if (publicSettings && !publicSettings.model_plaza_enabled) {
     return (
@@ -92,9 +107,25 @@ export function ModelPlazaView({
             <h1 className="text-[18px] font-semibold tracking-tight">{t('plaza.title')}</h1>
             {data?.description && <p className="mt-0.5 text-[13px] text-ink-2">{data.description}</p>}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="seg" role="group" aria-label={t('plaza.title')}>
+              <button
+                type="button"
+                className={curatedOnly ? 'on' : ''}
+                onClick={() => setCuratedOnly(true)}
+              >
+                {t('plaza.filterCurated')}
+              </button>
+              <button
+                type="button"
+                className={!curatedOnly ? 'on' : ''}
+                onClick={() => setCuratedOnly(false)}
+              >
+                {t('plaza.filterAll')}
+              </button>
+            </div>
             <input
-              className="field h-9 w-52 text-xs"
+              className="field h-9 w-48 text-xs"
               value={query}
               placeholder={t('plaza.search')}
               onChange={(e) => setQuery(e.target.value)}
@@ -196,9 +227,14 @@ export function ModelPlazaView({
                       </div>
                       {g.models.map((m) => (
                         <div key={m.name} className="plaza-model-row tabular-nums">
-                          <code className="truncate" title={m.name}>
-                            {m.name}
-                          </code>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-[13px] font-medium text-ink" title={m.name}>
+                              {canonicalModelLabel(m.name)}
+                            </span>
+                            <code className="hidden truncate text-[11.5px] text-ink-3 sm:inline" title={m.name}>
+                              {m.name}
+                            </code>
+                          </div>
                           <span>{pricePerMillion(m.pricing?.input_price ?? m.official_pricing?.input_price)}</span>
                           <span>{pricePerMillion(m.pricing?.output_price ?? m.official_pricing?.output_price)}</span>
                           <span className="text-ink-2">{pricePerMillion(m.pricing?.cache_read_price ?? m.official_pricing?.cache_read_price)}</span>

@@ -1,10 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, errorText } from '../api';
 import { toBlocks, type AgentItem, type Block, type Question, type Session, type Turn } from '../agent';
 import { useI18n, type MessageKey } from '../i18n';
+import { AgentStatusLine } from './AgentStatusLine';
 import { Icon, type IconName } from './Icon';
 import { Markdown } from './Markdown';
+
+interface FoldSignal {
+  gen: number;
+  open: boolean;
+}
 
 /** Collapsible row: a quiet one-line summary that opens to the details. */
 function Fold({
@@ -12,15 +18,23 @@ function Fold({
   label,
   running,
   failed,
+  foldSignal,
   children,
 }: {
   icon: IconName;
   label: string;
   running?: boolean;
   failed?: boolean;
+  foldSignal?: FoldSignal;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (foldSignal && foldSignal.gen > 0 && children) {
+      setOpen(foldSignal.open);
+    }
+  }, [foldSignal, children]);
+
   return (
     <div className={`fold ${open ? 'open' : ''} ${failed ? 'failed' : ''}`}>
       <button className="fold-head" disabled={!children} onClick={() => setOpen((o) => !o)}>
@@ -38,13 +52,22 @@ type FileChange = Extract<AgentItem, { type: 'file_change' }>;
 type ExploreItem = Extract<AgentItem, { type: 'explore' }>;
 type Reasoning = Extract<AgentItem, { type: 'reasoning' }>;
 type Ask = Extract<AgentItem, { type: 'question' }>;
+type SteerMsg = Extract<AgentItem, { type: 'steer_message' }>;
 type OnAnswer = (request: string, answers: Record<string, string[]>) => Promise<void>;
 
 /**
  * The thinking summary. While it is being written it stays open and shows its
  * latest lines under a fade; once done it folds to "Thought for N s".
  */
-function Thinking({ item, live }: { item: Reasoning; live: boolean }) {
+function Thinking({
+  item,
+  live,
+  foldSignal,
+}: {
+  item: Reasoning;
+  live: boolean;
+  foldSignal?: FoldSignal;
+}) {
   const { t } = useI18n();
   const box = useRef<HTMLDivElement>(null);
   const [clipped, setClipped] = useState(false);
@@ -56,21 +79,23 @@ function Thinking({ item, live }: { item: Reasoning; live: boolean }) {
     setClipped(!!el && !!inner && inner.offsetHeight > el.clientHeight + 1);
   }, [item.text, streaming]);
   if (streaming) {
+    if (!item.text.trim()) return null;
     return (
       <div className="thinking-live">
-        <p className="shimmer text-[14px] font-semibold">{t('agent.thinking')}</p>
-        {item.text.trim() && (
-          <div ref={box} className={`thinking-live-text ${clipped ? 'clipped' : ''}`}>
-            <Markdown text={item.text} />
-          </div>
-        )}
+        <div ref={box} className={`thinking-live-text ${clipped ? 'clipped' : ''}`}>
+          <Markdown text={item.text} />
+        </div>
       </div>
     );
   }
   if (!item.text.trim()) return null;
   const secs = item.duration_ms ? Math.max(1, Math.round(item.duration_ms / 1000)) : 0;
   return (
-    <Fold icon="sparkle" label={secs ? t('agent.thoughtFor', { s: secs }) : t('agent.thought')}>
+    <Fold
+      icon="sparkle"
+      label={secs ? t('agent.thoughtFor', { s: secs }) : t('agent.thought')}
+      foldSignal={foldSignal}
+    >
       <Markdown text={item.text} />
     </Fold>
   );
@@ -134,11 +159,11 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
     );
   }
 
-    const optionsOf = (q: Question) => normalizeQuestionOptions(q.options);
-    const value = (q: Question) => {
-      const opts = optionsOf(q);
-      return picked[q.id] === OTHER || !opts.length ? (typed[q.id] ?? '').trim() : (picked[q.id] ?? '');
-    };
+  const optionsOf = (q: Question) => normalizeQuestionOptions(q.options);
+  const value = (q: Question) => {
+    const opts = optionsOf(q);
+    return picked[q.id] === OTHER || !opts.length ? (typed[q.id] ?? '').trim() : (picked[q.id] ?? '');
+  };
   const ready = qs.every((q) => value(q) !== '');
   const send = async (vals: Record<string, string>) => {
     setSending(true);
@@ -244,13 +269,33 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
   );
 }
 
-function Commands({ items }: { items: Cmd[] }) {
+function SteerBubble({ item }: { item: SteerMsg }) {
+  const { t } = useI18n();
+  const imgs = item.images ?? [];
+  return (
+    <div className="user-msg cb-steer-msg">
+      <span className="cb-steer-msg-tag">
+        {t(item.interrupt ? 'steer.interruptedTag' : 'steer.steeredTag')}
+      </span>
+      {imgs.length > 0 && (
+        <div className="user-images">
+          {imgs.map((src, i) => (
+            <img key={i} src={src} alt="" />
+          ))}
+        </div>
+      )}
+      {item.text && <p>{item.text}</p>}
+    </div>
+  );
+}
+
+function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((c) => c.status === 'in_progress');
   const failed = !running && items.some((c) => c.status === 'failed' || (c.exit_code ?? 0) !== 0);
   const label = running ? t('agent.cmdRunning') : items.length === 1 && failed ? t('agent.cmdFailed') : t('agent.cmdsDone', { n: items.length });
   return (
-    <Fold icon="terminal" label={label} running={running} failed={failed}>
+    <Fold icon="terminal" label={label} running={running} failed={failed} foldSignal={foldSignal}>
       {items.map((c) => (
         <div key={c.id} className="cmd">
           <code className="cmd-line">{c.command}</code>
@@ -261,11 +306,11 @@ function Commands({ items }: { items: Cmd[] }) {
   );
 }
 
-function Explores({ items }: { items: ExploreItem[] }) {
+function Explores({ items, foldSignal }: { items: ExploreItem[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((x) => x.status === 'in_progress');
   return (
-    <Fold icon="search" label={t('wb.explored', { n: items.length })} running={running}>
+    <Fold icon="search" label={t('wb.explored', { n: items.length })} running={running} foldSignal={foldSignal}>
       <ul className="file-list">
         {items.map((x) => (
           <li key={x.id}>
@@ -278,7 +323,15 @@ function Explores({ items }: { items: ExploreItem[] }) {
   );
 }
 
-function Files({ items, onInspectFile }: { items: FileChange[]; onInspectFile?: (path: string) => void }) {
+function Files({
+  items,
+  onInspectFile,
+  foldSignal,
+}: {
+  items: FileChange[];
+  onInspectFile?: (path: string) => void;
+  foldSignal?: FoldSignal;
+}) {
   const { t } = useI18n();
   const running = items.some((f) => f.status === 'in_progress');
   const changes = items.flatMap((f) => f.changes);
@@ -289,6 +342,7 @@ function Files({ items, onInspectFile }: { items: FileChange[]; onInspectFile?: 
       label={running ? t('agent.filesRunning') : t('agent.filesDone', { n: paths.size })}
       running={running}
       failed={items.some((f) => f.status === 'failed')}
+      foldSignal={foldSignal}
     >
       <ul className="file-list">
         {changes.map((c, i) => (
@@ -312,19 +366,39 @@ function Files({ items, onInspectFile }: { items: FileChange[]; onInspectFile?: 
   );
 }
 
-function Item({ item, live, onAnswer }: { item: AgentItem; live: boolean; onAnswer: OnAnswer }) {
+function Item({
+  item,
+  live,
+  onAnswer,
+  foldSignal,
+}: {
+  item: AgentItem;
+  live: boolean;
+  onAnswer: OnAnswer;
+  foldSignal?: FoldSignal;
+}) {
   const { t } = useI18n();
   switch (item.type) {
     case 'agent_message':
       return <Markdown text={item.text} />;
     case 'reasoning':
-      return <Thinking item={item} live={live} />;
+      return <Thinking item={item} live={live} foldSignal={foldSignal} />;
     case 'question':
       return <QuestionCard item={item} live={live} onAnswer={onAnswer} />;
+    case 'steer_message':
+      return <SteerBubble item={item} />;
     case 'web_search':
-      return <Fold icon="search" label={`${t('agent.searched')} · ${item.query}`} />;
+      return <Fold icon="search" label={`${t('agent.searched')} · ${item.query}`} foldSignal={foldSignal} />;
     case 'mcp_tool_call':
-      return <Fold icon="tool" label={t('agent.called', { name: item.tool })} running={item.status === 'in_progress'} failed={item.status === 'failed'} />;
+      return (
+        <Fold
+          icon="tool"
+          label={t('agent.called', { name: item.tool })}
+          running={item.status === 'in_progress'}
+          failed={item.status === 'failed'}
+          foldSignal={foldSignal}
+        />
+      );
     case 'todo_list':
       return (
         <div className="todo">
@@ -351,16 +425,18 @@ function BlockView({
   live,
   onAnswer,
   onInspectFile,
+  foldSignal,
 }: {
   block: Block;
   live: boolean;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
+  foldSignal?: FoldSignal;
 }) {
-  if (block.kind === 'commands') return <Commands items={block.items} />;
-  if (block.kind === 'files') return <Files items={block.items} onInspectFile={onInspectFile} />;
-  if (block.kind === 'explores') return <Explores items={block.items} />;
-  return <Item item={block.item} live={live} onAnswer={onAnswer} />;
+  if (block.kind === 'commands') return <Commands items={block.items} foldSignal={foldSignal} />;
+  if (block.kind === 'files') return <Files items={block.items} onInspectFile={onInspectFile} foldSignal={foldSignal} />;
+  if (block.kind === 'explores') return <Explores items={block.items} foldSignal={foldSignal} />;
+  return <Item item={block.item} live={live} onAnswer={onAnswer} foldSignal={foldSignal} />;
 }
 
 function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
@@ -393,26 +469,41 @@ function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
   );
 }
 
+function turnHasFoldables(blocks: Block[], live: boolean): boolean {
+  return blocks.some((b) => {
+    if (b.kind === 'commands' || b.kind === 'files' || b.kind === 'explores') return true;
+    const item = b.item;
+    if (item.type === 'reasoning') {
+      return Boolean(item.text.trim()) && !(live && item.status === 'in_progress');
+    }
+    return false;
+  });
+}
+
 function TurnView({
   turn,
   onSignIn,
   onAnswer,
   onInspectFile,
+  onStop,
+  foldSignal,
+  onToggleFolds,
 }: {
   turn: Turn;
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
+  onStop?: () => void;
+  foldSignal: FoldSignal;
+  onToggleFolds: () => void;
 }) {
   const { t } = useI18n();
   // Models sometimes send a whitespace-only message before the real one; it would only leave a gap.
   const shown = turn.items.filter((x) => !(x.type === 'agent_message' && !x.text.trim()));
-  const blocks = toBlocks(shown);
-  const last = shown[shown.length - 1];
+  const blocks = useMemo(() => toBlocks(shown), [shown]);
   const live = turn.status === 'running';
-  // Something already shows the work under way: a running step, or a question waiting on the user.
-  const busy = !!last && 'status' in last && (last.status === 'in_progress' || last.status === 'pending');
-  const thinking = live && !busy;
+  const hasFolds = useMemo(() => turnHasFoldables(blocks, live), [blocks, live]);
+
   return (
     <div className="turn">
       <div className="user-msg">
@@ -427,7 +518,13 @@ function TurnView({
       </div>
       {blocks.map((b, i) => (
         <div key={i} className="turn-block">
-          <BlockView block={b} live={live} onAnswer={onAnswer} onInspectFile={onInspectFile} />
+          <BlockView
+            block={b}
+            live={live}
+            onAnswer={onAnswer}
+            onInspectFile={onInspectFile}
+            foldSignal={foldSignal}
+          />
         </div>
       ))}
       {turn.runtime !== undefined && (
@@ -435,7 +532,15 @@ function TurnView({
           {turn.runtime === null ? t('agent.preparing') : t('agent.preparingPct', { pct: turn.runtime })}
         </p>
       )}
-      {thinking && turn.runtime === undefined && <p className="shimmer text-[14px] font-semibold">{t('agent.thinking')}</p>}
+      {live && turn.runtime === undefined && (
+        <AgentStatusLine
+          turn={turn}
+          hasFolds={hasFolds}
+          foldsExpanded={foldSignal.open}
+          onToggleFolds={onToggleFolds}
+          onStop={onStop}
+        />
+      )}
       {turn.status === 'stopped' && <p className="text-[13px] text-ink-3">{t('agent.stopped')}</p>}
       {turn.status === 'failed' && turn.failure && <Failure turn={turn} onSignIn={onSignIn} />}
     </div>
@@ -447,15 +552,58 @@ export function Conversation({
   onSignIn,
   onAnswer,
   onInspectFile,
+  onStop,
+  isPrimary = true,
 }: {
   session: Session;
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
+  onStop?: () => void;
+  isPrimary?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const last = session.turns[session.turns.length - 1];
+  const isRunning = last?.status === 'running';
+  const [foldSignal, setFoldSignal] = useState<FoldSignal>({ gen: 0, open: false });
+
+  const toggleAllFolds = useCallback(() => {
+    setFoldSignal((prev) => ({ gen: prev.gen + 1, open: !prev.open }));
+  }, []);
+
+  useEffect(() => {
+    setFoldSignal({ gen: 0, open: false });
+  }, [session.id]);
+
+  // Global keyboard shortcuts: Cmd/Ctrl+O toggles all folds; Esc stops running turn when not editing/in menu.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const active = document.activeElement;
+      const inMyPane = Boolean(active && scroller.current?.closest('.cb-wb-pane')?.contains(active));
+      const inAnyPane = Boolean(active?.closest?.('.cb-wb-pane'));
+      if (!inMyPane && !(isPrimary && !inAnyPane)) return;
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        toggleAllFolds();
+        return;
+      }
+      if (e.key === 'Escape' && isRunning && onStop && !e.defaultPrevented) {
+        if (document.querySelector('[role="menu"], [role="dialog"]')) return;
+        if (
+          (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
+          active.value.trim() !== ''
+        ) {
+          return;
+        }
+        e.preventDefault();
+        onStop();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [isPrimary, isRunning, onStop, toggleAllFolds]);
 
   // Follow the output while the reader is at the bottom; leave them be if they scrolled up.
   useEffect(() => {
@@ -477,7 +625,16 @@ export function Conversation({
     >
       <div className="conversation-column">
         {session.turns.map((turn, i) => (
-          <TurnView key={i} turn={turn} onSignIn={onSignIn} onAnswer={onAnswer} onInspectFile={onInspectFile} />
+          <TurnView
+            key={i}
+            turn={turn}
+            onSignIn={onSignIn}
+            onAnswer={onAnswer}
+            onInspectFile={onInspectFile}
+            onStop={i === session.turns.length - 1 ? onStop : undefined}
+            foldSignal={foldSignal}
+            onToggleFolds={toggleAllFolds}
+          />
         ))}
         {last && <div className="h-2" />}
       </div>

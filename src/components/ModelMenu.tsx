@@ -1,25 +1,16 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentModels } from '../agent';
 import { EFFORTS } from '../agent';
 import { vendorOf } from '../brands';
-import { useI18n } from '../i18n';
+import { canonicalModelLabel, groupCuratedModels, modelTagOf } from '../curatedModels';
+import { useI18n, type MessageKey } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Icon } from './Icon';
 import { Logo } from './Logo';
-import { useEffect, useRef, useState } from 'react';
 
 /** Human-friendly display label for any relay model id (DeepSeek, Claude, GPT, Gemini, Grok, etc.). */
 export function modelName(id: string): string {
-  if (!id) return '—';
-  return id
-    .split('-')
-    .map((part, i) => {
-      if (i === 0 && /^gpt$/i.test(part)) return 'GPT';
-      if (i === 0 && /^deepseek$/i.test(part)) return 'DeepSeek';
-      if (i === 0 && /^glm$/i.test(part)) return 'GLM';
-      if (/^v\d/i.test(part)) return part.toUpperCase();
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    })
-    .join(' ');
+  return canonicalModelLabel(id);
 }
 
 export function ModelMenu({
@@ -42,12 +33,23 @@ export function ModelMenu({
   const { effort } = agent;
   const activeVendor = vendorOf(model);
 
+  const vendorGroups = useMemo(
+    () => groupCuratedModels(models?.models ?? []),
+    [models?.models],
+  );
+  const multiVendor = vendorGroups.length > 1;
+
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
       if (!wrap.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
@@ -64,7 +66,7 @@ export function ModelMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('agent.modelMenu')}
-        disabled={!models?.models.length}
+        disabled={!vendorGroups.length}
         onClick={() => setOpen((o) => !o)}
       >
         {activeVendor.logo ? (
@@ -72,21 +74,22 @@ export function ModelMenu({
         ) : (
           <Icon name="bolt" className="size-[14px] shrink-0" />
         )}
-        <span className="min-w-0 max-w-[140px] truncate">{model ? modelName(model) : '—'}</span>
+        <span className="min-w-0 max-w-[152px] truncate">
+          {model ? canonicalModelLabel(model) : '—'}
+        </span>
         <span className="cb-effort-tag shrink-0 text-ink-3">· {t(`effort.${effort}`)}</span>
         <Icon name="chevronDown" className="size-3 shrink-0" />
       </button>
-      {open && models && (
-        <div className="menu model-menu max-h-[380px] overflow-y-auto" role="menu">
+
+      {open && vendorGroups.length > 0 && (
+        <div className="menu model-menu cb-curated-model-menu" role="menu">
           <div className="menu-label">{t('agent.effort')}</div>
           <div className="grid grid-cols-4 gap-1 px-1.5 pb-1.5">
             {EFFORTS.map((e) => (
               <button
                 key={e}
                 type="button"
-                className={`rounded-md px-2 py-1 text-center text-xs font-medium transition-colors ${
-                  e === effort ? 'bg-ink text-paper' : 'bg-black/5 text-ink-2 hover:text-ink dark:bg-white/10'
-                }`}
+                className={`cb-effort-pill ${e === effort ? 'is-on' : ''}`}
                 role="menuitemradio"
                 aria-checked={e === effort}
                 onClick={() => {
@@ -98,33 +101,62 @@ export function ModelMenu({
               </button>
             ))}
           </div>
+
           <div className="menu-sep" />
-          <div className="menu-label">{t('agent.model')}</div>
-          <div className="max-h-[240px] overflow-y-auto">
-            {models.models.map((m) => {
-              const v = vendorOf(m);
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  className="menu-item"
-                  role="menuitemradio"
-                  aria-checked={m === model}
-                  onClick={() => {
-                    selectModel(m);
-                    setOpen(false);
-                  }}
-                >
-                  {v.logo ? (
-                    <Logo id={v.logo} className="size-3.5 shrink-0" />
-                  ) : (
-                    <Icon name="sparkle" className="size-3.5 shrink-0" />
-                  )}
-                  <span className="flex-1 truncate">{modelName(m)}</span>
-                  {m === model && <Icon name="check" className="size-3.5" />}
-                </button>
-              );
-            })}
+
+          <div className="cb-model-groups">
+            {vendorGroups.map((group, gi) => (
+              <div key={group.vendorId} className="cb-model-group">
+                {gi > 0 && <div className="menu-sep" />}
+                {multiVendor ? (
+                  <div className="cb-model-vendor-head">
+                    {group.logo ? (
+                      <Logo id={group.logo} className="size-3 shrink-0" />
+                    ) : (
+                      <Icon name="sparkle" className="size-3 shrink-0" />
+                    )}
+                    <span>{group.vendorName}</span>
+                  </div>
+                ) : (
+                  <div className="menu-label">{t('agent.model')}</div>
+                )}
+                {group.models.map((m) => {
+                  const selected = m === model;
+                  const tag = modelTagOf(m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`menu-item cb-model-option ${selected ? 'is-selected' : ''}`}
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        selectModel(m);
+                        setOpen(false);
+                      }}
+                    >
+                      {!multiVendor &&
+                        (group.logo ? (
+                          <Logo id={group.logo} className="size-3.5 shrink-0" />
+                        ) : (
+                          <Icon name="sparkle" className="size-3.5 shrink-0" />
+                        ))}
+                      <span className="min-w-0 flex-1 truncate">
+                        {canonicalModelLabel(m, { compact: multiVendor })}
+                      </span>
+                      {tag && (
+                        <span className={`cb-model-tag cb-model-tag--${tag}`}>
+                          {t(`model.tag.${tag}` as MessageKey)}
+                        </span>
+                      )}
+                      <span className="cb-model-check" aria-hidden>
+                        {selected && <Icon name="check" className="size-3.5" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         </div>
       )}

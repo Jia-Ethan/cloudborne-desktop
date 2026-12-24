@@ -46,6 +46,8 @@ export function WorkbenchView({
   // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
   const effectiveWorkdir = session ? (session.workdir ?? null) : agent.workdir;
   const primaryRunning = agent.isRunning(agent.currentId);
+  const primaryAwaiting = agent.isAwaitingInput(agent.currentId);
+  const splitAwaiting = agent.isAwaitingInput(agent.splitId);
   const worktreePending = agent.isWorktreePending(agent.currentId);
   const [refreshTick, setRefreshTick] = useState(0);
   const mountedRef = useRef(false);
@@ -238,6 +240,9 @@ export function WorkbenchView({
           >
             <Icon name="split" className="size-3.5" />
             <span className="cb-wb-toolbar-label">{agent.splitOpen ? t('wb.splitClose') : t('wb.splitToggle')}</span>
+            {splitAwaiting && !agent.splitOpen && (
+              <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>
+            )}
           </button>
 
           <span className="mx-0.5 h-3.5 w-px bg-line" aria-hidden />
@@ -327,11 +332,19 @@ export function WorkbenchView({
             </div>
           ) : (
             <div className="task-session">
+              {primaryAwaiting && agent.splitOpen && (
+                <div className="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-ink-2">
+                  <span className="truncate font-medium">{session.title}</span>
+                  <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>
+                </div>
+              )}
               <Conversation
                 session={session}
                 onSignIn={onSignIn}
                 onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
                 onInspectFile={inspectChangedFile}
+                onStop={() => agent.stop(session.id)}
+                isPrimary
               />
               <div className="composer-dock">
                 <Composer agent={agent} continuing slot="primary" />
@@ -374,11 +387,14 @@ export function WorkbenchView({
               </div>
             ) : (
               <div className="task-session">
-                <div className="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-ink-2">
-                  <span className="truncate font-medium">{splitSession.title}</span>
+                <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-1.5 text-xs text-ink-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-medium">{splitSession.title}</span>
+                    {splitAwaiting && <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>}
+                  </div>
                   <button
                     type="button"
-                    className="text-ink-3 hover:text-ink"
+                    className="shrink-0 text-ink-3 hover:text-ink"
                     onClick={() => void agent.selectSplit(null)}
                   >
                     + {t('wb.splitNew')}
@@ -391,6 +407,8 @@ export function WorkbenchView({
                   onInspectFile={
                     splitSession.workdir && splitSession.workdir === effectiveWorkdir ? inspectChangedFile : undefined
                   }
+                  onStop={() => agent.stop(splitSession.id)}
+                  isPrimary={false}
                 />
                 <div className="composer-dock">
                   <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} />

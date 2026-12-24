@@ -8,6 +8,7 @@ import { ModelMenu } from './ModelMenu';
 
 const MAX_IMAGES = 4;
 const MAX_BYTES = 8 * 1024 * 1024;
+const MOD_KEY = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
 const HARNESS_LOGO: Record<string, LogoId> = {
   builtin: 'cloudborne',
@@ -74,14 +75,21 @@ export function Composer({
   const [harnessMenu, setHarnessMenu] = useState(false);
   const harnessWrap = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const running = agent.isRunning(targetSessionId);
+  const queued = agent.getQueuedSteers(targetSessionId);
 
   useEffect(() => {
     if (!harnessMenu) return;
     const onDown = (e: PointerEvent) => {
       if (!harnessWrap.current?.contains(e.target as Node)) setHarnessMenu(false);
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setHarnessMenu(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setHarnessMenu(false);
+      }
+    };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
@@ -100,7 +108,9 @@ export function Composer({
     targetSummary?.harness ??
     (slot === 'split' ? agent.splitHarness : agent.harness);
 
-  const canSend = !running && !!slotModel && (draft.trim() !== '' || images.length > 0);
+  const hasInput = draft.trim() !== '' || images.length > 0;
+  const canSend = !running && !!slotModel && hasInput;
+  const canSteer = running && !!targetSessionId && hasInput;
   const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin || h.id === activeHarness);
 
   const add = async (files: FileList | File[]) => {
@@ -127,6 +137,37 @@ export function Composer({
       });
   };
 
+  const submitSteer = (interrupt: boolean) => {
+    if (!canSteer) return;
+    const promptText = draft.trim();
+    const promptImages = images;
+    updateDraft(() => ({ text: '', images: [] }));
+    void agent
+      .steer(promptText, promptImages, {
+        slot,
+        sessionId: targetSessionId,
+        interrupt,
+      })
+      .then((accepted) => {
+        if (!accepted) {
+          updateDraft((cur) => (cur.text || cur.images.length ? cur : { text: promptText, images: promptImages }));
+        }
+      });
+  };
+
+  const recallSteer = async (steerId?: string) => {
+    if (!targetSessionId) return;
+    const item = steerId
+      ? await agent.cancelSteer(targetSessionId, steerId)
+      : await agent.recallLastSteer(targetSessionId);
+    if (!item) return;
+    updateDraft((cur) => ({
+      text: cur.text.trim() ? `${item.prompt}\n${cur.text}` : item.prompt,
+      images: [...item.images, ...cur.images].slice(0, MAX_IMAGES),
+    }));
+    textareaRef.current?.focus();
+  };
+
   const activeHarnessInfo =
     agent.harnesses.find((h) => h.id === activeHarness) ?? {
       id: 'builtin',
@@ -135,7 +176,7 @@ export function Composer({
 
   return (
     <div
-      className={`composer ${dropping ? 'dropping' : ''}`}
+      className={`composer ${dropping ? 'dropping' : ''} ${running ? 'is-running' : ''}`}
       onDragOver={(e: DragEvent) => {
         e.preventDefault();
         setDropping(true);
@@ -147,6 +188,45 @@ export function Composer({
         void add(e.dataTransfer.files);
       }}
     >
+      {queued.length > 0 && (
+        <div className="cb-steer-queue" role="region" aria-label={t('steer.queuedBadge')}>
+          {queued.map((q) => (
+            <div key={q.id} className="cb-steer-pill">
+              <span className="cb-steer-dot" aria-hidden />
+              <span className="cb-steer-badge">{t('steer.queuedBadge')}</span>
+              <span className="cb-steer-text">
+                {q.prompt || `(${q.images.length} image${q.images.length > 1 ? 's' : ''})`}
+              </span>
+              <div className="cb-steer-actions">
+                <button
+                  type="button"
+                  className="cb-steer-btn"
+                  onClick={() => void recallSteer(q.id)}
+                >
+                  {t('steer.edit')}
+                </button>
+                <button
+                  type="button"
+                  className="cb-steer-btn is-accent"
+                  onClick={() => void agent.promoteSteerToInterrupt(targetSessionId, q.id, slot)}
+                >
+                  {t('steer.now')}
+                </button>
+                <button
+                  type="button"
+                  className="cb-steer-close"
+                  aria-label={t('steer.cancel')}
+                  title={t('steer.cancel')}
+                  onClick={() => void agent.cancelSteer(targetSessionId, q.id)}
+                >
+                  <Icon name="close" className="size-3" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {images.length > 0 && (
         <div className="composer-images">
           {images.map((a, i) => (
@@ -164,10 +244,17 @@ export function Composer({
         </div>
       )}
       <textarea
+        ref={textareaRef}
         value={draft}
         rows={2}
         autoFocus={slot === 'primary'}
-        placeholder={continuing ? t('agent.placeholderContinue') : t('wb.placeholder')}
+        placeholder={
+          running
+            ? t('steer.placeholderRunning', { mod: MOD_KEY })
+            : continuing
+              ? t('agent.placeholderContinue')
+              : t('wb.placeholder')
+        }
         onChange={(e) => updateDraft((d) => ({ ...d, text: e.target.value }))}
         onPaste={(e: ClipboardEvent) => {
           const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
@@ -177,9 +264,27 @@ export function Composer({
           }
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === 'ArrowUp' && draft === '' && images.length === 0 && queued.length > 0) {
             e.preventDefault();
-            submit();
+            void recallSteer();
+            return;
+          }
+          if (e.key === 'Escape' && running && draft.trim() === '' && images.length === 0) {
+            e.preventDefault();
+            agent.stop(targetSessionId);
+            return;
+          }
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            if (running) submitSteer(true);
+            else submit();
+            return;
+          }
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            if (running) submitSteer(false);
+            else submit();
           }
         }}
       />
@@ -268,15 +373,40 @@ export function Composer({
         )}
 
         {running ? (
-          <button
-            type="button"
-            className="send-button"
-            aria-label={t('agent.stop')}
-            title={t('agent.stop')}
-            onClick={() => agent.stop(targetSessionId)}
-          >
-            <span className="stop-square" />
-          </button>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {canSteer && (
+              <button
+                type="button"
+                className="cb-stop-secondary"
+                aria-label={t('agent.stop')}
+                title={t('agent.stop')}
+                onClick={() => agent.stop(targetSessionId)}
+              >
+                <span className="stop-square" />
+              </button>
+            )}
+            {canSteer ? (
+              <button
+                type="button"
+                className="send-button cb-send-steer"
+                aria-label={t('steer.queueSend')}
+                title={t('steer.queueSend')}
+                onClick={() => submitSteer(false)}
+              >
+                <Icon name="arrowUp" className="size-4" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="send-button"
+                aria-label={t('agent.stop')}
+                title={t('agent.stop')}
+                onClick={() => agent.stop(targetSessionId)}
+              >
+                <span className="stop-square" />
+              </button>
+            )}
+          </div>
         ) : (
           <button
             type="button"

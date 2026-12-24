@@ -100,7 +100,9 @@ export function TaskList({
         ) : (
           <>
             <button className="recent-open" onClick={() => onOpen(s.id)} onDoubleClick={() => setRenaming(s.id)}>
-              {agent.isRunning(s.id) ? (
+              {agent.isAwaitingInput(s.id) ? (
+                <span className="recent-awaiting" title={t('status.awaitingBadge')} />
+              ) : agent.isRunning(s.id) ? (
                 <span className="recent-live" />
               ) : agent.isUnread(s.id) ? (
                 <span className="recent-unread" title={t('agent.unread')} />
@@ -108,11 +110,13 @@ export function TaskList({
                 <Logo id={logo} className="size-3.5 shrink-0 opacity-80" />
               ) : null}
               <span className="min-w-0 flex-1 truncate">{label(s)}</span>
-              {(s.worktree_branch || repo) && (
+              {agent.isAwaitingInput(s.id) ? (
+                <span className="cb-awaiting-pill cb-awaiting-pill--rail">{t('status.awaitingBadge')}</span>
+              ) : (s.worktree_branch || repo) ? (
                 <span className="cb-task-repo-chip" title={s.workdir ?? undefined}>
                   {s.worktree_branch ? '⎇' : repo}
                 </span>
-              )}
+              ) : null}
             </button>
             <button
               className="recent-more"

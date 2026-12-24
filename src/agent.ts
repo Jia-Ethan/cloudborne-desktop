@@ -52,7 +52,29 @@ export type AgentItem =
       answers?: Record<string, string[]>;
       status: 'pending' | 'answered' | 'expired';
     }
+  | {
+      id: string;
+      type: 'steer_message';
+      text: string;
+      images?: string[];
+      interrupt?: boolean;
+    }
   | { id: string; type: 'error'; message: string };
+
+export type ActivityPhase =
+  | 'thinking'
+  | 'exploring'
+  | 'editing'
+  | 'command'
+  | 'asking'
+  | 'responding';
+
+export interface TurnActivity {
+  phase: ActivityPhase;
+  tool?: string | null;
+  target?: string | null;
+  streamed_chars: number;
+}
 
 /** Why a turn failed, so the card can say what to do about it. */
 export type FailureKind = 'balance' | 'auth' | 'rate' | 'runtime' | 'network' | 'other';
@@ -67,6 +89,14 @@ export type AgentEvent =
       harness?: string | null;
       model?: string | null;
     }
+  | {
+      type: 'activity';
+      phase: ActivityPhase;
+      tool?: string | null;
+      target?: string | null;
+      streamed_chars: number;
+    }
+  | { type: 'steer_consumed'; ids: string[] }
   | { type: 'item'; item: AgentItem }
   /** Streamed text: `field` of item `id` grows by `text`. */
   | { type: 'delta'; id: string; item_type: AgentItem['type']; field: 'text' | 'aggregated_output'; text: string }
@@ -86,6 +116,10 @@ export interface Turn {
   failure?: { kind: FailureKind; message: string };
   /** Download progress while the Codex runtime is being fetched. */
   runtime?: number | null;
+  /** Client epoch ms when this live turn started (transient). */
+  started_at?: number;
+  /** Real-time stage & stream telemetry for the active spinner bar (transient). */
+  activity?: TurnActivity;
 }
 
 export interface Session {
@@ -117,6 +151,14 @@ export interface Attachment {
   name: string;
   /** Data URL. */
   data: string;
+}
+
+export interface QueuedSteerItem {
+  id: string;
+  prompt: string;
+  images: Attachment[];
+  createdAt: number;
+  backendAccepted?: boolean;
 }
 
 export interface HarnessInfo {
@@ -173,7 +215,61 @@ export const agentApi = {
   stop: (id: string) => invoke<void>('agent_stop', { id }),
   answer: (session: string, request: string, answers: Record<string, string[]>) =>
     invoke<void>('agent_answer', { session, request, answers }),
+  steer: (opts: {
+    session: string;
+    id: string;
+    prompt: string;
+    images: Attachment[];
+    interrupt?: boolean;
+  }) => invoke<{ accepted: boolean }>('agent_steer', { options: opts }),
+  cancelSteer: (session: string, steerId: string) =>
+    invoke<boolean>('agent_cancel_steer', { session, steerId }),
 };
+
+/** Whether a live turn is paused waiting for the user's answer or shell approval. */
+export function isTurnAwaitingInput(turn: Turn | null | undefined): boolean {
+  if (!turn || turn.status !== 'running') return false;
+  return turn.items.some((item) => item.type === 'question' && item.status === 'pending');
+}
+
+function inferActivityFromItem(
+  item: AgentItem,
+  prev?: TurnActivity,
+): TurnActivity | undefined {
+  const chars = prev?.streamed_chars ?? 0;
+  switch (item.type) {
+    case 'question':
+      if (item.status === 'pending') return { phase: 'asking', tool: 'request_user_input', target: null, streamed_chars: chars };
+      return prev?.phase === 'asking' ? { phase: 'thinking', streamed_chars: chars } : prev;
+    case 'command_execution':
+      if (item.status === 'in_progress') {
+        return { phase: 'command', tool: 'exec', target: item.command, streamed_chars: chars };
+      }
+      return prev;
+    case 'file_change':
+      if (item.status === 'in_progress') {
+        return { phase: 'editing', tool: 'edit_file', target: item.changes[0]?.path ?? null, streamed_chars: chars };
+      }
+      return prev;
+    case 'explore':
+      if (item.status === 'in_progress') {
+        return { phase: 'exploring', tool: item.kind, target: item.target, streamed_chars: chars };
+      }
+      return prev;
+    case 'reasoning':
+      if (item.status === 'in_progress') {
+        return { phase: 'thinking', streamed_chars: Math.max(chars, item.text.length) };
+      }
+      return prev;
+    case 'agent_message':
+      if (item.status === 'in_progress') {
+        return { phase: 'responding', streamed_chars: Math.max(chars, item.text.length) };
+      }
+      return prev;
+    default:
+      return prev;
+  }
+}
 
 /** Codex re-sends an item as it grows; replace by id, else append. */
 export function applyItem(items: AgentItem[], item: AgentItem): AgentItem[] {
@@ -200,17 +296,53 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
     case 'runtime':
       return { ...turn, runtime: e.percent };
     case 'session':
+    case 'steer_consumed':
       return turn;
-    case 'item':
-      return { ...turn, runtime: undefined, items: applyItem(turn.items, e.item) };
-    case 'delta':
-      return { ...turn, runtime: undefined, items: applyDelta(turn.items, e) };
+    case 'activity':
+      return {
+        ...turn,
+        runtime: undefined,
+        activity: {
+          phase: e.phase,
+          tool: e.tool,
+          target: e.target,
+          streamed_chars: Math.max(turn.activity?.streamed_chars ?? 0, e.streamed_chars),
+        },
+      };
+    case 'item': {
+      const items = applyItem(turn.items, e.item);
+      const activity = inferActivityFromItem(e.item, turn.activity);
+      return { ...turn, runtime: undefined, items, ...(activity !== undefined ? { activity } : {}) };
+    }
+    case 'delta': {
+      const items = applyDelta(turn.items, e);
+      const prevChars = turn.activity?.streamed_chars ?? 0;
+      const phase: ActivityPhase =
+        e.item_type === 'reasoning'
+          ? 'thinking'
+          : e.item_type === 'command_execution'
+            ? 'command'
+            : e.item_type === 'agent_message'
+              ? 'responding'
+              : (turn.activity?.phase ?? 'thinking');
+      return {
+        ...turn,
+        runtime: undefined,
+        items,
+        activity: {
+          phase,
+          tool: phase === turn.activity?.phase ? turn.activity?.tool : null,
+          target: phase === turn.activity?.phase ? turn.activity?.target : null,
+          streamed_chars: prevChars + e.text.length,
+        },
+      };
+    }
     case 'done':
-      return { ...turn, status: 'done', runtime: undefined };
+      return { ...turn, status: 'done', runtime: undefined, activity: undefined };
     case 'stopped':
-      return { ...turn, status: 'stopped', runtime: undefined };
+      return { ...turn, status: 'stopped', runtime: undefined, activity: undefined };
     case 'failed':
-      return { ...turn, status: 'failed', runtime: undefined, failure: { kind: e.kind, message: e.message } };
+      return { ...turn, status: 'failed', runtime: undefined, activity: undefined, failure: { kind: e.kind, message: e.message } };
   }
 }
 
