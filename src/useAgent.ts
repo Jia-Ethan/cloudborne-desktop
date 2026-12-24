@@ -188,6 +188,110 @@ export interface PendingAgentStepUp {
   fromQueueEntry?: SteerQueueEntry;
 }
 
+/** A slot may change harness and open New Task before React renders either change. */
+function useModelCatalog(
+  slot: 'primary' | 'split',
+  station: string,
+  sessionIdRef: { current: string | null },
+) {
+  const split = slot === 'split';
+  const [harness, setHarness] = useState(() =>
+    (split && localStorage.getItem(`${SPLIT_HARNESS_KEY}.${station}`)) ||
+    localStorage.getItem(`${HARNESS_KEY}.${station}`) || 'builtin',
+  );
+  const harnessRef = useRef(harness);
+  const [model, setModel] = useState('');
+  const [error, setError] = useState('');
+  const [loaded, setLoaded] = useState<{ harness: string; catalog: AgentModels } | null>(null);
+  const loadedRef = useRef(loaded);
+  const request = useRef(0);
+  const loading = useRef(false);
+
+  const savedModel = useCallback((key: string, target: string) => {
+    const primary = localStorage.getItem(`${MODEL_KEY}.${key}.${target}`);
+    return split
+      ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}`) ?? primary ??
+        localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}`) ?? localStorage.getItem(`${MODEL_KEY}.${key}`)
+      : primary ?? localStorage.getItem(`${MODEL_KEY}.${key}`) ?? localStorage.getItem(MODEL_KEY);
+  }, [split]);
+
+  const reset = useCallback((target: string) => {
+    request.current++;
+    loading.current = false;
+    harnessRef.current = target;
+    setHarness(target);
+    loadedRef.current = null;
+    setLoaded(null);
+    setModel('');
+    setError('');
+  }, []);
+
+  const catalogFor = useCallback((target: string) => {
+    const current = loadedRef.current;
+    return current?.harness === target ? current.catalog : null;
+  }, []);
+
+  const reload = useCallback(
+    (target: string, key: string, preferred?: string | null, expectedSession?: string | null) => {
+      if (target !== harnessRef.current) reset(target);
+      if (preferred) setModel(preferred);
+      const id = ++request.current;
+      loading.current = true;
+      setError('');
+      agentApi.models(target).then((catalog) => {
+        if (id !== request.current) return;
+        loading.current = false;
+        loadedRef.current = { harness: target, catalog };
+        setLoaded(loadedRef.current);
+        const matches = expectedSession === undefined || sessionIdRef.current === expectedSession;
+        const saved = savedModel(key, target);
+        setModel((cur) => {
+          if (matches && isSessionModelAvailable(catalog, preferred)) return preferred;
+          if (saved && catalog.models.includes(saved)) return saved;
+          if (cur && catalog.models.includes(cur)) return cur;
+          return pickPreferredDefaultModel(catalog);
+        });
+      }).catch((e) => {
+        if (id !== request.current) return;
+        loading.current = false;
+        setError(errorText(e, ''));
+      });
+    },
+    [reset, savedModel, sessionIdRef],
+  );
+
+  const newTask = useCallback((target: string, key: string) => {
+    const catalog = catalogFor(target);
+    if (!catalog) {
+      setModel('');
+      reload(target, key, null, null);
+      return;
+    }
+    // A late legacy-session response must not overwrite the new task's selection.
+    request.current++;
+    loading.current = false;
+    const saved = savedModel(key, target);
+    setModel((cur) => {
+      if (cur && catalog.models.includes(cur)) return cur;
+      if (saved && catalog.models.includes(saved)) return saved;
+      return pickPreferredDefaultModel(catalog);
+    });
+  }, [catalogFor, reload, savedModel]);
+
+  const catalogForSteer = useCallback((target: string, key: string) => {
+    // An off-screen session uses its frozen route. Never change the visible slot for it.
+    if (target !== harnessRef.current) return null;
+    const catalog = catalogFor(target);
+    if (!catalog && !loading.current) reload(target, key);
+    return catalog;
+  }, [catalogFor, reload]);
+
+  return {
+    harness, harnessRef, model, setModel, error, reset, reload, newTask, catalogForSteer,
+    models: loaded?.harness === harness ? loaded.catalog : null,
+  };
+}
+
 export function useAgent(lang: string, accountKey: string | number | null) {
   const st = stationOf(accountKey);
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
@@ -197,25 +301,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [splitOpen, setSplitOpen] = useState(false);
 
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>(FALLBACK_HARNESSES);
-  const [harness, setHarnessState] = useState<string>(() => localStorage.getItem(`${HARNESS_KEY}.${st}`) || 'builtin');
-  const [splitHarness, setSplitHarnessState] = useState<string>(
-    () => localStorage.getItem(`${SPLIT_HARNESS_KEY}.${st}`) || localStorage.getItem(`${HARNESS_KEY}.${st}`) || 'builtin',
-  );
   const [workdir, setWorkdirState] = useState<string | null>(() => loadScopedWorkdir(accountKey));
   const [recentWorkdirs, setRecentWorkdirs] = useState<string[]>(() => loadRecentWorkdirs(accountKey));
   const [clarify, setClarifyState] = useState<boolean>(() => loadClarifyPref(accountKey));
   const [useWorktree, setUseWorktree] = useState(false);
   const [pendingWorktrees, setPendingWorktrees] = useState<ReadonlySet<string>>(new Set());
-
-  const [models, setModels] = useState<AgentModels | null>(null);
-  const [modelsError, setModelsError] = useState('');
-  const [model, setModelState] = useState(() => localStorage.getItem(`${MODEL_KEY}.${st}`) ?? localStorage.getItem(MODEL_KEY) ?? '');
-
-  const [splitModels, setSplitModels] = useState<AgentModels | null>(null);
-  const [splitModelsError, setSplitModelsError] = useState('');
-  const [splitModel, setSplitModelState] = useState(
-    () => localStorage.getItem(`${SPLIT_MODEL_KEY}.${st}`) ?? localStorage.getItem(`${MODEL_KEY}.${st}`) ?? '',
-  );
 
   const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) as Effort) || 'medium');
   const [drafts, setDraftsState] = useState<Record<string, Draft>>({});
@@ -246,20 +336,19 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   summariesRef.current = summaries;
   const openRef = useRef(open);
   openRef.current = open;
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
-  const splitModelsRef = useRef(splitModels);
-  splitModelsRef.current = splitModels;
-  const harnessRef = useRef(harness);
-  harnessRef.current = harness;
-  const splitHarnessRef = useRef(splitHarness);
-  splitHarnessRef.current = splitHarness;
+  const {
+    harness, harnessRef, models, model, error: modelsError, setModel: setModelState,
+    reload: reloadModels, reset: resetModels, newTask: newTaskModels, catalogForSteer: primaryCatalogForSteer,
+  } = useModelCatalog('primary', st, currentIdRef);
+  const {
+    harness: splitHarness, harnessRef: splitHarnessRef, models: splitModels, model: splitModel,
+    error: splitModelsError, setModel: setSplitModelState, reload: reloadSplitModels,
+    reset: resetSplitModels, newTask: newSplitTaskModels, catalogForSteer: splitCatalogForSteer,
+  } = useModelCatalog('split', st, splitIdRef);
   const accountKeyRef = useRef(accountKey);
   accountKeyRef.current = accountKey;
 
   const genRef = useRef(0);
-  const modelReqRef = useRef(0);
-  const splitModelReqRef = useRef(0);
   const primarySelectSeqRef = useRef(0);
   const splitSelectSeqRef = useRef(0);
   const sessionTurnEpochRef = useRef<Record<string, number>>({});
@@ -293,61 +382,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     if (id) markRead(id);
   }, []);
 
-  const reloadModels = useCallback(
-    (forHarness: string, stationKey: string, preferredModel?: string | null, expectedSessionId?: string | null) => {
-      const reqId = ++modelReqRef.current;
-      setModelsError('');
-      agentApi
-        .models(forHarness)
-        .then((m) => {
-          if (reqId !== modelReqRef.current) return;
-          setModels(m);
-          const sessionStillMatches =
-            expectedSessionId === undefined || currentIdRef.current === expectedSessionId;
-          const saved = localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ?? localStorage.getItem(`${MODEL_KEY}.${stationKey}`) ?? '';
-          setModelState((cur) => {
-            if (sessionStillMatches && isSessionModelAvailable(m, preferredModel)) return preferredModel;
-            if (saved && m.models.includes(saved)) return saved;
-            if (cur && m.models.includes(cur)) return cur;
-            return pickPreferredDefaultModel(m);
-          });
-        })
-        .catch((e) => {
-          if (reqId === modelReqRef.current) setModelsError(errorText(e, ''));
-        });
-    },
-    [],
-  );
-
-  const reloadSplitModels = useCallback(
-    (forHarness: string, stationKey: string, preferredModel?: string | null, expectedSessionId?: string | null) => {
-      const reqId = ++splitModelReqRef.current;
-      setSplitModelsError('');
-      agentApi
-        .models(forHarness)
-        .then((m) => {
-          if (reqId !== splitModelReqRef.current) return;
-          setSplitModels(m);
-          const sessionStillMatches =
-            expectedSessionId === undefined || splitIdRef.current === expectedSessionId;
-          const saved =
-            localStorage.getItem(`${SPLIT_MODEL_KEY}.${stationKey}.${forHarness}`) ??
-            localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ??
-            '';
-          setSplitModelState((cur) => {
-            if (sessionStillMatches && isSessionModelAvailable(m, preferredModel)) return preferredModel;
-            if (saved && m.models.includes(saved)) return saved;
-            if (cur && m.models.includes(cur)) return cur;
-            return pickPreferredDefaultModel(m);
-          });
-        })
-        .catch((e) => {
-          if (reqId === splitModelReqRef.current) setSplitModelsError(errorText(e, ''));
-        });
-    },
-    [],
-  );
-
   useEffect(() => {
     const gen = ++genRef.current;
     primarySelectSeqRef.current++;
@@ -367,15 +401,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setSplitOpen(false);
     setUnread(new Set());
     setPendingWorktrees(new Set());
-    setModels(null);
-    setModelsError('');
-    setSplitModels(null);
-    setSplitModelsError('');
+    resetModels(savedHarness);
+    resetSplitModels(savedSplitHarness);
     setDrafts(() => ({}));
     setQueuedSteers(queueCtl.current!.snapshotAllVisible(accountKey));
     setPendingStepUp(null);
-    setHarnessState(savedHarness);
-    setSplitHarnessState(savedSplitHarness);
     setWorkdirState(savedWorkdir);
     setRecentWorkdirs(loadRecentWorkdirs(accountKey));
     setClarifyState(loadClarifyPref(accountKey));
@@ -390,13 +420,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         if (gen !== genRef.current || !list.length) return;
         setHarnesses(list);
         const valid = list.find((h) => h.id === savedHarness && (h.installed || h.builtin));
-        if (!valid) {
-          setHarnessState('builtin');
+        if (!valid && harnessRef.current === savedHarness) {
           reloadModels('builtin', nextStation);
         }
         const validSplit = list.find((h) => h.id === savedSplitHarness && (h.installed || h.builtin));
-        if (!validSplit) {
-          setSplitHarnessState('builtin');
+        if (!validSplit && splitHarnessRef.current === savedSplitHarness) {
           reloadSplitModels('builtin', nextStation);
         }
       })
@@ -411,7 +439,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
     reloadModels(savedHarness, nextStation, null, null);
     reloadSplitModels(savedSplitHarness, nextStation, null, null);
-  }, [accountKey, reloadModels, reloadSplitModels, setDrafts]);
+  }, [accountKey, reloadModels, reloadSplitModels, resetModels, resetSplitModels, setDrafts, harnessRef, splitHarnessRef]);
 
   const setModel = useCallback(
     (m: string) => {
@@ -422,7 +450,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       localStorage.setItem(MODEL_KEY, m);
       setModelState(m);
     },
-    [],
+    [harnessRef, setModelState],
   );
 
   const setSplitModel = useCallback((m: string) => {
@@ -431,7 +459,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}`, m);
     localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}`, m);
     setSplitModelState(m);
-  }, []);
+  }, [splitHarnessRef, setSplitModelState]);
 
   const setEffort = useCallback((e: Effort) => {
     localStorage.setItem(EFFORT_KEY, e);
@@ -442,7 +470,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     (next: string) => {
       const sKey = stationOf(accountKeyRef.current);
       localStorage.setItem(`${HARNESS_KEY}.${sKey}`, next);
-      setHarnessState(next);
       reloadModels(next, sKey);
     },
     [reloadModels],
@@ -452,7 +479,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     (next: string) => {
       const sKey = stationOf(accountKeyRef.current);
       localStorage.setItem(`${SPLIT_HARNESS_KEY}.${sKey}`, next);
-      setSplitHarnessState(next);
       reloadSplitModels(next, sKey);
     },
     [reloadSplitModels],
@@ -527,39 +553,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         const s = await loadSessionIfNeeded(id);
         if (selSeq !== primarySelectSeqRef.current || currentIdRef.current !== id) return;
         const sum = summariesRef.current.find((x) => x.id === id);
-        const nextHarness = s?.harness ?? sum?.harness ?? null;
-        const sessionModel = s?.model ?? sum?.model ?? null;
-        if (sessionModel) setModelState(sessionModel);
-        if (nextHarness) {
-          setHarnessState(nextHarness);
-          reloadModels(nextHarness, sKey, sessionModel, id);
-        } else if (modelsRef.current && !isSessionModelAvailable(modelsRef.current, sessionModel)) {
-          setModelState(pickPreferredDefaultModel(modelsRef.current));
-        }
+        const nextHarness = s?.harness ?? sum?.harness ?? harnessRef.current;
+        reloadModels(nextHarness, sKey, s?.model ?? sum?.model, id);
       } else {
-        // Invalidate any in-flight legacy session model reload so it cannot overwrite New Task (M-03).
-        modelReqRef.current++;
         const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${sKey}`) || 'builtin';
-        if (savedHarness !== harnessRef.current) {
-          setHarnessState(savedHarness);
-          reloadModels(savedHarness, sKey, null, null);
-        } else if (modelsRef.current) {
-          const curModels = modelsRef.current;
-          setModelState((cur) => {
-            if (cur && curModels.models.includes(cur)) return cur;
-            const saved =
-              localStorage.getItem(`${MODEL_KEY}.${sKey}.${savedHarness}`) ??
-              localStorage.getItem(`${MODEL_KEY}.${sKey}`) ??
-              '';
-            if (saved && curModels.models.includes(saved)) return saved;
-            return pickPreferredDefaultModel(curModels);
-          });
-        } else {
-          reloadModels(savedHarness, sKey, null, null);
-        }
+        newTaskModels(savedHarness, sKey);
       }
     },
-    [loadSessionIfNeeded, reloadModels],
+    [loadSessionIfNeeded, reloadModels, newTaskModels, harnessRef],
   );
 
   const selectSplit = useCallback(
@@ -573,35 +574,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         const s = await loadSessionIfNeeded(id);
         if (selSeq !== splitSelectSeqRef.current || splitIdRef.current !== id) return;
         const sum = summariesRef.current.find((x) => x.id === id);
-        const nextHarness = s?.harness ?? sum?.harness ?? null;
-        const sessionModel = s?.model ?? sum?.model ?? null;
-        if (sessionModel) setSplitModelState(sessionModel);
-        if (nextHarness) {
-          setSplitHarnessState(nextHarness);
-          reloadSplitModels(nextHarness, sKey, sessionModel, id);
-        } else if (splitModelsRef.current && !isSessionModelAvailable(splitModelsRef.current, sessionModel)) {
-          setSplitModelState(pickPreferredDefaultModel(splitModelsRef.current));
-        }
+        const nextHarness = s?.harness ?? sum?.harness ?? splitHarnessRef.current;
+        reloadSplitModels(nextHarness, sKey, s?.model ?? sum?.model, id);
       } else {
-        splitModelReqRef.current++;
-        const curHarness = splitHarnessRef.current;
-        if (splitModelsRef.current) {
-          const curModels = splitModelsRef.current;
-          setSplitModelState((cur) => {
-            if (cur && curModels.models.includes(cur)) return cur;
-            const saved =
-              localStorage.getItem(`${SPLIT_MODEL_KEY}.${sKey}.${curHarness}`) ??
-              localStorage.getItem(`${MODEL_KEY}.${sKey}.${curHarness}`) ??
-              '';
-            if (saved && curModels.models.includes(saved)) return saved;
-            return pickPreferredDefaultModel(curModels);
-          });
-        } else {
-          reloadSplitModels(curHarness, sKey, null, null);
-        }
+        newSplitTaskModels(splitHarnessRef.current, sKey);
       }
     },
-    [loadSessionIfNeeded, reloadSplitModels],
+    [loadSessionIfNeeded, reloadSplitModels, newSplitTaskModels, splitHarnessRef],
   );
 
   const draftKey = currentId ?? NEW_TASK;
@@ -1060,16 +1039,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       const existing = openRef.current[target] ?? summariesRef.current.find((x) => x.id === target) ?? null;
       const slotHarness = slot === 'split' ? splitHarnessRef.current : harnessRef.current;
       const slotModel = slot === 'split' ? splitModel : model;
-      const slotCatalog = slot === 'split' ? splitModelsRef.current : modelsRef.current;
-
       const confirmedHarness = activeRoute?.harness ?? existing?.harness ?? slotHarness;
-      const canUseSlotModel =
-        confirmedHarness === slotHarness &&
-        Boolean(slotModel) &&
-        Boolean(slotCatalog && isSessionModelAvailable(slotCatalog, slotModel));
-      const confirmedModel = canUseSlotModel
+      const catalogForSteer = slot === 'split' ? splitCatalogForSteer : primaryCatalogForSteer;
+      const catalog = catalogForSteer(confirmedHarness, stationOf(scope));
+      const confirmedModel = catalog && isSessionModelAvailable(catalog, slotModel)
         ? slotModel
-        : (activeRoute?.model ?? existing?.model ?? slotModel);
+        : (activeRoute?.model ?? existing?.model ?? '');
 
       const frozenRouting = {
         harness: confirmedHarness,
@@ -1121,7 +1096,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
       return true;
     },
-    [send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp, requestBackendCancel],
+    [
+      send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp,
+      requestBackendCancel, primaryCatalogForSteer, splitCatalogForSteer, harnessRef, splitHarnessRef,
+    ],
   );
 
   const cancelSteer = useCallback(
@@ -1285,7 +1263,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const reloadModelsNow = useCallback(() => {
     reloadModels(harnessRef.current, stationOf(accountKeyRef.current));
-  }, [reloadModels]);
+  }, [harnessRef, reloadModels]);
 
   const isAwaitingInput = useCallback(
     (id: string | null): boolean => {

@@ -1,7 +1,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentApi, applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type Session, type Turn } from './agent';
+import { agentApi, applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type AgentModels, type Session, type Turn } from './agent';
 import { formatElapsed, formatStreamedVolume, resolveEffectivePhase } from './components/AgentStatusLine';
 import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
@@ -338,6 +338,52 @@ describe('useAgent IPC ordering', () => {
     act(() => root.unmount());
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each(['primary', 'split'] as const)('M-01: %s New Task reloads the new harness before its first reply', async (slot) => {
+    const { models, send } = await mount();
+    const split = slot === 'split';
+    const current = () => split ? agent.splitModels : agent.models;
+    const stale = deferred<AgentModels>();
+    const latest = deferred<AgentModels>();
+    const fresh = { models: ['codex-only'], default: 'codex-only' };
+    expect(current()?.models).toEqual(['base']);
+    models.mockClear().mockReturnValueOnce(stale.promise).mockReturnValueOnce(latest.promise);
+
+    // Cover both a queued React update and a rendered harness whose catalog is still loading.
+    if (split) {
+      await act(async () => {
+        agent.setSplitHarness('codex');
+        await agent.selectSplit(null);
+      });
+    } else {
+      act(() => agent.setHarness('codex'));
+      await act(async () => agent.select(null));
+    }
+    expect(models.mock.calls).toEqual([['codex'], ['codex']]);
+    expect(current()).toBeNull();
+    expect(split ? agent.splitModel : agent.model).toBe('');
+    await act(async () => latest.resolve(fresh));
+    await act(async () => stale.resolve({ models: ['stale'], default: 'stale' }));
+    expect(current()).toEqual(fresh);
+    expect(split ? agent.models?.models : agent.splitModels?.models).toEqual(['base']);
+    await act(async () => { await agent.send('new task', [], { slot }); });
+    expect(send.mock.calls[0][0]).toMatchObject({ harness: 'codex', model: 'codex-only' });
+  });
+
+  it('M-01: steer keeps the running model while the target harness catalog is loading', async () => {
+    const { models, send } = await mount();
+    const pending = deferred<AgentModels>();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: false });
+    await act(async () => { await agent.send('start', [], { harness: 'codex', model: 'running' }); });
+    models.mockReturnValueOnce(pending.promise);
+    await act(async () => {
+      agent.setHarness('codex');
+      await agent.steer('queued', []);
+    });
+    await act(async () => pending.resolve({ models: ['other'], default: 'other' }));
+    await act(async () => send.mock.calls[0][1]({ type: 'done' }));
+    expect(send.mock.calls[1][0]).toMatchObject({ prompt: 'queued', harness: 'codex', model: 'running' });
   });
 
   it.each(['edit', 'last'])('H-05: %s rolls back the entire entry when images arrive before recall commits', async (mode) => {
