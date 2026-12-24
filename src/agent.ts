@@ -106,6 +106,12 @@ export type AgentEvent =
   | { type: 'stopped' }
   | { type: 'failed'; kind: FailureKind; message: string };
 
+/** Session follows begin_turn. Transcript content also confirms persistence if
+ * the metadata event was missed. Progress notifications alone do not. */
+export function confirmsTurnPersistence(event: AgentEvent): boolean {
+  return event.type === 'session' || event.type === 'item' || event.type === 'delta';
+}
+
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh';
 export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh'];
 

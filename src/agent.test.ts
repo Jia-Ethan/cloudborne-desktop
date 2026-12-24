@@ -340,6 +340,54 @@ describe('useAgent IPC ordering', () => {
     vi.unstubAllGlobals();
   });
 
+  it('M-02: a pre-session channel failure stays local until the next turn without a disk refresh', async () => {
+    const { send, session } = await mount();
+    await act(async () => { await agent.send('initial', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session' });
+      emit({ type: 'done' });
+    });
+    session.mockClear();
+    // A preparation error can reach the channel before agent_send itself returns.
+    send.mockImplementationOnce(async (opts, emit) => {
+      emit({ type: 'runtime', percent: 0 });
+      emit({ type: 'failed', kind: 'auth', message: 'Preparation failed' });
+      return opts.session;
+    });
+    await act(async () => { await agent.send('prepare', []); });
+    expect(agent.isRunning(id)).toBe(false);
+    expect(session).not.toHaveBeenCalled();
+    expect(agent.current?.turns).toMatchObject([
+      { prompt: 'initial', status: 'done' },
+      { prompt: 'prepare', status: 'failed', local_only: true, failure: { kind: 'auth', message: 'Preparation failed' } },
+    ]);
+    await act(async () => { await agent.send('retry', []); });
+    expect(agent.current?.turns).toMatchObject([
+      { prompt: 'initial', status: 'done' },
+      { prompt: 'retry', status: 'running' },
+    ]);
+  });
+
+  it.each(['session', 'item'] as const)('M-02: failure after %s survives the next turn', async (signal) => {
+    const { send, session } = await mount();
+    await act(async () => { await agent.send('persisted', []); });
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      if (signal === 'session') emit({ type: 'session' });
+      else emit({ type: 'item', item: { id: 'm', type: 'agent_message', text: 'started' } });
+      emit({ type: 'failed', kind: 'other', message: 'failed after start' });
+    });
+    expect(session).toHaveBeenCalledWith(agent.currentId);
+    expect(agent.current?.turns[0].local_only).toBeUndefined();
+    await act(async () => { await agent.send('retry', []); });
+    expect(agent.current?.turns).toMatchObject([
+      { prompt: 'persisted', status: 'failed' },
+      { prompt: 'retry', status: 'running' },
+    ]);
+  });
+
   it.each(['primary', 'split'] as const)('M-01: %s New Task reloads the new harness before its first reply', async (slot) => {
     const { models, send } = await mount();
     const split = slot === 'split';

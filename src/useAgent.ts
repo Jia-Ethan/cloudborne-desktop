@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   agentApi,
   applyEvent,
+  confirmsTurnPersistence,
   isTurnAwaitingInput,
+  type AgentEvent,
   type AgentModels,
   type Attachment,
   type Effort,
@@ -769,6 +771,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       }
       bump((n) => n + 1);
 
+      let turnPersisted = false;
       let settledOnce = false;
       const finish = (endKind: 'done' | 'stopped' | 'failed', localOnlyFailure = false) => {
         if (settledOnce) return;
@@ -838,6 +841,17 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           .catch(() => {});
       };
 
+      const fail = (event: Extract<AgentEvent, { type: 'failed' }>) => {
+        const localOnly = !turnPersisted;
+        if (accountKeyRef.current === scope) {
+          patchLast(id, (turn) => {
+            const failed = applyEvent(turn, event);
+            return localOnly ? { ...failed, local_only: true } : failed;
+          });
+        }
+        finish('failed', localOnly);
+      };
+
       if (summariesRef.current.find((x) => x.id === id)?.archived) {
         await update(id, { archived: false }).catch(() => {});
       }
@@ -856,7 +870,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             clarify: useClarify,
           },
           (e) => {
-            if (e.type === 'done' || e.type === 'stopped' || e.type === 'failed') {
+            if (settledOnce) return;
+            if (confirmsTurnPersistence(e)) turnPersisted = true;
+            if (e.type === 'failed') return fail(e);
+            if (e.type === 'done' || e.type === 'stopped') {
               if (accountKeyRef.current === scope) {
                 patchLast(id, (t) => applyEvent(t, e));
               }
@@ -912,6 +929,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         );
         return true;
       } catch (e) {
+        if (settledOnce) return true;
         if (accountKeyRef.current !== scope) {
           queueCtl.current!.abortRun(scope, id, runToken);
           return true;
@@ -939,8 +957,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           return true;
         }
         const kind = code === 'STEP_UP_TOTP_NOT_ENABLED' ? 'auth' : 'other';
-        patchLast(id, (t) => ({ ...applyEvent(t, { type: 'failed', kind, message: errorText(e, '') }), local_only: true }));
-        finish('failed', true);
+        fail({ type: 'failed', kind, message: errorText(e, '') });
         return true;
       }
     },
