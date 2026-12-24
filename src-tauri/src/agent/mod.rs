@@ -407,8 +407,11 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
 
 /// Runs one turn to completion, streaming events to `ch` and recording the
 /// result in the session file.
-pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
-    let root = root();
+pub async fn run_turn(registered: Registered, opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
+    run_turn_at(root(), registered, opts, prep, ch).await
+}
+
+async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
     let turn = store::Turn {
         prompt: opts.prompt.clone(),
@@ -433,8 +436,11 @@ pub async fn run_turn(registered: Registered, mut opts: SendOptions, prep: Prepa
         return Ok(());
     };
     let outcome = async {
-        prepare_work(&root, &mut opts, &mut session).await?;
+        // begin_turn already persisted the prompt. Confirm that even if workspace
+        // setup failed, while still sending the resolved metadata on success.
+        let work = prepare_work(&root, &mut opts, &mut session).await;
         let _ = ch.send(Event::session(&session));
+        work?;
         match opts.harness.as_deref().unwrap_or("builtin") {
             "builtin" => builtin::drive(&opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
             "codex" => {
@@ -836,6 +842,33 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_failure_confirms_persistence_before_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let opts = serde_json::from_value(serde_json::json!({
+            "session": id, "prompt": "start", "workdir": tmp.path().join("missing")
+        })).unwrap();
+        let registered = reserve(SharedRuns::default(), &owner, &id).unwrap();
+        let prep = Prepared {
+            owner: owner.clone(), network: Default::default(), http: reqwest::Client::new(),
+            vendor: String::new(), api_key: String::new(), agent_pat: None,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            tx.send(event["type"].clone()).unwrap();
+            Ok(())
+        });
+        run_turn_at(tmp.path().to_owned(), registered, opts, prep, ch).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "session");
+        assert_eq!(rx.try_recv().unwrap(), "failed");
+        let persisted = store::load_visible(tmp.path(), &id, &owner).unwrap();
+        assert_eq!(persisted.turns[0].status, "failed");
+    }
 
     #[tokio::test]
     async fn steer_and_recall_require_a_live_builtin_in_the_same_account_and_origin() {
