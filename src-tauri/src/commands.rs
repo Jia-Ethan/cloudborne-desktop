@@ -1928,16 +1928,16 @@ mod agent_tests {
         let ids = ["gpt-6.3-mini", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-nano",
             "gpt-6.2", "gpt-6.3-astra", "gpt-5.6-sol"];
         let result = agent_model_list(ids.into_iter().map(String::from).collect());
-        assert_eq!(&result.models[..3], ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]);
+        assert_eq!(result.models, ["gpt-6.3-astra", "gpt-6.2-sol"]);
         assert_eq!(result.default.as_deref(), Some("gpt-6.3-astra"));
-        assert_eq!(result.models.len(), 7);
+        assert_eq!(result.items.len(), 2);
     }
 
     #[test]
     fn agent_models_newest_first_without_codex_variants() {
         let ids = ["gpt-5.4-mini", "gpt-5.5", "gpt-5.3-codex", "gpt-5.6-terra", "gpt-image-2", "gpt-5.4", "gpt-5.6-sol", "claude-x"];
         let m = agent_model_list(ids.iter().map(|s| s.to_string()).collect());
-        assert_eq!(m.models, ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]);
+        assert_eq!(m.models, ["gpt-5.6-sol", "gpt-5.6-terra"]);
         assert_eq!(m.default.as_deref(), Some("gpt-5.6-sol"));
     }
 }

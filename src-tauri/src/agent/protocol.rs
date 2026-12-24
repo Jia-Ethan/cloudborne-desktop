@@ -214,7 +214,8 @@ pub(super) struct Reply {
     pub text: String,
     pub reasoning: String,
     pub calls: BTreeMap<u64, Call>,
-    signature: String,
+    // Signed thinking blocks are opaque to the client. Replay each separately.
+    thinking_blocks: BTreeMap<u64, (String, String)>,
     response_items: Vec<Value>,
     complete: bool,
 }
@@ -223,7 +224,7 @@ impl Wire {
     pub fn for_vendor(vendor: &str) -> Self {
         match vendor {
             "openai" | "grok" => Self::Responses,
-            "anthropic" => Self::Messages,
+            "anthropic" | "gemini" | "antigravity" => Self::Messages,
             _ => Self::Chat,
         }
     }
@@ -408,8 +409,10 @@ impl Wire {
             }
             Self::Messages => {
                 let mut blocks = vec![];
-                if !reply.signature.is_empty() {
-                    blocks.push(json!({"type":"thinking","thinking":reply.reasoning,"signature":reply.signature}));
+                for (thinking, signature) in reply.thinking_blocks.values() {
+                    if !signature.is_empty() {
+                        blocks.push(json!({"type":"thinking","thinking":thinking,"signature":signature}));
+                    }
                 }
                 if !reply.text.is_empty() {
                     blocks.push(json!({"type":"text","text":reply.text}));
@@ -538,6 +541,10 @@ impl Reply {
                 match kind {
                     "content_block_start" => {
                         let b = &v["content_block"];
+                        if b["type"] == "thinking" {
+                            thinking = s(&b["thinking"]);
+                            self.thinking_blocks.insert(index, (thinking.into(), s(&b["signature"]).into()));
+                        }
                         if b["type"] == "tool_use" {
                             let args = if b["input"].as_object().is_some_and(|v| !v.is_empty()) {
                                 b["input"].to_string()
@@ -557,8 +564,11 @@ impl Reply {
                     }
                     "content_block_delta" => match s(&d["type"]) {
                         "text_delta" => text = s(&d["text"]),
-                        "thinking_delta" => thinking = s(&d["thinking"]),
-                        "signature_delta" => self.signature.push_str(s(&d["signature"])),
+                        "thinking_delta" => {
+                            thinking = s(&d["thinking"]);
+                            self.thinking_blocks.entry(index).or_default().0.push_str(thinking);
+                        }
+                        "signature_delta" => self.thinking_blocks.entry(index).or_default().1.push_str(s(&d["signature"])),
                         "input_json_delta" => self
                             .calls
                             .get_mut(&index)

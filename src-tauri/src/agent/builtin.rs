@@ -728,7 +728,7 @@ mod tests {
     #[tokio::test]
     async fn responses_and_messages_replay_tool_ids_and_stream_text() {
         let dir = tempfile::tempdir().unwrap();
-        for vendor in ["openai", "anthropic"] {
+        for vendor in ["openai", "anthropic", "gemini"] {
             let (a, b) = if vendor == "openai" {
                 (
                     vec![
@@ -744,8 +744,12 @@ mod tests {
             } else {
                 (
                     vec![
-                        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"one","name":"list_files","input":{}}}),
-                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"inspect"}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"one","name":"list_files","input":{}}}),
+                        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
                         json!({"type":"message_stop"}),
                     ],
                     vec![
@@ -774,12 +778,14 @@ mod tests {
             assert_eq!(tools.len(), 7);
             assert!(tools.iter().all(|tool| tool["name"] != "request_user_input"));
             assert!(tools.iter().any(|tool| tool["name"] == "exec"));
-            assert_eq!(session.turns[0].items[0]["kind"], "list");
+            assert_eq!(session.turns[0].items[usize::from(vendor != "openai")]["kind"], "list");
             if vendor == "openai" {
                 assert!(requests[0].starts_with("POST /v1/responses "));
                 assert_eq!(body(&requests[1])["input"][2]["call_id"], "one");
             } else {
                 assert!(requests[0].starts_with("POST /v1/messages "));
+                assert_eq!(body(&requests[1])["messages"][1]["content"][0],
+                    json!({"type":"thinking","thinking":"inspect","signature":"signed"}));
                 assert_eq!(
                     body(&requests[1])["messages"][2]["content"][0]["tool_use_id"],
                     "one"
