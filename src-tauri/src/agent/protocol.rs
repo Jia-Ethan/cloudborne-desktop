@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, time::Duration};
+use tauri::ipc::Channel;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -18,6 +19,14 @@ pub enum Event {
     },
     /// The Codex runtime is being downloaded; `percent` is None before the size is known.
     Runtime { percent: Option<u8> },
+    Activity {
+        phase: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        streamed_chars: usize,
+    },
     Item { item: Value },
     /// Streamed text for an item: `field` of the item with `id` grows by
     /// `text`, and the item is created with `item_type` if it isn't there yet.
@@ -202,11 +211,149 @@ async fn relay_error(mut response: reqwest::Response, api_key: &str) -> Error {
     }
 }
 
+// One counter per turn, shared by every round trip and tool. Activity never
+// enters the transcript, even when the channel is disconnected.
+pub(super) struct Activity<'a> {
+    ch: &'a Channel<Event>,
+    chars: usize,
+    sent: usize,
+    phase: &'static str,
+    tool: Option<String>,
+    target: Option<String>,
+}
+
+impl<'a> Activity<'a> {
+    pub fn new(ch: &'a Channel<Event>) -> Self {
+        Self { ch, chars: 0, sent: 0, phase: "", tool: None, target: None }
+    }
+
+    fn update(&mut self, phase: &'static str, tool: Option<&str>, target: Option<&str>) {
+        if self.phase == phase && self.tool.as_deref() == tool && self.target.as_deref() == target
+            && self.chars - self.sent < 80 {
+            return;
+        }
+        self.phase = phase;
+        self.tool = tool.map(str::to_owned);
+        self.target = target.map(str::to_owned);
+        self.sent = self.chars;
+        let _ = self.ch.send(Event::Activity {
+            phase, tool: self.tool.clone(), target: self.target.clone(), streamed_chars: self.chars,
+        });
+    }
+
+    fn text(&mut self, phase: &'static str, text: &str) {
+        self.chars += text.chars().count();
+        self.update(phase, None, None);
+    }
+
+    pub fn tool(&mut self, name: &str, target: Option<&str>) {
+        let phase = match name {
+            "edit_file" | "write_file" => "editing",
+            "exec" | "run_command" | "exec_command" => "command",
+            "request_user_input" => "asking",
+            _ => "exploring",
+        };
+        let target = target.map(|v| scrub(v).chars().take(160).collect::<String>());
+        self.update(phase, Some(name), target.as_deref());
+    }
+}
+
+// Scan only the new bytes. A large write_file body can precede "path" and
+// may itself contain JSON. Only top-level string arguments are previews.
+#[derive(Default)]
+pub(super) struct Preview {
+    depth: usize,
+    start: Option<usize>,
+    escaped: bool,
+    key: bool,
+    capture: bool,
+    target: Option<String>,
+}
+
+impl Preview {
+    fn scan(&mut self, args: &str, offset: usize, name: &str) {
+        for (i, byte) in args[offset..].bytes().enumerate() {
+            let i = offset + i;
+            if let Some(start) = self.start {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.start = None;
+                    if self.depth == 1 && self.key {
+                        let field = &args[start..i];
+                        self.capture = match name {
+                            "glob" => field == "pattern" || (field == "path" && self.target.is_none()),
+                            "grep" => field == "query" || (field == "path" && self.target.is_none()),
+                            "exec" | "run_command" | "exec_command" => matches!(field, "command" | "cmd"),
+                            _ => field == "path",
+                        };
+                    } else if self.depth == 1 && self.capture {
+                        self.value(&args[start..i]);
+                        self.capture = false;
+                    }
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.start = Some(i + 1),
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    if self.depth == 1 { self.key = true; }
+                }
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                b',' if self.depth == 1 => { self.key = true; self.capture = false; }
+                b':' if self.depth == 1 => self.key = false,
+                _ => (),
+            }
+        }
+        if let Some(start) = self.start.filter(|_| self.depth == 1 && !self.key && self.capture) {
+            self.value(&args[start..]);
+        }
+    }
+
+    fn value(&mut self, raw: &str) {
+        let raw = &raw[..raw.floor_char_boundary(1024)];
+        if !raw.is_empty() {
+            // A split escape sequence will decode once the next chunk arrives.
+            if let Ok(value) = serde_json::from_str::<String>(&format!("\"{raw}\"")) {
+                self.target = Some(value);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Call {
     pub id: String,
     pub name: String,
     pub args: String,
+    pub preview: Preview,
+}
+
+impl Call {
+    fn arguments(&mut self, chunk: &str, snapshot: bool, activity: &mut Activity<'_>) {
+        // Responses sends the full arguments again at completion.
+        let delta = if snapshot {
+            if let Some(rest) = chunk.strip_prefix(&self.args) {
+                rest
+            } else {
+                self.args.clear();
+                self.preview = Preview::default();
+                chunk
+            }
+        } else {
+            chunk
+        };
+        let offset = self.args.len();
+        self.args.push_str(delta);
+        activity.chars += delta.chars().count();
+        if !self.name.is_empty() {
+            self.preview.scan(&self.args, offset, &self.name);
+            activity.tool(&self.name, self.preview.target.as_deref());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -265,8 +412,10 @@ impl Wire {
         opts: &SendOptions,
         history: &[Value],
         system: &str,
+        activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
+        activity.text("thinking", "");
         let tools = specs(self, opts.clarify);
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {
@@ -359,7 +508,7 @@ impl Wire {
                 }
                 let v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 data.clear();
-                reply.accept(self, &v, &mut emit)?;
+                reply.accept(self, &v, activity, &mut emit)?;
                 if reply.complete {
                     break;
                 }
@@ -436,6 +585,7 @@ impl Reply {
         &mut self,
         wire: Wire,
         v: &Value,
+        activity: &mut Activity<'_>,
         emit: &mut impl FnMut(&'static str, &str),
     ) -> Result<()> {
         let kind = s(&v["type"]);
@@ -465,7 +615,7 @@ impl Reply {
                         call.id = id.into();
                     }
                     call.name.push_str(s(&t["function"]["name"]));
-                    call.args.push_str(s(&t["function"]["arguments"]));
+                    call.arguments(s(&t["function"]["arguments"]), false, activity);
                 }
                 if matches!(s(&choice["finish_reason"]), "length" | "content_filter") {
                     return Err(invalid());
@@ -479,15 +629,12 @@ impl Reply {
                     "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                         thinking = s(&v["delta"])
                     }
-                    "response.function_call_arguments.delta" => self
-                        .calls
-                        .entry(index)
-                        .or_default()
-                        .args
-                        .push_str(s(&v["delta"])),
+                    "response.function_call_arguments.delta" => {
+                        self.calls.entry(index).or_default().arguments(s(&v["delta"]), false, activity);
+                    }
                     "response.function_call_arguments.done" => {
                         if let Some(args) = v["arguments"].as_str() {
-                            self.calls.entry(index).or_default().args = args.into();
+                            self.calls.entry(index).or_default().arguments(args, true, activity);
                         }
                     }
                     "response.output_item.added" | "response.output_item.done" => {
@@ -500,10 +647,8 @@ impl Reply {
                             if let Some(name) = item["name"].as_str() {
                                 call.name = name.into();
                             }
-                            if let Some(args) = item["arguments"].as_str().filter(|a| !a.is_empty())
-                            {
-                                call.args = args.into();
-                            }
+                            let args = s(&item["arguments"]);
+                            call.arguments(args, !args.is_empty(), activity);
                         }
                         if kind == "response.output_item.done" {
                             self.response_items.push(item.clone());
@@ -517,14 +662,10 @@ impl Reply {
                                 if item["type"] == "function_call"
                                     && !self.calls.values().any(|c| c.id == item["call_id"])
                                 {
-                                    self.calls.insert(
-                                        i as u64,
-                                        Call {
-                                            id: s(&item["call_id"]).into(),
-                                            name: s(&item["name"]).into(),
-                                            args: s(&item["arguments"]).into(),
-                                        },
-                                    );
+                                    let call = self.calls.entry(i as u64).or_default();
+                                    call.id = s(&item["call_id"]).into();
+                                    call.name = s(&item["name"]).into();
+                                    call.arguments(s(&item["arguments"]), true, activity);
                                 }
                                 if self.text.is_empty() && item["type"] == "message" {
                                     text = s(&item["content"][0]["text"]);
@@ -551,14 +692,10 @@ impl Reply {
                             } else {
                                 String::new()
                             };
-                            self.calls.insert(
-                                index,
-                                Call {
-                                    id: s(&b["id"]).into(),
-                                    name: s(&b["name"]).into(),
-                                    args,
-                                },
-                            );
+                            let call = self.calls.entry(index).or_default();
+                            call.id = s(&b["id"]).into();
+                            call.name = s(&b["name"]).into();
+                            call.arguments(&args, false, activity);
                         }
                         text = s(&b["text"]);
                     }
@@ -573,8 +710,7 @@ impl Reply {
                             .calls
                             .get_mut(&index)
                             .ok_or_else(invalid)?
-                            .args
-                            .push_str(s(&d["partial_json"])),
+                            .arguments(s(&d["partial_json"]), false, activity),
                         _ => (),
                     },
                     "content_block_stop" => {
@@ -591,10 +727,12 @@ impl Reply {
             }
         }
         if !thinking.is_empty() {
+            activity.text("thinking", thinking);
             self.reasoning.push_str(thinking);
             emit("reasoning", thinking);
         }
         if !text.is_empty() {
+            activity.text("responding", text);
             self.text.push_str(text);
             emit("agent_message", text);
         }
@@ -605,6 +743,77 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn activities() -> (Channel<Event>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            tx.send(serde_json::from_str(&raw).unwrap()).unwrap();
+            Ok(())
+        });
+        (ch, rx)
+    }
+
+    #[test]
+    fn previews_arrive_before_tool_arguments_finish_on_every_wire() {
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            for (name, phase, field, target) in [
+                ("edit_file", "editing", "path", "代码.rs"),
+                ("glob", "exploring", "pattern", "**/*.rs"),
+                ("grep", "exploring", "query", "a\"b"),
+                ("exec", "command", "command", "echo hello"),
+            ] {
+                let (ch, mut events) = activities();
+                let mut activity = Activity::new(&ch);
+                let mut reply = Reply::default();
+                let start = match wire {
+                    Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":name}}]}}]}),
+                    Wire::Responses => json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":name}}),
+                    Wire::Messages => json!({"type":"content_block_start","content_block":{"type":"tool_use","name":name,"id":"a","input":{}}}),
+                };
+                reply.accept(wire, &start, &mut activity, &mut |_, _| {}).unwrap();
+                assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"tool":name,"streamed_chars":0}));
+                let prefix = r#"{"content":"\"path\":\"fake\"","nested":{"path":"hidden"},""#;
+                let arg = format!("{field}\":{}", json!(target));
+                let mut args = String::new();
+                for part in [prefix, &arg[..arg.len()-1]] {
+                    args.push_str(part);
+                    let delta = match wire {
+                        Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":part}}]}}]}),
+                        Wire::Responses => json!({"type":"response.function_call_arguments.delta","delta":part}),
+                        Wire::Messages => json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":part}}),
+                    };
+                    reply.accept(wire, &delta, &mut activity, &mut |_, _| {}).unwrap();
+                }
+                assert!(!reply.complete);
+                assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"tool":name,
+                    "target":target,"streamed_chars":args.chars().count()}));
+                if wire == Wire::Responses {
+                    args.push_str("\"}");
+                    let done = json!({"type":"response.function_call_arguments.done","arguments":args});
+                    reply.accept(wire, &done, &mut activity, &mut |_, _| {}).unwrap();
+                    assert_eq!(activity.chars, args.chars().count());
+                    assert!(events.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_throttles_only_character_updates_and_counts_across_replies() {
+        let (ch, mut events) = activities();
+        let mut activity = Activity::new(&ch);
+        activity.text("thinking", "");
+        for _ in 0..159 {
+            activity.text("thinking", "字");
+        }
+        activity.text("responding", "a");
+        activity.text("thinking", "");
+        for (phase, chars) in [("thinking", 0), ("thinking", 80), ("responding", 160), ("thinking", 160)] {
+            assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"streamed_chars":chars}));
+        }
+        assert!(events.try_recv().is_err());
+    }
 
     #[test]
     fn history_retains_answers_and_edits_without_replaying_tool_data_or_secrets() {
@@ -716,7 +925,8 @@ mod tests {
             (Wire::Responses, "401", "rejected"),
             (Wire::Messages, "503", "busy"),
         ] {
-            let error = wire.stream(&prep, &opts, &[], "test", |_, _| {}).await.err().unwrap().to_string();
+            let ch = Channel::new(|_| Ok(()));
+            let error = wire.stream(&prep, &opts, &[], "test", &mut Activity::new(&ch), |_, _| {}).await.err().unwrap().to_string();
             assert!(error.contains(&format!("Relay HTTP {status}")) && error.contains(reason));
             assert!(error.contains("[redacted]"));
             for needle in ["sk-", "Bearer", "test.abc", "unused", "placeholder"] {

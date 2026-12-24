@@ -1,6 +1,6 @@
 use super::{
     appserver::{self, emit, Answer},
-    protocol::{Call, Wire},
+    protocol::{Activity, Call, Wire},
     instructions, store, Event, Outcome, Prepared, Reservation, SendOptions,
 };
 use crate::{
@@ -100,6 +100,7 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
 
 struct Turn<'a> {
     session: &'a mut store::Session,
+    activity: Activity<'a>,
     ch: &'a Channel<Event>,
     answers: mpsc::UnboundedReceiver<Answer>,
     work: &'a Path,
@@ -112,6 +113,7 @@ impl Turn<'_> {
         let request = uid();
         let mut item =
             appserver::question_item(&request, &json!({"questions":params["questions"]}))?;
+        self.activity.tool("request_user_input", None);
         emit(self.session, self.ch, item.clone());
         while let Some((id, answers)) = self.answers.recv().await {
             if id == request {
@@ -179,6 +181,7 @@ impl Turn<'_> {
                 if !self.confirm_exec(cmd).await? {
                     return Ok("User declined command".into());
                 }
+                self.activity.tool(&call.name, Some(cmd));
                 let mut item = json!({"id":id,"type":"command_execution","command":cmd,"status":"in_progress","aggregated_output":""});
                 emit(self.session, self.ch, item.clone());
                 let (code, out) = match workbench::exec(self.work, cmd).await {
@@ -204,6 +207,13 @@ impl Turn<'_> {
             ("list_files" | "glob" | "grep", None) => "",
             _ => required("path")?,
         };
+        let preview = match call.name.as_str() {
+            "glob" => required("pattern")?,
+            "grep" => required("query")?,
+            "list_files" if path.is_empty() => ".",
+            _ => path,
+        };
+        self.activity.tool(&call.name, Some(preview));
         let (base, rel) = target(self.work, &self.opts.prompt, path)?;
         let (kind, target, output) = match call.name.as_str() {
             "list_files" => {
@@ -257,7 +267,7 @@ impl Turn<'_> {
             let reasoning = uid();
             let message = uid();
             let reply = wire
-                .stream(prep, opts, &history, &system, |kind, text| {
+                .stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
                     let id = if kind == "reasoning" {
                         &reasoning
                     } else {
@@ -313,6 +323,7 @@ pub(super) async fn drive(
             .ok_or_else(|| fail("Missing project"))?,
     )?;
     let mut turn = Turn {
+        activity: Activity::new(ch),
         session,
         ch,
         answers,
@@ -383,7 +394,7 @@ mod tests {
         serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
     fn call(name: &str, args: Value) -> Call {
-        Call { id: uid(), name: name.into(), args: args.to_string() }
+        Call { id: uid(), name: name.into(), args: args.to_string(), ..Default::default() }
     }
 
     #[tokio::test]
@@ -394,7 +405,7 @@ mod tests {
         let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &reservation(&opts, &prep) };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -446,7 +457,7 @@ mod tests {
         workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &project, opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &project, opts: &opts, reservation: &reservation(&opts, &prep) };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -467,6 +478,7 @@ mod tests {
         let ch = Channel::new(move |body| {
             let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
             let event: Value = serde_json::from_str(&raw).unwrap();
+            if event["type"] == "activity" { return Ok(()); }
             let item = &event["item"];
             assert_eq!(item["questions"][0]["options"], json!([{"label":"单栏"},{"label":"双栏"}]));
             if item["status"] == "pending" {
@@ -475,7 +487,7 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { session: &mut session, ch: &ch, answers, work: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep) };
+        let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep) };
         let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
         let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
         assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
@@ -516,7 +528,7 @@ mod tests {
                 }
                 Ok(())
             });
-            let mut turn = Turn { session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &active.reservation };
+            let mut turn = Turn { activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: &root, opts: &opts, reservation: &active.reservation };
             let command = |name| call(name, json!({"command":"echo hello"}));
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
@@ -684,6 +696,16 @@ mod tests {
         assert!(m[4]["content"].as_str().unwrap().contains("yes"));
         assert!(m[5]["content"].as_str().unwrap().contains("hello"));
         let events = events.lock().unwrap();
+        let activities: Vec<_> = events.iter().filter(|e| e["type"] == "activity").collect();
+        assert_eq!(activities[0]["phase"], "thinking");
+        assert!(activities.iter().any(|a| a["phase"] == "asking"));
+        assert!(activities.iter().any(|a| a["phase"] == "command" && a["target"] == "echo hello"));
+        let last = activities.last().unwrap();
+        assert_eq!(last["phase"], "responding");
+        let arg_chars: usize = m[2]["tool_calls"].as_array().unwrap().iter()
+            .map(|call| call["function"]["arguments"].as_str().unwrap().chars().count()).sum();
+        assert_eq!(last["streamed_chars"], arg_chars + "checking完成".chars().count());
+        assert!(session.turns[0].items.iter().all(|item| item["type"] != "activity"));
         for kind in [
             "reasoning",
             "agent_message",
@@ -803,9 +825,11 @@ mod tests {
         let (tx, stop) = oneshot::channel();
         let tx = Mutex::new(Some(tx));
         let (_tx, rx) = mpsc::unbounded_channel();
-        let ch = Channel::new(move |_| {
-            if let Some(tx) = tx.lock().unwrap().take() {
-                tx.send(()).unwrap();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            if event["item"]["status"] == "pending" {
+                tx.lock().unwrap().take().unwrap().send(()).unwrap();
             }
             Ok(())
         });
