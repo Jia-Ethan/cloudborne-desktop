@@ -21,6 +21,7 @@ pub struct AgentModelItem {
 #[derive(Serialize, Default, Debug)]
 pub struct AgentModels {
     pub models: Vec<String>,
+    pub all_models: Vec<String>,
     pub default: Option<String>,
     pub using_omni_key: bool,
     pub items: Vec<AgentModelItem>,
@@ -318,6 +319,7 @@ impl Catalog {
             self.models.items.extend(flagships(vendor, items).into_iter().cloned());
         }
         self.models.models = self.models.items.iter().map(|i| i.id.clone()).collect();
+        self.models.all_models = self.all_items.iter().map(|i| i.id.clone()).collect();
         self.models.default = self.models.models.first().cloned();
         self.models.using_omni_key = self.keys.contains_key(&None);
         self

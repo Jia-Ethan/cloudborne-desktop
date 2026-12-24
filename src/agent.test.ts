@@ -3,7 +3,7 @@ import { applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type Session
 import { formatElapsed, formatStreamedVolume, resolveEffectivePhase } from './components/AgentStatusLine';
 import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
-import { loadScopedWorkdir, mergeRefreshedSession, resolveTurnRouting, saveScopedWorkdir } from './useAgent';
+import { loadScopedWorkdir, mergeRefreshedSession, pickPreferredDefaultModel, resolveTurnRouting, saveScopedWorkdir } from './useAgent';
 
 const turn = (items: AgentItem[] = []): Turn => ({ prompt: 'p', images: [], items, status: 'running' });
 
@@ -103,6 +103,29 @@ describe('applyEvent', () => {
     expect(formatStreamedVolume(10)).toBeNull();
     expect(formatStreamedVolume(360)).toBe('↓ 100');
     expect(formatStreamedVolume(5040)).toBe('↓ 1.4k');
+  });
+
+  it('L1: does not double-count Delta text once authoritative backend Activity telemetry arrives', () => {
+    let t = turn();
+    const chunk = 'a'.repeat(80);
+    t = applyEvent(t, { type: 'activity', phase: 'responding', streamed_chars: 80 });
+    t = applyEvent(t, { type: 'delta', id: 'm1', item_type: 'agent_message', field: 'text', text: chunk });
+    expect(t.activity?.streamed_chars).toBe(80);
+
+    // Without authoritative Activity (e.g. external appserver), Delta counts Unicode codepoints directly
+    let ext = turn();
+    ext = applyEvent(ext, { type: 'delta', id: 'm1', item_type: 'agent_message', field: 'text', text: '你好🚀' });
+    expect(ext.activity?.streamed_chars).toBe(3);
+  });
+
+  it('M1: preserves legacy non-curated session model when still present in all_models', () => {
+    const catalog = {
+      models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+      all_models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+      default: 'gpt-6.3-astra',
+    };
+    expect(pickPreferredDefaultModel(catalog, 'gpt-6.2-astra')).toBe('gpt-6.2-astra');
+    expect(pickPreferredDefaultModel(catalog, 'retired-model')).toBe('gpt-6.3-astra');
   });
 });
 

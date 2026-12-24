@@ -404,7 +404,7 @@ export function curatePlazaModels<T extends Pick<ModelPlazaModel, 'name'>>(
   models: T[],
   groupPlatform?: string,
 ): T[] {
-  if (models.length <= 2) return models;
+  if (models.length <= 1) return models;
   const byName = new Map<string, T>();
   const byVendor = new Map<string, string[]>();
 

@@ -14,6 +14,7 @@ import {
   type Turn,
 } from './agent';
 import { errorCode, errorText } from './api';
+import { SteerQueueController, type SteerQueueEntry } from './steerQueue';
 
 const MODEL_KEY = 'cloudborne.agent.model';
 const SPLIT_MODEL_KEY = 'cloudborne.agent.splitModel';
@@ -95,8 +96,15 @@ function stationOf(accountKey: string | number | null): string {
   return 'cn';
 }
 
+/** Checks whether an explicit session model is still served (including legacy non-curated models in `all_models`). */
+export function isSessionModelAvailable(m: AgentModels, candidate: string | null | undefined): candidate is string {
+  if (!candidate) return false;
+  const pool = m.all_models && m.all_models.length > 0 ? m.all_models : m.models;
+  return pool.includes(candidate);
+}
+
 export function pickPreferredDefaultModel(m: AgentModels, preferred?: string | null): string {
-  if (preferred && m.models.includes(preferred)) return preferred;
+  if (isSessionModelAvailable(m, preferred)) return preferred;
   if (m.default && m.models.includes(m.default)) return m.default;
   const ds = m.models.find((id) => id.toLowerCase().startsWith('deepseek') && !id.includes('lite'));
   if (ds) return ds;
@@ -123,14 +131,24 @@ export function resolveTurnRouting(opts: {
   return { effectiveHarness, effectiveWorkdir };
 }
 
-/** Merges refreshed disk session without wiping local failed turns that failed before disk persistence. */
+/**
+ * Merges refreshed disk session without wiping local failed pre-turns OR newly
+ * started auto-follow-up running turns that began while the disk read was in flight.
+ */
 export function mergeRefreshedSession(local: Session | undefined, fresh: Session): Session {
   if (!local) return fresh;
   if (fresh.turns.length < local.turns.length) {
     return {
       ...fresh,
-      turns: local.turns,
+      turns: [...fresh.turns, ...local.turns.slice(fresh.turns.length)],
     };
+  }
+  const lastLocal = local.turns[local.turns.length - 1];
+  const lastFresh = fresh.turns[fresh.turns.length - 1];
+  if (lastLocal?.status === 'running' && lastFresh && lastFresh.status !== 'running') {
+    const turns = fresh.turns.slice();
+    turns[turns.length - 1] = lastLocal;
+    return { ...fresh, turns };
   }
   return fresh;
 }
@@ -147,12 +165,7 @@ export interface PendingAgentStepUp {
   clarify: boolean;
   accountKey: string | number | null;
   slot: 'primary' | 'split';
-}
-
-interface DeferredFollowUp {
-  prompt: string;
-  images: Attachment[];
-  slot: 'primary' | 'split';
+  background?: boolean;
 }
 
 export function useAgent(lang: string, accountKey: string | number | null) {
@@ -188,37 +201,41 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [queuedSteers, setQueuedSteers] = useState<Record<string, QueuedSteerItem[]>>({});
   const [pendingStepUp, setPendingStepUp] = useState<PendingAgentStepUp | null>(null);
-  const running = useRef(new Set<string>());
   const [, bump] = useState(0);
   const [unread, setUnread] = useState<ReadonlySet<string>>(new Set());
+
+  const queueCtl = useRef<SteerQueueController | null>(null);
+  if (queueCtl.current === null) {
+    queueCtl.current = new SteerQueueController();
+    queueCtl.current.resetScope(accountKey);
+  }
+
   const viewing = useRef<string | null>(null);
+  const currentIdRef = useRef(currentId);
+  currentIdRef.current = currentId;
+  const splitIdRef = useRef(splitId);
+  splitIdRef.current = splitId;
   const summariesRef = useRef(summaries);
   summariesRef.current = summaries;
   const openRef = useRef(open);
   openRef.current = open;
-  const queuedSteersRef = useRef(queuedSteers);
-  queuedSteersRef.current = queuedSteers;
-  const interruptFollowUpRef = useRef<Record<string, DeferredFollowUp | undefined>>({});
-  const sendRef = useRef<
-    ((
-      prompt: string,
-      images: Attachment[],
-      overrides?: {
-        harness?: string;
-        model?: string;
-        workdir?: string | null;
-        useWorktree?: boolean;
-        slot?: 'primary' | 'split';
-        sessionId?: string | null;
-      },
-    ) => Promise<boolean>) | null
-  >(null);
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const modelsRef = useRef(models);
+  modelsRef.current = models;
+  const splitModelsRef = useRef(splitModels);
+  splitModelsRef.current = splitModels;
   const harnessRef = useRef(harness);
   harnessRef.current = harness;
   const splitHarnessRef = useRef(splitHarness);
   splitHarnessRef.current = splitHarness;
   const accountKeyRef = useRef(accountKey);
   accountKeyRef.current = accountKey;
+
+  const syncQueueState = useCallback(() => {
+    setQueuedSteers(queueCtl.current!.snapshotAllVisible());
+    bump((n) => n + 1);
+  }, []);
 
   const markRead = (id: string) =>
     setUnread((u) => {
@@ -259,7 +276,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           setModels(m);
           const saved = localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ?? localStorage.getItem(`${MODEL_KEY}.${stationKey}`) ?? '';
           setModelState((cur) => {
-            if (preferredModel && m.models.includes(preferredModel)) return preferredModel;
+            if (isSessionModelAvailable(m, preferredModel)) return preferredModel;
             if (saved && m.models.includes(saved)) return saved;
             if (cur && m.models.includes(cur)) return cur;
             return pickPreferredDefaultModel(m);
@@ -286,7 +303,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             localStorage.getItem(`${MODEL_KEY}.${stationKey}.${forHarness}`) ??
             '';
           setSplitModelState((cur) => {
-            if (preferredModel && m.models.includes(preferredModel)) return preferredModel;
+            if (isSessionModelAvailable(m, preferredModel)) return preferredModel;
             if (saved && m.models.includes(saved)) return saved;
             if (cur && m.models.includes(cur)) return cur;
             return pickPreferredDefaultModel(m);
@@ -306,6 +323,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     const savedSplitHarness = localStorage.getItem(`${SPLIT_HARNESS_KEY}.${nextStation}`) || savedHarness;
     const savedWorkdir = loadScopedWorkdir(accountKey);
 
+    queueCtl.current!.resetScope(accountKey);
     setSummaries([]);
     setOpen({});
     setCurrentId(null);
@@ -319,7 +337,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setSplitModelsError('');
     setDrafts({});
     setQueuedSteers({});
-    interruptFollowUpRef.current = {};
     setPendingStepUp(null);
     setHarnessState(savedHarness);
     setSplitHarnessState(savedSplitHarness);
@@ -327,6 +344,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setRecentWorkdirs(loadRecentWorkdirs(accountKey));
     setClarifyState(loadClarifyPref(accountKey));
     setUseWorktree(false);
+    bump((n) => n + 1);
 
     if (accountKey === null) return;
 
@@ -461,19 +479,36 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const select = useCallback(
     async (id: string | null) => {
       setCurrentId(id);
+      currentIdRef.current = id;
       const sKey = stationOf(accountKeyRef.current);
       if (id) {
         const s = await loadSessionIfNeeded(id);
-        const nextHarness = s?.harness ?? summariesRef.current.find((x) => x.id === id)?.harness ?? null;
+        const sum = summariesRef.current.find((x) => x.id === id);
+        const nextHarness = s?.harness ?? sum?.harness ?? null;
+        const sessionModel = s?.model ?? sum?.model ?? null;
+        if (sessionModel) setModelState(sessionModel);
         if (nextHarness) {
           setHarnessState(nextHarness);
-          reloadModels(nextHarness, sKey, s?.model ?? null);
+          reloadModels(nextHarness, sKey, sessionModel);
+        } else if (modelsRef.current && !isSessionModelAvailable(modelsRef.current, sessionModel)) {
+          setModelState(pickPreferredDefaultModel(modelsRef.current));
         }
       } else {
         const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${sKey}`) || 'builtin';
         if (savedHarness !== harnessRef.current) {
           setHarnessState(savedHarness);
           reloadModels(savedHarness, sKey);
+        } else if (modelsRef.current) {
+          const curModels = modelsRef.current;
+          setModelState((cur) => {
+            if (cur && curModels.models.includes(cur)) return cur;
+            const saved =
+              localStorage.getItem(`${MODEL_KEY}.${sKey}.${savedHarness}`) ??
+              localStorage.getItem(`${MODEL_KEY}.${sKey}`) ??
+              '';
+            if (saved && curModels.models.includes(saved)) return saved;
+            return pickPreferredDefaultModel(curModels);
+          });
         }
       }
     },
@@ -483,15 +518,33 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const selectSplit = useCallback(
     async (id: string | null) => {
       setSplitId(id);
+      splitIdRef.current = id;
       setSplitOpen(true);
       const sKey = stationOf(accountKeyRef.current);
       if (id) {
         const s = await loadSessionIfNeeded(id);
-        const nextHarness = s?.harness ?? summariesRef.current.find((x) => x.id === id)?.harness ?? null;
+        const sum = summariesRef.current.find((x) => x.id === id);
+        const nextHarness = s?.harness ?? sum?.harness ?? null;
+        const sessionModel = s?.model ?? sum?.model ?? null;
+        if (sessionModel) setSplitModelState(sessionModel);
         if (nextHarness) {
           setSplitHarnessState(nextHarness);
-          reloadSplitModels(nextHarness, sKey, s?.model ?? null);
+          reloadSplitModels(nextHarness, sKey, sessionModel);
+        } else if (splitModelsRef.current && !isSessionModelAvailable(splitModelsRef.current, sessionModel)) {
+          setSplitModelState(pickPreferredDefaultModel(splitModelsRef.current));
         }
+      } else if (splitModelsRef.current) {
+        const curModels = splitModelsRef.current;
+        const curHarness = splitHarnessRef.current;
+        setSplitModelState((cur) => {
+          if (cur && curModels.models.includes(cur)) return cur;
+          const saved =
+            localStorage.getItem(`${SPLIT_MODEL_KEY}.${sKey}.${curHarness}`) ??
+            localStorage.getItem(`${MODEL_KEY}.${sKey}.${curHarness}`) ??
+            '';
+          if (saved && curModels.models.includes(saved)) return saved;
+          return pickPreferredDefaultModel(curModels);
+        });
       }
     },
     [loadSessionIfNeeded, reloadSplitModels],
@@ -511,21 +564,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     },
     [],
   );
-
-  const removeQueuedIds = useCallback((sessionId: string, ids: readonly string[]) => {
-    if (!ids.length) return;
-    const drop = new Set(ids);
-    setQueuedSteers((prev) => {
-      const list = prev[sessionId];
-      if (!list || !list.some((q) => drop.has(q.id))) return prev;
-      const next = list.filter((q) => !drop.has(q.id));
-      if (next.length === 0) {
-        const { [sessionId]: _, ...rest } = prev;
-        return rest;
-      }
-      return { ...prev, [sessionId]: next };
-    });
-  }, []);
 
   const patchLast = (id: string, f: (t: Turn) => Turn) =>
     setOpen((o) => {
@@ -550,6 +588,50 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     }
   }, []);
 
+  const dispatchSendRef = useRef<
+    ((
+      id: string,
+      prompt: string,
+      images: Attachment[],
+      useModel: string,
+      useEffort: Effort,
+      useHarness: string,
+      targetWorkdir: string | null,
+      wantWorktree: boolean,
+      useClarify: boolean,
+      existingTurn: boolean,
+      targetSlot?: 'primary' | 'split',
+      background?: boolean,
+    ) => Promise<boolean>) | null
+  >(null);
+
+  const dispatchAutoFollowUp = useCallback((sessionId: string, scope: string | number | null, entry: SteerQueueEntry) => {
+    const fn = dispatchSendRef.current;
+    if (!fn || accountKeyRef.current !== scope) return;
+    const stillVisibleInSlot =
+      (entry.routing.slot === 'split' && splitIdRef.current === sessionId) ||
+      (entry.routing.slot === 'primary' && currentIdRef.current === sessionId);
+    void fn(
+      sessionId,
+      entry.prompt,
+      entry.images,
+      entry.routing.model,
+      entry.routing.effort,
+      entry.routing.harness,
+      entry.routing.workdir,
+      false,
+      entry.routing.clarify,
+      false,
+      entry.routing.slot,
+      !stillVisibleInSlot,
+    ).then((started) => {
+      if (!started && accountKeyRef.current === scope) {
+        queueCtl.current!.requeueFront(scope, sessionId, entry);
+        syncQueueState();
+      }
+    });
+  }, [syncQueueState]);
+
   const dispatchSend = useCallback(
     async (
       id: string,
@@ -563,9 +645,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       useClarify: boolean,
       existingTurn: boolean,
       targetSlot: 'primary' | 'split' = 'primary',
+      background = false,
     ): Promise<boolean> => {
-      if (running.current.has(id)) return false;
       const scope = accountKeyRef.current;
+      const runToken = queueCtl.current!.startRun(scope, id);
+      if (runToken === null) return false;
+
       const nowMs = Date.now();
       const now = Math.floor(nowMs / 1000);
       if (wantWorktree) {
@@ -616,84 +701,77 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             ...list.filter((x) => x.id !== id),
           ];
         });
-        if (targetSlot === 'split') setSplitId(id);
-        else setCurrentId(id);
+        if (!background) {
+          if (targetSlot === 'split') {
+            setSplitId(id);
+            splitIdRef.current = id;
+          } else {
+            setCurrentId(id);
+            currentIdRef.current = id;
+          }
+        }
       }
-      running.current.add(id);
       bump((n) => n + 1);
+
+      let settledOnce = false;
       const finish = (endKind: 'done' | 'stopped' | 'failed') => {
-        running.current.delete(id);
+        if (settledOnce) return;
+        settledOnce = true;
         setWorktreePendingFlag(id, false);
+        if (accountKeyRef.current !== scope) {
+          queueCtl.current!.abortRun(scope, id, runToken);
+          return;
+        }
         if (viewing.current !== id) setUnread((u) => new Set(u).add(id));
-        bump((n) => n + 1);
 
-        // Drain any deferred immediate-interrupt steer or local CLI follow-up queue.
-        const immediate = interruptFollowUpRef.current[id];
-        delete interruptFollowUpRef.current[id];
-        const pendingQueue = queuedSteersRef.current[id] ?? [];
-        const localOnly = pendingQueue.filter((q) => !q.backendAccepted);
+        const existingDraftImages = (draftsRef.current[id]?.images ?? []).length;
+        const settled = queueCtl.current!.settleTurn(scope, id, runToken, endKind, existingDraftImages);
 
-        if (pendingQueue.length > 0) {
-          setQueuedSteers((prev) => {
-            const { [id]: _, ...rest } = prev;
-            return rest;
+        if (settled.kind === 'restore_draft') {
+          setDrafts((m) => {
+            const cur = m[id] ?? EMPTY_DRAFT;
+            const mergedText =
+              settled.text && cur.text.trim()
+                ? `${settled.text}\n${cur.text}`
+                : settled.text || cur.text;
+            const mergedImages = [...settled.images, ...cur.images].slice(0, 4);
+            return { ...m, [id]: { text: mergedText, images: mergedImages } };
           });
         }
 
-        const nextFollowUp =
-          immediate ??
-          (endKind === 'done' && localOnly.length > 0
-            ? {
-                prompt: localOnly.map((q) => q.prompt).filter(Boolean).join('\n\n'),
-                images: localOnly.flatMap((q) => q.images).slice(0, 4),
-                slot: targetSlot,
-              }
-            : null);
+        syncQueueState();
 
-        if (!immediate && endKind !== 'done' && localOnly.length > 0) {
-          // Preserve unconsumed local queue text back into draft on manual stop / failure.
-          const combined = localOnly.map((q) => q.prompt).filter(Boolean).join('\n');
-          const imgs = localOnly.flatMap((q) => q.images).slice(0, 4);
-          setDrafts((m) => {
-            const cur = m[id] ?? EMPTY_DRAFT;
-            if (cur.text.trim() || cur.images.length) return m;
-            return { ...m, [id]: { text: combined, images: imgs } };
-          });
+        // Zero-gap handoff: start queued auto-follow-up synchronously before async disk refresh so manual sends cannot collide!
+        if (settled.kind === 'auto_send') {
+          dispatchAutoFollowUp(id, scope, settled.next);
         }
 
         agentApi
           .session(id)
           .then((fresh) => {
-            if (accountKeyRef.current !== scope) return;
-            if (fresh) {
-              setOpen((o) => ({ ...o, [id]: mergeRefreshedSession(o[id], fresh) }));
-              setSummaries((list) =>
-                list.map((x) =>
-                  x.id === id
-                    ? {
-                        ...x,
-                        workdir: fresh.workdir,
-                        base_workdir: fresh.base_workdir,
-                        worktree_branch: fresh.worktree_branch,
-                        harness: fresh.harness,
-                        model: fresh.model,
-                      }
-                    : x,
-                ),
-              );
-            }
+            if (accountKeyRef.current !== scope || !fresh) return;
+            setOpen((o) => ({ ...o, [id]: mergeRefreshedSession(o[id], fresh) }));
+            setSummaries((list) =>
+              list.map((x) =>
+                x.id === id
+                  ? {
+                      ...x,
+                      workdir: fresh.workdir,
+                      base_workdir: fresh.base_workdir,
+                      worktree_branch: fresh.worktree_branch,
+                      harness: fresh.harness,
+                      model: fresh.model,
+                    }
+                  : x,
+              ),
+            );
           })
-          .catch(() => {})
-          .finally(() => {
-            if (nextFollowUp && accountKeyRef.current === scope) {
-              void sendRef.current?.(nextFollowUp.prompt, nextFollowUp.images, {
-                sessionId: id,
-                slot: nextFollowUp.slot,
-              });
-            }
-          });
+          .catch(() => {});
       };
-      if (summariesRef.current.find((x) => x.id === id)?.archived) await update(id, { archived: false }).catch(() => {});
+
+      if (summariesRef.current.find((x) => x.id === id)?.archived) {
+        await update(id, { archived: false }).catch(() => {});
+      }
       try {
         await agentApi.send(
           {
@@ -744,11 +822,15 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               return;
             }
             if (e.type === 'steer_consumed') {
-              removeQueuedIds(id, e.ids);
+              if (queueCtl.current!.markConsumed(scope, id, e.ids)) {
+                syncQueueState();
+              }
               return;
             }
             if (e.type === 'item' && e.item.type === 'steer_message') {
-              removeQueuedIds(id, [e.item.id]);
+              if (queueCtl.current!.markConsumed(scope, id, [e.item.id])) {
+                syncQueueState();
+              }
             }
             patchLast(id, (t) => applyEvent(t, e));
             if (e.type === 'done' || e.type === 'stopped' || e.type === 'failed') {
@@ -759,13 +841,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         return true;
       } catch (e) {
         if (accountKeyRef.current !== scope) {
-          running.current.delete(id);
+          queueCtl.current!.abortRun(scope, id, runToken);
           setWorktreePendingFlag(id, false);
           return true;
         }
         const code = errorCode(e);
         if (code === 'STEP_UP_REQUIRED') {
-          running.current.delete(id);
+          queueCtl.current!.abortRun(scope, id, runToken);
           setWorktreePendingFlag(id, false);
           bump((n) => n + 1);
           setPendingStepUp({
@@ -780,6 +862,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             clarify: useClarify,
             accountKey: scope,
             slot: targetSlot,
+            background,
           });
           return true;
         }
@@ -789,8 +872,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         return true;
       }
     },
-    [lang, update, setWorktreePendingFlag, removeQueuedIds],
+    [lang, update, setWorktreePendingFlag, syncQueueState, dispatchAutoFollowUp],
   );
+  dispatchSendRef.current = dispatchSend;
 
   const send = useCallback(
     async (
@@ -803,11 +887,12 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         useWorktree?: boolean;
         slot?: 'primary' | 'split';
         sessionId?: string | null;
+        background?: boolean;
       },
     ): Promise<boolean> => {
       const slot = overrides?.slot ?? 'primary';
       const baseId = overrides?.sessionId !== undefined ? overrides.sessionId : slot === 'split' ? splitId : currentId;
-      if (baseId && running.current.has(baseId)) return false;
+      if (baseId && queueCtl.current!.isRunning(baseId)) return false;
 
       if (baseId && !openRef.current[baseId]) {
         await loadSessionIfNeeded(baseId);
@@ -839,13 +924,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         clarify,
         false,
         slot,
+        Boolean(overrides?.background),
       );
       if (accepted && effectiveWorktree) setUseWorktree(false);
       return accepted;
     },
     [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify],
   );
-  sendRef.current = send;
 
   /** Queues a follow-up note or immediately interrupts & steers an active turn. */
   const steer = useCallback(
@@ -858,17 +943,44 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         interrupt?: boolean;
       },
     ): Promise<boolean> => {
+      const scope = accountKeyRef.current;
       const slot = opts?.slot ?? 'primary';
-      const target = opts?.sessionId !== undefined ? opts.sessionId : slot === 'split' ? splitId : currentId;
+      const target = opts?.sessionId !== undefined ? opts.sessionId : slot === 'split' ? splitIdRef.current : currentIdRef.current;
       if (!target) {
         return send(prompt, images, { slot, sessionId: null });
       }
-      if (!running.current.has(target)) {
+      if (!queueCtl.current!.isRunning(target, scope)) {
         return send(prompt, images, { slot, sessionId: target });
       }
 
+      const existing = openRef.current[target] ?? summariesRef.current.find((x) => x.id === target) ?? null;
+      const slotHarness = slot === 'split' ? splitHarnessRef.current : harnessRef.current;
+      const slotModel = slot === 'split' ? splitModel : model;
+      const frozenRouting = {
+        harness: existing?.harness ?? slotHarness,
+        model: existing?.model ?? slotModel,
+        effort,
+        workdir: existing ? (existing.workdir ?? null) : workdir,
+        clarify,
+        slot,
+      };
+
       const steerId = crypto.randomUUID();
       const interrupt = Boolean(opts?.interrupt);
+
+      // Enqueue synchronously BEFORE IPC so fast `steer_consumed` channel events cannot race ahead of insert (M2).
+      const inserted = queueCtl.current!.enqueuePending(scope, target, {
+        id: steerId,
+        prompt,
+        images,
+        createdAt: Date.now(),
+        interrupt,
+        routing: frozenRouting,
+      });
+      if (!inserted) return false;
+      syncQueueState();
+
+      let accepted = false;
       try {
         const res = await agentApi.steer({
           session: target,
@@ -877,80 +989,61 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           images,
           interrupt,
         });
-        if (res.accepted) {
-          setQueuedSteers((prev) => ({
-            ...prev,
-            [target]: [
-              ...(prev[target] ?? []),
-              {
-                id: steerId,
-                prompt,
-                images,
-                createdAt: Date.now(),
-                backendAccepted: true,
-              },
-            ],
-          }));
-          return true;
-        }
+        accepted = Boolean(res.accepted);
       } catch {
-        /* fallback to client-side queue / stop-and-send below */
+        accepted = false;
       }
 
-      if (!running.current.has(target)) {
-        return send(prompt, images, { slot, sessionId: target });
-      }
+      const resolved = queueCtl.current!.resolveSteerIpc(scope, target, steerId, accepted);
+      syncQueueState();
 
-      if (interrupt) {
-        interruptFollowUpRef.current[target] = { prompt, images, slot };
+      if (resolved.kind === 'backend_queued' && resolved.needsBackendCancel) {
+        const removed = await agentApi.cancelSteer(target, steerId).catch(() => false);
+        queueCtl.current!.completeBackendCancel(scope, target, steerId, removed);
+        syncQueueState();
+      } else if (resolved.kind === 'stop_for_interrupt') {
         agentApi.stop(target).catch(() => {});
-        return true;
+      } else if (resolved.kind === 'dispatch_now') {
+        dispatchAutoFollowUp(target, scope, resolved.entry);
       }
 
-      setQueuedSteers((prev) => ({
-        ...prev,
-        [target]: [
-          ...(prev[target] ?? []),
-          {
-            id: steerId,
-            prompt,
-            images,
-            createdAt: Date.now(),
-            backendAccepted: false,
-          },
-        ],
-      }));
       return true;
     },
-    [currentId, splitId, send],
+    [send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp],
   );
 
   const cancelSteer = useCallback(
     async (sessionId: string | null, steerId: string): Promise<QueuedSteerItem | null> => {
       if (!sessionId) return null;
-      const list = queuedSteersRef.current[sessionId] ?? [];
-      const item = list.find((q) => q.id === steerId);
-      if (!item) return null;
-      if (item.backendAccepted) {
-        const removed = await agentApi.cancelSteer(sessionId, steerId).catch(() => false);
-        removeQueuedIds(sessionId, [steerId]);
-        return removed ? item : null;
-      }
-      removeQueuedIds(sessionId, [steerId]);
-      return item;
+      const scope = accountKeyRef.current;
+      const outcome = queueCtl.current!.beginCancel(scope, sessionId, steerId);
+      syncQueueState();
+      if (outcome.kind === 'none') return null;
+      if (outcome.kind === 'removed_local') return outcome.entry;
+
+      const removed = await agentApi.cancelSteer(sessionId, outcome.entry.id).catch(() => false);
+      const finalized = queueCtl.current!.completeBackendCancel(scope, sessionId, outcome.entry.id, removed);
+      syncQueueState();
+      return finalized;
     },
-    [removeQueuedIds],
+    [syncQueueState],
   );
 
   const recallLastSteer = useCallback(
     async (sessionId: string | null): Promise<QueuedSteerItem | null> => {
       if (!sessionId) return null;
-      const list = queuedSteersRef.current[sessionId] ?? [];
-      const last = list[list.length - 1];
-      if (!last) return null;
-      return cancelSteer(sessionId, last.id);
+      const scope = accountKeyRef.current;
+      const outcome = queueCtl.current!.beginCancel(scope, sessionId);
+      syncQueueState();
+      if (outcome.kind === 'none') return null;
+      if (outcome.kind === 'removed_local') return outcome.entry;
+
+      const removed = await agentApi.cancelSteer(sessionId, outcome.entry.id).catch(() => false);
+      const finalized = queueCtl.current!.completeBackendCancel(scope, sessionId, outcome.entry.id, removed);
+      syncQueueState();
+      return finalized;
     },
-    [cancelSteer],
+    [syncQueueState],
   );
 
   const promoteSteerToInterrupt = useCallback(
@@ -991,6 +1084,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       req.clarify,
       true,
       req.slot,
+      Boolean(req.background),
     );
   }, [pendingStepUp, dispatchSend]);
 
@@ -1014,44 +1108,51 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const stop = useCallback(
     (id?: string | null) => {
-      const target = id ?? currentId;
+      const target = id ?? currentIdRef.current;
       if (target) agentApi.stop(target).catch(() => {});
     },
-    [currentId],
+    [],
   );
 
   /** Answers a question the agent asked in the open task's running turn. */
   const answer = useCallback(
     (request: string, answers: Record<string, string[]>, sessionId?: string | null) => {
-      const target = sessionId ?? currentId;
+      const target = sessionId ?? currentIdRef.current;
       return target ? agentApi.answer(target, request, answers) : Promise.resolve();
     },
-    [currentId],
+    [],
   );
 
   const remove = useCallback(
     async (id: string) => {
-      delete interruptFollowUpRef.current[id];
+      const scope = accountKeyRef.current;
+      queueCtl.current!.deleteSession(scope, id);
+      syncQueueState();
       await agentApi.deleteSession(id).catch(() => {});
       setSummaries((l) => l.filter((x) => x.id !== id));
       setOpen(({ [id]: _, ...rest }) => rest);
       setDrafts(({ [id]: _, ...rest }) => rest);
-      setQueuedSteers(({ [id]: _, ...rest }) => rest);
       setWorktreePendingFlag(id, false);
       markRead(id);
-      if (currentId === id) setCurrentId(null);
-      if (splitId === id) setSplitId(null);
+      if (currentIdRef.current === id) {
+        setCurrentId(null);
+        currentIdRef.current = null;
+      }
+      if (splitIdRef.current === id) {
+        setSplitId(null);
+        splitIdRef.current = null;
+      }
     },
-    [currentId, splitId, setWorktreePendingFlag],
+    [setWorktreePendingFlag, syncQueueState],
   );
 
   const reloadModelsNow = useCallback(() => {
-    reloadModels(harness, stationOf(accountKeyRef.current));
-  }, [harness, reloadModels]);
+    reloadModels(harnessRef.current, stationOf(accountKeyRef.current));
+  }, [reloadModels]);
 
   const isAwaitingInput = useCallback(
     (id: string | null): boolean => {
-      if (!id || !running.current.has(id)) return false;
+      if (!id || !queueCtl.current!.isRunning(id)) return false;
       const s = open[id];
       if (!s || s.turns.length === 0) return false;
       return isTurnAwaitingInput(s.turns[s.turns.length - 1]);
@@ -1068,7 +1169,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     splitOpen,
     setSplitOpen,
     selectSplit,
-    isRunning: (id: string | null) => !!id && running.current.has(id),
+    isRunning: (id: string | null) => queueCtl.current!.isRunning(id),
     isAwaitingInput,
     isWorktreePending: (id: string | null) => !!id && pendingWorktrees.has(id),
     isUnread: (id: string) => unread.has(id),

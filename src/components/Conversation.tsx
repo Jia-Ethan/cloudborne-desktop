@@ -29,11 +29,14 @@ function Fold({
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const lastAppliedGen = useRef(0);
+  const hasChildren = Boolean(children);
   useEffect(() => {
-    if (foldSignal && foldSignal.gen > 0 && children) {
-      setOpen(foldSignal.open);
+    if (foldSignal && foldSignal.gen > 0 && foldSignal.gen !== lastAppliedGen.current) {
+      lastAppliedGen.current = foldSignal.gen;
+      if (hasChildren) setOpen(foldSignal.open);
     }
-  }, [foldSignal, children]);
+  }, [foldSignal, hasChildren]);
 
   return (
     <div className={`fold ${open ? 'open' : ''} ${failed ? 'failed' : ''}`}>
@@ -576,11 +579,13 @@ export function Conversation({
     setFoldSignal({ gen: 0, open: false });
   }, [session.id]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+O toggles all folds; Esc stops running turn when not editing/in menu.
+  // Global keyboard shortcuts: Cmd/Ctrl+O toggles all folds; Esc stops running turn when outside composer & IME.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const active = document.activeElement;
-      const inMyPane = Boolean(active && scroller.current?.closest('.cb-wb-pane')?.contains(active));
+      const myPane = scroller.current?.closest('.cb-wb-pane') ?? null;
+      const inMyPane = Boolean(active && myPane?.contains(active));
       const inAnyPane = Boolean(active?.closest?.('.cb-wb-pane'));
       if (!inMyPane && !(isPrimary && !inAnyPane)) return;
 
@@ -589,11 +594,14 @@ export function Conversation({
         toggleAllFolds();
         return;
       }
-      if (e.key === 'Escape' && isRunning && onStop && !e.defaultPrevented) {
+      if (e.key === 'Escape' && isRunning && onStop) {
         if (document.querySelector('[role="menu"], [role="dialog"]')) return;
+        // Composer handles its own Escape when focused inside it (checking both text & attached images).
+        if (active?.closest?.('.composer')) return;
         if (
-          (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
-          active.value.trim() !== ''
+          active instanceof HTMLTextAreaElement ||
+          active instanceof HTMLInputElement ||
+          (active instanceof HTMLElement && active.isContentEditable)
         ) {
           return;
         }

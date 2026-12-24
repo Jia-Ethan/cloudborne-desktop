@@ -74,6 +74,8 @@ export interface TurnActivity {
   tool?: string | null;
   target?: string | null;
   streamed_chars: number;
+  /** True once backend `Event::Activity` takes authoritative ownership of `streamed_chars`. */
+  authoritative?: boolean;
 }
 
 /** Why a turn failed, so the card can say what to do about it. */
@@ -179,6 +181,8 @@ export interface AgentModelItem {
 
 export interface AgentModels {
   models: string[];
+  /** Unfiltered compatible chat models available on the user's key/groups, for continuing legacy sessions. */
+  all_models?: string[];
   default: string | null;
   using_omni_key?: boolean;
   items?: AgentModelItem[];
@@ -306,17 +310,24 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
           phase: e.phase,
           tool: e.tool,
           target: e.target,
-          streamed_chars: Math.max(turn.activity?.streamed_chars ?? 0, e.streamed_chars),
+          streamed_chars: e.streamed_chars,
+          authoritative: true,
         },
       };
     case 'item': {
       const items = applyItem(turn.items, e.item);
-      const activity = inferActivityFromItem(e.item, turn.activity);
+      const inferred = inferActivityFromItem(e.item, turn.activity);
+      const activity =
+        inferred && turn.activity?.authoritative
+          ? { ...inferred, streamed_chars: turn.activity.streamed_chars, authoritative: true }
+          : inferred;
       return { ...turn, runtime: undefined, items, ...(activity !== undefined ? { activity } : {}) };
     }
     case 'delta': {
       const items = applyDelta(turn.items, e);
       const prevChars = turn.activity?.streamed_chars ?? 0;
+      const authoritative = Boolean(turn.activity?.authoritative);
+      const deltaChars = authoritative ? 0 : Array.from(e.text).length;
       const phase: ActivityPhase =
         e.item_type === 'reasoning'
           ? 'thinking'
@@ -333,7 +344,8 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
           phase,
           tool: phase === turn.activity?.phase ? turn.activity?.tool : null,
           target: phase === turn.activity?.phase ? turn.activity?.target : null,
-          streamed_chars: prevChars + e.text.length,
+          streamed_chars: prevChars + deltaChars,
+          authoritative,
         },
       };
     }

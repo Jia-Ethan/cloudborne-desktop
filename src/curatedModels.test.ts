@@ -133,5 +133,12 @@ describe('curatedModels', () => {
       'MiniMax-M4',
       'minimax-m3',
     ]);
+
+    // L2 regression: 2 tier variants of the same family still deduplicate to 1
+    expect(
+      curatePlazaModels([{ name: 'gemini-helium-high' }, { name: 'gemini-helium-low' }], 'gemini').map(
+        (m) => m.name,
+      ),
+    ).toHaveLength(1);
   });
 });
