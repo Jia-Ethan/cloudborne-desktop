@@ -324,12 +324,18 @@ pub fn vendor(id: &str) -> &'static str {
         "grok"
     } else if m.starts_with("gemini") {
         "gemini"
-    } else if m.starts_with("glm") {
+    } else if m.starts_with("glm") || m.starts_with("chatglm") {
         "zhipu"
     } else if m.starts_with("kimi") || m.starts_with("moonshot") {
         "kimi"
+    } else if m.starts_with("qwen") || m.starts_with("qwq") {
+        "qwen"
     } else if m.starts_with("minimax") {
         "minimax"
+    } else if m.starts_with("mimo") {
+        "mimo"
+    } else if m.starts_with("hunyuan") || m.starts_with("hy3") || m.starts_with("hy4") {
+        "hunyuan"
     } else {
         ""
     }
@@ -359,6 +365,23 @@ pub fn chat_model(id: &str) -> bool {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+    #[test]
+    fn vendor_uses_the_case_insensitive_model_name_after_the_last_slash() {
+        for (id, expected) in [
+            ("DeepSeek-V4", "deepseek"), ("Claude-Opus", "anthropic"),
+            ("GPT-6", "openai"), ("O3", "openai"), ("O4-mini", "openai"),
+            ("Gemini-Helium", "gemini"), ("Grok-4", "grok"),
+            ("GLM-5", "zhipu"), ("ChatGLM", "zhipu"),
+            ("Kimi-K3", "kimi"), ("Moonshot-v1", "kimi"),
+            ("Qwen3.8-Max", "qwen"), ("QwQ-32B", "qwen"),
+            ("MiniMax-M4", "minimax"), ("MiMo-v2.6", "mimo"),
+            ("Hunyuan", "hunyuan"), ("HY3", "hunyuan"), ("Hy4", "hunyuan"),
+            ("unknown", ""),
+        ] {
+            assert_eq!(vendor(&format!("cloud/gemini/{id}")), expected, "{id}");
+        }
+    }
+
     #[test]
     fn all_scope_preflights_other_surface_and_missing_credentials_invalidate_status() {
         let tmp = tempfile::tempdir().unwrap();
