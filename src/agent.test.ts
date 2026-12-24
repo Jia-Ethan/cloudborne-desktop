@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type Session, type Turn } from './agent';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { agentApi, applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type Session, type Turn } from './agent';
 import { formatElapsed, formatStreamedVolume, resolveEffectivePhase } from './components/AgentStatusLine';
 import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
-import { loadScopedWorkdir, mergeRefreshedSession, pickPreferredDefaultModel, resolveTurnRouting, saveScopedWorkdir } from './useAgent';
+import { loadScopedWorkdir, mergeRefreshedSession, pickPreferredDefaultModel, resolveTurnRouting, saveScopedWorkdir, useAgent } from './useAgent';
 
 const turn = (items: AgentItem[] = []): Turn => ({ prompt: 'p', images: [], items, status: 'running' });
 
@@ -293,5 +295,115 @@ describe('session routing & refresh guards', () => {
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prev });
     }
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
+}
+
+describe('useAgent IPC ordering', () => {
+  let root: ReturnType<typeof createRoot>;
+  let agent: ReturnType<typeof useAgent>;
+
+  // The probe renders no DOM. Only event registration and focus lookup are needed
+  // to exercise the real React effects, refs and batched updates in Node.
+  function Probe({ scope }: { scope: string }) {
+    agent = useAgent('en', scope);
+    return null;
+  }
+
+  async function mount() {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+    });
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', { HTMLIFrameElement: class {} });
+    root = createRoot({ nodeType: 11, ownerDocument: null, addEventListener() {} } as unknown as DocumentFragment);
+    vi.spyOn(agentApi, 'harnesses').mockResolvedValue([]);
+    vi.spyOn(agentApi, 'sessions').mockResolvedValue([]);
+    const models = vi.spyOn(agentApi, 'models').mockResolvedValue({ models: ['base'], default: 'base' });
+    const send = vi.spyOn(agentApi, 'send').mockImplementation(async (opts) => opts.session);
+    const session = vi.spyOn(agentApi, 'session').mockRejectedValue(new Error('no disk snapshot'));
+    const render = (scope: string) => act(async () => root.render(createElement(Probe, { scope })));
+    await render('global:1');
+    return { models, send, session, render };
+  }
+
+  afterEach(() => {
+    act(() => root.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['edit', 'last'])('H-05: %s rolls back the entire entry when images arrive before recall commits', async (mode) => {
+    await mount();
+    const reply = deferred<boolean>();
+    vi.spyOn(agentApi, 'cancelSteer').mockReturnValue(reply.promise);
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: true });
+    const images = ['a', 'b'].map((name) => ({ name, data: `data:image/png;base64,${name}` }));
+    const draft = { text: 'editing', images: [...images, { name: 'c', data: 'data:image/png;base64,c' }] };
+    await act(async () => { await agent.send('start', [], { workdir: '/repo', slot: 'split' }); });
+    const id = agent.splitId!;
+    await act(async () => {
+      await agent.steer('queued', images, { slot: 'split' });
+      agent.setDraftFor(id, () => ({ text: 'first draft', images: [images[0]] }));
+    });
+    const [original] = agent.getQueuedSteers(id);
+    await act(async () => {
+      const recall = agent.recallIntoDraft(id, mode === 'edit' ? original.id : undefined);
+      agent.setDraftFor(id, () => draft);
+      reply.resolve(true);
+      expect(await recall).toBe(false);
+    });
+    expect(agent.getDraftFor(id)).toEqual(draft);
+    expect(agent.getQueuedSteers(id)).toEqual([{ ...original, backendAccepted: false }]);
+    await act(async () => {
+      expect(await agent.cancelSteer(id, original.id)).toMatchObject({
+        ...original, images, backendAccepted: false, delivery: 'local',
+        routing: { harness: 'builtin', model: 'base', slot: 'split', workdir: '/repo', effort: 'medium', clarify: true },
+      });
+    });
+    expect(agentApi.cancelSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('H-03/H-05: an unconsumed recall commits once alongside stopped-turn recovery', async () => {
+    const { send } = await mount();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: true });
+    vi.spyOn(agentApi, 'cancelSteer').mockResolvedValue(false);
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      await agent.steer('older', []);
+      await agent.steer('edit', []);
+    });
+    await act(async () => {
+      const recall = agent.recallIntoDraft(id);
+      await Promise.resolve();
+      agent.setDraft(() => ({ text: 'typing', images: [] }));
+      send.mock.calls[0][1]({ type: 'stopped' });
+      expect(await recall).toBe(true);
+    });
+    expect(agent.draft).toEqual({ text: 'edit\nolder\ntyping', images: [] });
+    expect(agent.getQueuedSteers(id)).toEqual([]);
+  });
+
+  it('H-04: finish in B keeps A’s pending follow-up visible on return without sending in B', async () => {
+    const { send, render } = await mount();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: false });
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    await act(async () => { await agent.steer('follow-up', []); });
+    await render('global:2');
+    await act(async () => send.mock.calls[0][1]({ type: 'done' }));
+    expect(agent.getQueuedSteers(id)).toEqual([]);
+    await render('global:1');
+    expect(agent.getQueuedSteers(id)).toMatchObject([{ prompt: 'follow-up', backendAccepted: false }]);
+    expect(agent.isRunning(id)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

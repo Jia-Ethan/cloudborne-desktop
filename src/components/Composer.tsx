@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import type { AgentModels, Attachment } from '../agent';
 import { useI18n } from '../i18n';
+import { MAX_ATTACHMENTS_PER_TURN } from '../steerQueue';
 import type { Agent } from '../useAgent';
 import { Icon } from './Icon';
 import { Logo, type LogoId } from './Logo';
 import { ModelMenu } from './ModelMenu';
 
-const MAX_IMAGES = 4;
 const MAX_BYTES = 8 * 1024 * 1024;
 const MOD_KEY = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
@@ -115,7 +115,7 @@ export function Composer({
 
   const add = async (files: FileList | File[]) => {
     const read = (await Promise.all([...files].map(readImage))).filter((a): a is Attachment => !!a);
-    setImages((cur) => [...cur, ...read].slice(0, MAX_IMAGES));
+    setImages((cur) => [...cur, ...read].slice(0, MAX_ATTACHMENTS_PER_TURN));
   };
 
   const submit = () => {
@@ -157,19 +157,7 @@ export function Composer({
 
   const recallSteer = async (steerId?: string) => {
     if (!targetSessionId) return;
-    const maxImages = Math.max(0, MAX_IMAGES - images.length);
-    const item = steerId
-      ? await agent.cancelSteer(targetSessionId, steerId, { maxImages })
-      : await agent.recallLastSteer(targetSessionId, { maxImages });
-    if (!item || item === 'capacity_exceeded') return;
-    updateDraft((cur) => {
-      if (cur.images.length + item.images.length > MAX_IMAGES) return cur;
-      return {
-        text: cur.text.trim() ? `${item.prompt}\n${cur.text}` : item.prompt,
-        images: [...item.images, ...cur.images],
-      };
-    });
-    textareaRef.current?.focus();
+    if (await agent.recallIntoDraft(targetSessionId, steerId)) textareaRef.current?.focus();
   };
 
   const activeHarnessInfo =

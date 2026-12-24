@@ -218,7 +218,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   );
 
   const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) as Effort) || 'medium');
-  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [drafts, setDraftsState] = useState<Record<string, Draft>>({});
+  // An IPC can finish after an edit but before React renders it. Apply every write to
+  // the same synchronous snapshot so capacity checks and commits see the latest draft.
+  const draftsRef = useRef(drafts);
+  const setDrafts = useCallback((update: (prev: Record<string, Draft>) => Record<string, Draft>) => {
+    draftsRef.current = update(draftsRef.current);
+    setDraftsState(draftsRef.current);
+  }, []);
   const [queuedSteers, setQueuedSteers] = useState<Record<string, QueuedSteerItem[]>>({});
   const [pendingStepUp, setPendingStepUp] = useState<PendingAgentStepUp | null>(null);
   const [, bump] = useState(0);
@@ -239,8 +246,6 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   summariesRef.current = summaries;
   const openRef = useRef(open);
   openRef.current = open;
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
   const modelsRef = useRef(models);
   modelsRef.current = models;
   const splitModelsRef = useRef(splitModels);
@@ -366,7 +371,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setModelsError('');
     setSplitModels(null);
     setSplitModelsError('');
-    setDrafts({});
+    setDrafts(() => ({}));
     setQueuedSteers(queueCtl.current!.snapshotAllVisible(accountKey));
     setPendingStepUp(null);
     setHarnessState(savedHarness);
@@ -406,7 +411,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
     reloadModels(savedHarness, nextStation, null, null);
     reloadSplitModels(savedSplitHarness, nextStation, null, null);
-  }, [accountKey, reloadModels, reloadSplitModels]);
+  }, [accountKey, reloadModels, reloadSplitModels, setDrafts]);
 
   const setModel = useCallback(
     (m: string) => {
@@ -602,7 +607,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const draftKey = currentId ?? NEW_TASK;
   const setDraft = useCallback(
     (f: (d: Draft) => Draft) => setDrafts((m) => ({ ...m, [draftKey]: f(m[draftKey] ?? EMPTY_DRAFT) })),
-    [draftKey],
+    [draftKey, setDrafts],
   );
 
   const getDraftFor = useCallback((id: string | null) => drafts[id ?? '__split_new__'] ?? EMPTY_DRAFT, [drafts]);
@@ -611,7 +616,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       const k = id ?? '__split_new__';
       setDrafts((m) => ({ ...m, [k]: f(m[k] ?? EMPTY_DRAFT) }));
     },
-    [],
+    [setDrafts],
   );
 
   const patchLast = (id: string, f: (t: Turn) => Turn) =>
@@ -810,7 +815,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               settled.text && cur.text.trim()
                 ? `${settled.text}\n${cur.text}`
                 : settled.text || cur.text;
-            const mergedImages = [...settled.images, ...cur.images].slice(0, MAX_ATTACHMENTS_PER_TURN);
+            const mergedImages = [...settled.images, ...cur.images];
             return { ...m, [id]: { text: mergedText, images: mergedImages } };
           });
         }
@@ -960,7 +965,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         return true;
       }
     },
-    [lang, update, setWorktreePendingFlag, syncQueueState, dispatchAutoFollowUp],
+    [lang, update, setWorktreePendingFlag, syncQueueState, dispatchAutoFollowUp, setDrafts],
   );
   dispatchSendRef.current = dispatchSend;
 
@@ -1140,9 +1145,28 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [syncQueueState, requestBackendCancel],
   );
 
-  const recallLastSteer = useCallback(
-    (sessionId: string | null, opts?: { maxImages?: number }) => cancelSteer(sessionId, undefined, opts),
-    [cancelSteer],
+  const recallIntoDraft = useCallback(
+    async (sessionId: string, steerId?: string): Promise<boolean> => {
+      const scope = accountKeyRef.current;
+      const before = draftsRef.current[sessionId] ?? EMPTY_DRAFT;
+      const entry = await cancelSteer(sessionId, steerId, {
+        maxImages: MAX_ATTACHMENTS_PER_TURN - before.images.length,
+      });
+      if (!entry || entry === 'capacity_exceeded') return false;
+
+      const cur = draftsRef.current[sessionId] ?? EMPTY_DRAFT;
+      if (accountKeyRef.current !== scope || cur.images.length + entry.images.length > MAX_ATTACHMENTS_PER_TURN) {
+        queueCtl.current!.requeueFront(scope, sessionId, entry);
+        syncQueueState();
+        return false;
+      }
+      setDraftFor(sessionId, (draft) => ({
+        text: draft.text.trim() ? `${entry.prompt}\n${draft.text}` : entry.prompt,
+        images: [...entry.images, ...draft.images],
+      }));
+      return true;
+    },
+    [cancelSteer, setDraftFor, syncQueueState],
   );
 
   const promoteSteerToInterrupt = useCallback(
@@ -1216,7 +1240,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       }
       return { ...o, [req.sessionId]: { ...s, turns } };
     });
-  }, [pendingStepUp, syncQueueState]);
+  }, [pendingStepUp, syncQueueState, setDrafts]);
 
   const stop = useCallback((id?: string | null) => {
     const target = id ?? currentIdRef.current;
@@ -1256,7 +1280,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         splitIdRef.current = null;
       }
     },
-    [setWorktreePendingFlag, syncQueueState],
+    [setWorktreePendingFlag, syncQueueState, setDrafts],
   );
 
   const reloadModelsNow = useCallback(() => {
@@ -1295,7 +1319,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     getQueuedSteers,
     steer,
     cancelSteer,
-    recallLastSteer,
+    recallIntoDraft,
     promoteSteerToInterrupt,
     harnesses,
     harness,
