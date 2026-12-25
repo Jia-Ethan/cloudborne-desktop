@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, errorText } from '../api';
 import { useI18n } from '../i18n';
+import { useBlockAutoUpdate } from '../update';
 import { Dialog } from './Dialog';
 
 export function TotpStepUpDialog({
@@ -14,6 +15,7 @@ export function TotpStepUpDialog({
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useBlockAutoUpdate(true);
 
   async function submit() {
     const clean = code.replace(/\s+/g, '');

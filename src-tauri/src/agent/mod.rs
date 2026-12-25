@@ -112,6 +112,7 @@ enum Drain {
 struct RunState {
     turns: HashMap<RunKey, RunningTurn>,
     exec_approvals: HashSet<RunKey>,
+    auto_updating: bool,
 }
 
 #[derive(Default)]
@@ -123,9 +124,46 @@ pub struct Runs {
 
 pub type SharedRuns = Arc<Runs>;
 
+pub struct AutoUpdateGuard<'a> {
+    runs: &'a Runs,
+    committed: bool,
+}
+
+impl AutoUpdateGuard<'_> {
+    pub fn commit_installed(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for AutoUpdateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.runs.state().auto_updating = false;
+        }
+    }
+}
+
 impl Runs {
     fn state(&self) -> std::sync::MutexGuard<'_, RunState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.state().turns.is_empty()
+    }
+
+    /// Atomically verifies no turn is running and blocks new `reserve()` calls while an automatic update installs.
+    pub fn try_begin_auto_update(&self) -> Option<AutoUpdateGuard<'_>> {
+        let mut state = self.state();
+        if !state.turns.is_empty() || state.auto_updating {
+            return None;
+        }
+        state.auto_updating = true;
+        Some(AutoUpdateGuard { runs: self, committed: false })
+    }
+
+    pub fn release_auto_update(&self) {
+        self.state().auto_updating = false;
     }
 
     pub fn clear_owner(&self, owner: &store::Owner) {
@@ -218,6 +256,11 @@ pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Regis
     let (answer_tx, answers) = mpsc::unbounded_channel();
     {
         let mut state = runs.state();
+        if state.auto_updating {
+            return Err(Error::Other(
+                tr("正在安装更新，应用即将重启", "Installing update; the app is restarting").into(),
+            ));
+        }
         if state.turns.contains_key(&key) {
             return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
         }
@@ -842,6 +885,51 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_active_until_the_last_reservation_drops() {
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+        let other = store::Owner { account_id: 2, ..owner.clone() };
+        assert!(!runs.has_active());
+        let first = reserve(runs.clone(), &owner, "project").unwrap();
+        assert!(runs.has_active());
+        let second = reserve(runs.clone(), &other, "project").unwrap();
+        drop(first);
+        runs.clear_owner(&other);
+        assert!(runs.has_active());
+        drop(second);
+        assert!(!runs.has_active());
+    }
+
+    #[test]
+    fn auto_update_guard_is_mutually_exclusive_with_turn_reservations() {
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+
+        // Active turn blocks auto-update acquisition.
+        let active = reserve(runs.clone(), &owner, "s1").unwrap();
+        assert!(runs.try_begin_auto_update().is_none());
+        drop(active);
+
+        // Uncommitted guard blocks new reservations while installing, then releases on failure/drop.
+        {
+            let _guard = runs.try_begin_auto_update().expect("idle runs should allow auto-update");
+            assert!(runs.try_begin_auto_update().is_none());
+            assert!(reserve(runs.clone(), &owner, "s1").is_err());
+        }
+        let resumed = reserve(runs.clone(), &owner, "s1").expect("dropped guard must unblock reserve");
+        drop(resumed);
+
+        // Committed guard stays locked until explicit release_auto_update (if relaunch fails).
+        {
+            let mut guard = runs.try_begin_auto_update().unwrap();
+            guard.commit_installed();
+        }
+        assert!(reserve(runs.clone(), &owner, "s1").is_err());
+        runs.release_auto_update();
+        assert!(reserve(runs, &owner, "s1").is_ok());
+    }
 
     #[tokio::test]
     async fn workspace_failure_confirms_persistence_before_failed() {

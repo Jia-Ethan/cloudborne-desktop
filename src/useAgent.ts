@@ -783,11 +783,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           keepQueued: !isForegroundScope,
         });
 
+        setWorktreePendingFlag(id, false);
         if (!isForegroundScope) {
+          bump((n) => n + 1);
           return;
         }
-
-        setWorktreePendingFlag(id, false);
         if (viewing.current !== id) setUnread((u) => new Set(u).add(id));
 
         if (settled.kind === 'restore_draft') {
@@ -932,6 +932,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         if (settledOnce) return true;
         if (accountKeyRef.current !== scope) {
           queueCtl.current!.abortRun(scope, id, runToken);
+          setWorktreePendingFlag(id, false);
+          bump((n) => n + 1);
           return true;
         }
         const code = errorCode(e);
@@ -1311,6 +1313,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [open],
   );
 
+  const hasActiveWork =
+    queueCtl.current!.hasAnyActiveWork() ||
+    pendingWorktrees.size > 0 ||
+    pendingStepUp !== null ||
+    Object.keys(open).some((id) => isAwaitingInput(id)) ||
+    Object.values(drafts).some((d) => d.text.trim() !== '' || d.images.length > 0);
+
   return {
     summaries,
     current: currentId ? (open[currentId] ?? null) : null,
@@ -1320,6 +1329,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     splitOpen,
     setSplitOpen,
     selectSplit,
+    hasActiveWork,
     isRunning: (id: string | null) => queueCtl.current!.isRunning(id),
     isAwaitingInput,
     isWorktreePending: (id: string | null) => !!id && pendingWorktrees.has(id),

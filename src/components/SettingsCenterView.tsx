@@ -14,9 +14,11 @@ import {
 import { LANGS, useI18n, type Lang } from '../i18n';
 import { CANONICAL_TIERS, getTierDisplayName, normalizeTierCode, resolveDisplayMembership, tierRank, type TierCode } from '../membership';
 import { useTheme, useTierTheme, type ThemeMode, type TierThemePref } from '../theme';
+import type { Updater } from '../update';
 import { Icon, type IconName } from './Icon';
 import { Mark } from './Mark';
 import { StationSwitcher } from './StationSwitcher';
+import { updateLabel } from './UpdateButton';
 import { UsageRecordsView } from './UsageRecordsView';
 
 const ProfileSettingsView = lazy(() =>
@@ -43,6 +45,7 @@ export function SettingsCenterView({
   station,
   publicSettings,
   switchingStation,
+  updater,
   initialSection = 'member',
   onSwitchStation,
   onRefreshUser,
@@ -58,6 +61,7 @@ export function SettingsCenterView({
   station: StationInfo | null;
   publicSettings: PublicSettings | null;
   switchingStation?: boolean;
+  updater: Updater;
   initialSection?: SettingsSection;
   onSwitchStation: (target: 'global' | 'cn') => void;
   onRefreshUser: () => Promise<void> | void;
@@ -152,6 +156,16 @@ export function SettingsCenterView({
     { id: 'partner', icon: 'shield', label: t('settings.tabPartner'), show: Boolean(user.is_partner) },
     { id: 'admin', icon: 'adminConsole', label: t('settings.tabAdmin'), show: isAdmin(user) },
   ];
+
+  const updateActionLabel = updateLabel(updater.state, t, { includeBackgroundDownload: true });
+  const updateCheckLabel =
+    updater.state.kind === 'checking'
+      ? t('update.checking')
+      : updater.state.kind === 'latest'
+        ? t('update.latest')
+        : updater.state.kind === 'error'
+          ? t('update.failed')
+          : t('menu.checkUpdate');
 
   return (
     <div className="cb-settings-shell">
@@ -299,6 +313,71 @@ export function SettingsCenterView({
                     />
                   </div>
                 )}
+              </div>
+
+              {/* App Version & Auto-Update */}
+              <div className="card space-y-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[14px] font-medium">{t('settings.versionLabel')}</span>
+                    {updater.current && (
+                      <span className="rounded-md bg-[var(--quiet)] px-2 py-0.5 text-xs font-medium tabular-nums text-ink-2">
+                        v{updater.current}
+                      </span>
+                    )}
+                  </div>
+                  {updateActionLabel ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary h-8 px-3.5 text-xs"
+                      disabled={updater.state.kind === 'installing' || updater.state.kind === 'downloading'}
+                      onClick={updater.install}
+                    >
+                      {updater.state.kind !== 'installing' && updater.state.kind !== 'downloading' && (
+                        <span className="update-dot" />
+                      )}
+                      {updateActionLabel}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-quiet h-8 px-3.5 text-xs"
+                      disabled={updater.state.kind === 'checking'}
+                      title={updater.state.kind === 'error' ? updater.state.message : undefined}
+                      onClick={updater.check}
+                    >
+                      <Icon
+                        name="update"
+                        className={`size-3.5 ${updater.state.kind === 'checking' ? 'animate-spin' : ''}`}
+                      />
+                      {updateCheckLabel}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                  <div className="text-[14px] font-medium">{t('settings.autoUpdateLabel')}</div>
+                  <div className="seg seg-sm" role="radiogroup" aria-label={t('settings.autoUpdateLabel')}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={updater.autoUpdate}
+                      className={updater.autoUpdate ? 'on' : ''}
+                      onClick={() => updater.setAutoUpdate(true)}
+                    >
+                      {t('settings.autoUpdateOn')}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!updater.autoUpdate}
+                      className={!updater.autoUpdate ? 'on' : ''}
+                      onClick={() => updater.setAutoUpdate(false)}
+                    >
+                      {t('settings.autoUpdateOff')}
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Local Tool Config Backups */}

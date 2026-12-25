@@ -26,6 +26,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(session)
         .manage(agent::SharedRuns::default())
+        .manage(update::SharedUpdater::default())
         .manage(desktop_auth::SharedDesktopAuth::default())
         .setup(|app| {
             let config = app.config().app.windows.first().cloned().expect("main window config");
@@ -33,7 +34,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            update::update_check,
+            update::update_download,
             update::update_install,
+            update::update_prepare_relaunch,
+            update::update_abort_relaunch,
             commands::network_config_get,
             commands::network_config_set,
             commands::station_get,

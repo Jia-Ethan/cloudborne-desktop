@@ -433,6 +433,8 @@
     min-height: 0;
   }
   .cb-wb-toolbar {
+    position: relative;
+    z-index: 10;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1051,12 +1053,27 @@
     font-size: 10.5px;
   }
 
-  /* ---- Grouped Curated Flagship Model Menu ---- */
-  .cb-curated-model-menu {
-    width: 268px;
-    max-width: min(296px, calc(100vw - 36px));
-    max-height: min(440px, calc(100vh - 120px));
+  /* ---- Viewport-Aware Floating Menus & Grouped Curated Flagship Model Menu ---- */
+  .cb-floating-menu {
+    position: fixed;
+    z-index: 60;
+    box-sizing: border-box;
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .cb-floating-menu[data-side='bottom'] {
+    animation-name: cb-menu-in-down;
+  }
+
+  .cb-curated-model-menu {
+    display: flex;
+    flex-direction: column;
+    width: 268px;
+    max-width: min(296px, calc(100vw - 24px));
+    overflow: hidden;
+  }
+  .cb-model-menu-head {
+    flex-shrink: 0;
   }
   .cb-effort-pill {
     border-radius: 7px;
@@ -1082,6 +1099,10 @@
   .cb-model-groups {
     display: grid;
     gap: 1px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .cb-model-group {
     display: grid;
@@ -1456,6 +1477,17 @@
     height: 17px;
     padding: 0 5.5px;
     font-size: 10px;
+  }
+}
+
+@keyframes cb-menu-in-down {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 

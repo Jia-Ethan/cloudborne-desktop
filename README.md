@@ -6,7 +6,11 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.3 为当前公开 Latest 版本（2026-12-25；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+v2.0.4 为当前公开 Latest 版本（2026-12-25；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+
+- 工作台下拉浮层防遮挡自适应引擎与后台静默预下载空闲自动更新（v2.0.4）：
+  - **工作台浮动菜单 Portal 引擎与顶部思考强度吸顶（`FloatingMenu`）**：将模型选择器、执行器（Harness）菜单与项目目录切换下拉统一迁移至挂载于 `document.body` 的视口级 `FloatingMenu`，彻底脱离 `.task-empty` / `.cb-wb-pane` 的 `overflow` 裁剪；实时测算触发器上下可用空间与顶部工具栏安全边界，支持 `top-start ⇄ bottom-start` 自动翻转、视口内最大高度与横向防越界动态收敛、侧栏折叠过渡与分栏尺寸追踪（`z-index: 60` 严格让位于 `⌘K` 等全局弹窗），并将模型菜单顶部「思考强度」栏吸顶固定、下方模型分组独立滚动定位当前选中项。
+  - **后台静默预下载与空闲无感自动更新（默认开启）**：「设置 → 通用与外观」新增「应用版本 / 自动更新」卡片（支持查看当前版本、一键检查/立即安装重启及 `开启 | 关闭` 切换，默认开启）；开启后在后台静默完成更新包预下载与 minisign 签名校验（复用客户端直连/系统代理/自定义 HTTP(S) 代理策略），无任何前台后台运行任务、排队补充、未发草稿/附图、检查器未保存文件/审阅批注/终端命令或 TOTP 验证且满足 45 秒阅读冷却期时自动安装并重启，忙碌期间自动推迟并在顶栏展示「重启更新至 vX」提醒，Rust `Runs` 原子更新锁与重启动作前二次空闲复核确保零会话中断与零草稿丢失。
 
 - Cloudborne Code 全厂商精选旗舰模型切换器、灵动运行状态动词与运行中实时补充/插话队列（v2.0.3）：
   - **全厂商精选旗舰模型选择器与模型广场过滤**：收敛工作台杂乱模型列表，按厂商分组仅开放各家最新主力前 2 款旗舰模型（Claude 精选 `Opus 5.6` / `Sonnet 5.6` / `Fable` 前 3 款；覆盖 GPT `6.3 Astra` / `6.2 Sol`、DeepSeek `V4.1 Flash` / `V4 Pro`、Gemini `Helium` / `4 Neon`、Grok `4.7` / `4.6` 及 Kimi、GLM、Qwen、MiniMax、MiMo），统一展示规范产品名、厂商徽标与单字定位标签，并为内置 **Cloudborne Code** 引擎原生解锁 Gemini 旗舰（经 `/v1/messages` 保全多轮 `thinking` 签名）；「模型广场」默认聚焦「精选主力」并支持右上角一键切换「全部模型」，历史会话旧模型自动无缝保留。
@@ -156,7 +160,7 @@ v2.0.3 为当前公开 Latest 版本（2026-12-25；未做 Apple 公证和 Windo
 - 窗口：macOS 用系统侧边栏材质做毛玻璃，标题栏隐藏、红绿灯嵌在侧边栏上；Windows 11 用 Mica；Windows 10 及更早是实心背景。页面从 `window.__CB_GLASS__`（`vibrancy` / `mica` / `none`）得知拿到的是哪种，见 `src-tauri/src/window.rs`。
 - 布局：左侧边栏（顶部国际站/大陆站切换器、新任务、搜索任务、首页、用量、钱包与充值、API 密钥、Agent 接入、模型广场、合伙人 [代理账号可见]、卡包、服务状态、会员与设置，管理员另有可折叠的「管理」组，再往下是任务列表 [置顶、最近、已封存]；v0.9.29 起 ⌘B 可收起成图标栏；底部显示会员等级标识与当前账号菜单：当前账号 [点击复制邮箱]、切换/添加账号、通行密钥、控制台、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变；外观支持跟随系统 / 浅色 / 深色三态切换。
 - 语言：简体中文和英文，首次按系统语言选择，可在登录页右上角或头像菜单里切换，不用重启。Rust 侧的报错和安装窗口提示通过 `set_language` 跟着切换。
-- 应用内更新：启动 3 秒后和每 6 小时静默检查一次，发现新版本时首页右上角出现「更新到 vX」、头像旁出现小红点，点了下载、安装、重启；头像菜单里的「检查更新」可以手动检查。更新源是本仓库 Latest Release 里的 `latest.json`，安装包用更新密钥签名（minisign，和苹果、微软的代码签名无关），客户端只装签名对得上的包。v0.9.4 起 macOS 上原地替换 `Cloudborne.app` 里的 `Contents`，不再整个换掉应用目录，所以更新后程序坞里不会多出第二个图标（从 v0.9.4 往后的更新生效；装 v0.9.4 本身仍由旧版完成，可能还会出现一次）。
+- 应用内更新：启动 3 秒后和每 6 小时静默检查一次，「设置 → 通用与外观」支持开关「自动更新」（默认开启：后台静默预下载并校验 minisign 签名，客户端完全空闲且过 45 秒交互冷却期后自动安装重启；有运行任务、草稿或未保存改动时自动推迟并在顶栏提示「重启更新至 vX」；关闭自动更新时退化为手动点击下载安装）。更新源是本仓库 Latest Release 里的 `latest.json`，客户端只装签名对得上的包。v0.9.4 起 macOS 上原地替换 `Cloudborne.app` 里的 `Contents`，不再整个换掉应用目录，所以更新后程序坞里不会多出第二个图标（从 v0.9.4 往后的更新生效；装 v0.9.4 本身仍由旧版完成，可能还会出现一次）。
 - 登录页左边是品牌面板（渐变缓慢流动，各工具标签绕图标转），首页各块依次淡入上移，连接时工具图标外圈转动，连上后状态点弹一下。系统开了「减少动态效果」时动画都关掉。
 - 新任务：描述问题，AI 在本机检查、配置、修复 AI 工具，见下一节。
 - 首页显示余额（含 L3 透支状态提示）与会员每日问候，点击可进入「钱包与充值」查看 L3 签账额度状态卡（`v1.0.5` 起由「信用备用金」更名，保留「本周授信」；会员卡背面亦可翻转管理）并完成国际站与大陆站（需中转站 `.206` 开启直连支付代理，合伙人代管及大陆站本地管理/运维账号除外）的支付宝电脑网页端在线充值、待支付续付、查单、自助退款与兑换码；余额转账仅在国际站开放，大陆站未开启直连支付时自动回退国际站切换引导。
@@ -256,6 +260,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.3`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.3)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.4`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.4)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。

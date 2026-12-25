@@ -8,6 +8,7 @@ import {
   type WorkbenchFileEntry,
 } from '../api';
 import { useI18n } from '../i18n';
+import { acquireAutoUpdateBlocker, useBlockAutoUpdate } from '../update';
 import { Icon } from './Icon';
 
 export type InspectorTab = 'diff' | 'files' | 'terminal';
@@ -102,6 +103,7 @@ export function InspectorDrawer({
   const [currentDir, setCurrentDir] = useState<string>('');
   const [entries, setEntries] = useState<WorkbenchFileEntry[]>([]);
   const [openDoc, setOpenDoc] = useState<OpenEditorDocument | null>(null);
+  const [hasCachedUnsaved, setHasCachedUnsaved] = useState(false);
   const [filesBusy, setFilesBusy] = useState(false);
 
   // ---- Integrated Terminal State ----
@@ -110,6 +112,23 @@ export function InspectorDrawer({
   const [termHistory, setTermHistory] = useState<TermHistoryEntry[]>([]);
 
   const fileDirty = openDoc !== null && openDoc.editRev !== openDoc.savedRev;
+  const syncCachedUnsaved = useCallback(() => {
+    const dirty = Object.values(draftsByPathRef.current).some(
+      (doc) => doc.workdir === workdirRef.current && doc.editRev !== doc.savedRev,
+    );
+    setHasCachedUnsaved(dirty);
+  }, []);
+
+  const inspectorBusy =
+    fileDirty ||
+    hasCachedUnsaved ||
+    filesBusy ||
+    reviewComments.length > 0 ||
+    (commentingLine !== null && commentDraft.trim() !== '') ||
+    reviewSending ||
+    termBusy ||
+    termCmd.trim() !== '';
+  useBlockAutoUpdate(inspectorBusy);
 
   const matchDiffPath = useCallback((files: GitFileDiff[], rawTarget: string | null): string | null => {
     if (!rawTarget) return null;
@@ -185,8 +204,10 @@ export function InspectorDrawer({
     fileReadReqRef.current += 1;
     pendingFocusPathRef.current = null;
     draftsByPathRef.current = {};
+    setHasCachedUnsaved(false);
     setReviewComments([]);
     setCommentingLine(null);
+    setCommentDraft('');
     setOpenDoc(null);
     setEntries([]);
     setCurrentDir('');
@@ -313,6 +334,7 @@ export function InspectorDrawer({
         editRev: cur.editRev + 1,
       };
       draftsByPathRef.current[updated.relPath] = updated;
+      setHasCachedUnsaved(true);
       return updated;
     });
   }
@@ -324,6 +346,7 @@ export function InspectorDrawer({
       } else {
         delete draftsByPathRef.current[openDoc.relPath];
       }
+      syncCachedUnsaved();
     }
     fileReadReqRef.current += 1;
     setOpenDoc(null);
@@ -333,6 +356,7 @@ export function InspectorDrawer({
     if (!workdir || worktreePending || !openDoc || openDoc.workdir !== workdir || openDoc.truncated) return;
     if (openDoc.editRev === openDoc.savedRev) return;
     const snap = openDoc;
+    const releaseBlocker = acquireAutoUpdateBlocker();
     setFilesBusy(true);
     try {
       await api.workbenchWriteFile(snap.workdir, snap.relPath, snap.content);
@@ -350,6 +374,7 @@ export function InspectorDrawer({
         }
         return updated;
       });
+      syncCachedUnsaved();
       onToast(t('wb.fileSaved', { path: snap.relPath }));
       void loadGit();
     } catch (e) {
@@ -357,6 +382,7 @@ export function InspectorDrawer({
         onToast(errorText(e, t('common.genericError')));
       }
     } finally {
+      releaseBlocker();
       setFilesBusy(false);
     }
   }
@@ -366,6 +392,7 @@ export function InspectorDrawer({
     const targetWorkdir = workdir;
     if (!targetWorkdir || worktreePending || !cmd || termBusy) return;
     const id = crypto.randomUUID();
+    const releaseBlocker = acquireAutoUpdateBlocker();
     setTermCmd('');
     setTermBusy(true);
     setTermHistory((h) => [...h, { id, command: cmd, result: null }]);
@@ -379,6 +406,7 @@ export function InspectorDrawer({
       const msg = errorText(e, t('common.genericError'));
       setTermHistory((h) => h.map((item) => (item.id === id ? { ...item, error: msg } : item)));
     } finally {
+      releaseBlocker();
       setTermBusy(false);
     }
   }
@@ -524,6 +552,7 @@ export function InspectorDrawer({
                                     e.preventDefault();
                                     addInlineComment();
                                   } else if (e.key === 'Escape') {
+                                    setCommentDraft('');
                                     setCommentingLine(null);
                                   }
                                 }}

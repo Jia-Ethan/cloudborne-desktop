@@ -167,10 +167,12 @@ export function App() {
   const [prefill, setPrefill] = useState('');
   const [loginOpts, setLoginOpts] = useState<{ form?: boolean; twoFactor?: string; notice?: string }>({});
 
-  const updater = useUpdater();
   const stationKey = station?.id ?? 'cn';
   const accountScopeKey = user ? `${stationKey}:${user.id}` : null;
   const agent = useAgent(lang, accountScopeKey);
+  const updater = useUpdater({
+    busy: agent.hasActiveWork || switchingStation || adding,
+  });
   const { setViewing, select: selectTask } = agent;
 
   const newTask = useCallback(() => {
@@ -926,6 +928,7 @@ export function App() {
               <WorkbenchView
                 key={agent.currentId ?? 'new'}
                 agent={agent}
+                updater={updater}
                 isCnStation={isCnStation}
                 onSignIn={() => {
                   setPrefill(user.email);
@@ -977,6 +980,7 @@ export function App() {
                 station={station}
                 publicSettings={publicSettings}
                 switchingStation={switchingStation}
+                updater={updater}
                 initialSection={settingsSection}
                 onSwitchStation={(target) => void handleSwitchStation(target)}
                 onRefreshUser={refetchMeAndMembership}
@@ -1055,6 +1059,8 @@ export function App() {
       )}
 
       {about && <About version={updater.current} station={station} publicSettings={publicSettings} onClose={() => setAbout(false)} />}
+
+      {updater.autoApplying && <div className="fixed inset-0 z-[90] cursor-progress" aria-hidden />}
 
       {celebrateMembership && (
         <MemberTierUpgradeModal

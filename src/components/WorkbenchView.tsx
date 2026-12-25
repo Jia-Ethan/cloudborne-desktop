@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api } from '../api';
 import { useI18n, type MessageKey } from '../i18n';
+import type { Updater } from '../update';
 import type { Agent } from '../useAgent';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
+import { FloatingMenu } from './FloatingMenu';
 import { Icon, type IconName } from './Icon';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
 import { Logo } from './Logo';
 import { TotpStepUpDialog } from './TotpStepUpDialog';
+import { UpdateButton } from './UpdateButton';
 
 const CODING_CASES: { icon: IconName; titleKey: MessageKey; promptKey: MessageKey }[] = [
   { icon: 'layers', titleKey: 'wb.case1Title', promptKey: 'wb.case1' },
@@ -24,10 +27,12 @@ function basenameOf(p: string | null | undefined): string {
 
 export function WorkbenchView({
   agent,
+  updater,
   onSignIn,
   onToast,
 }: {
   agent: Agent;
+  updater?: Updater;
   isCnStation?: boolean;
   onSignIn: () => void;
   onToast: (msg: string) => void;
@@ -41,7 +46,8 @@ export function WorkbenchView({
   const [focusDiffFile, setFocusDiffFile] = useState<{ seq: number; path: string } | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [gitChangedCount, setGitChangedCount] = useState(0);
-  const folderMenuRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLElement>(null);
+  const folderBtnRef = useRef<HTMLButtonElement>(null);
 
   // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
   const effectiveWorkdir = session ? (session.workdir ?? null) : agent.workdir;
@@ -67,20 +73,6 @@ export function WorkbenchView({
     }
     return list;
   }, [agent.recentWorkdirs, agent.summaries]);
-
-  useEffect(() => {
-    if (!folderMenuOpen) return;
-    const onDown = (e: PointerEvent) => {
-      if (!folderMenuRef.current?.contains(e.target as Node)) setFolderMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setFolderMenuOpen(false);
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [folderMenuOpen]);
 
   // Refresh Git diff count automatically whenever a turn finishes (skip initial mount duplicate).
   useEffect(() => {
@@ -158,10 +150,11 @@ export function WorkbenchView({
   return (
     <div className="cb-workbench">
       {/* Top Coding Workbench Toolbar */}
-      <header className="cb-wb-toolbar">
+      <header ref={toolbarRef} className="cb-wb-toolbar">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <div ref={folderMenuRef} className="relative min-w-0">
+          <div className="relative min-w-0">
             <button
+              ref={folderBtnRef}
               type="button"
               className="cb-wb-folder-btn min-w-0"
               disabled={primaryRunning}
@@ -178,29 +171,39 @@ export function WorkbenchView({
               {recentFolders.length > 0 && <Icon name="chevronDown" className="size-3 shrink-0 text-ink-3" />}
             </button>
 
-            {folderMenuOpen && (
-              <div className="menu top-[calc(100%+6px)] left-0 w-64 origin-top-left" role="menu">
-                <div className="menu-label">{t('wb.recentProjects')}</div>
-                {recentFolders.map((dir) => (
-                  <button
-                    key={dir}
-                    type="button"
-                    className="menu-item"
-                    title={dir}
-                    onClick={() => applyChosenFolder(dir)}
-                  >
-                    <Icon name="folder" className="size-3.5 shrink-0" />
-                    <span className="min-w-0 flex-1 truncate">{basenameOf(dir)}</span>
-                    {dir === effectiveWorkdir && <Icon name="check" className="size-3.5 shrink-0" />}
-                  </button>
-                ))}
-                <div className="menu-sep" />
-                <button type="button" className="menu-item" onClick={() => void pickFolder()}>
-                  <Icon name="plus" className="size-3.5 shrink-0" />
-                  <span>{t('wb.chooseOtherFolder')}</span>
+            <FloatingMenu
+              open={folderMenuOpen}
+              anchorRef={folderBtnRef}
+              boundaryTopRef={toolbarRef}
+              boundaryTopGap={6}
+              onClose={() => setFolderMenuOpen(false)}
+              preferredPlacement="bottom-start"
+              topSafe={8}
+              maxHeight={320}
+              defaultWidth={256}
+              className="w-64"
+              ariaLabel={t('wb.recentProjects')}
+            >
+              <div className="menu-label">{t('wb.recentProjects')}</div>
+              {recentFolders.map((dir) => (
+                <button
+                  key={dir}
+                  type="button"
+                  className="menu-item"
+                  title={dir}
+                  onClick={() => applyChosenFolder(dir)}
+                >
+                  <Icon name="folder" className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">{basenameOf(dir)}</span>
+                  {dir === effectiveWorkdir && <Icon name="check" className="size-3.5 shrink-0" />}
                 </button>
-              </div>
-            )}
+              ))}
+              <div className="menu-sep" />
+              <button type="button" className="menu-item" onClick={() => void pickFolder()}>
+                <Icon name="plus" className="size-3.5 shrink-0" />
+                <span>{t('wb.chooseOtherFolder')}</span>
+              </button>
+            </FloatingMenu>
           </div>
 
           {/* Worktree Isolation Toggle (new session) or Active/Preparing Worktree Badge */}
@@ -230,8 +233,11 @@ export function WorkbenchView({
           )}
         </div>
 
-        {/* Right Toolbar Controls: Parallel Split + Diff / Files / Terminal Inspector */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Right Toolbar Controls: Deferred Update Prompt + Parallel Split + Diff / Files / Terminal Inspector */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {updater && (updater.state.kind === 'ready' || updater.state.kind === 'installing') && (
+            <UpdateButton updater={updater} />
+          )}
           <button
             type="button"
             className={`cb-wb-tool-btn ${agent.splitOpen ? 'is-on' : ''}`}

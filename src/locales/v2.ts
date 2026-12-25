@@ -191,6 +191,11 @@ export const v2Zh = {
   'settings.networkSaved': '网络设置已更新',
   'settings.stationLabel': '连接站点',
   'settings.backupsPrunedToast': '已清理 {n} 份旧备份（释放 {size}）',
+  'settings.versionLabel': '应用版本',
+  'settings.autoUpdateLabel': '自动更新',
+  'settings.autoUpdateOn': '开启',
+  'settings.autoUpdateOff': '关闭',
+  'update.restartToUpdate': '重启更新至 v{version}',
 } as const;
 
 export const v2En: Record<keyof typeof v2Zh, string> = {
@@ -386,4 +391,9 @@ export const v2En: Record<keyof typeof v2Zh, string> = {
   'settings.networkSaved': 'Network settings saved',
   'settings.stationLabel': 'Active Station',
   'settings.backupsPrunedToast': 'Removed {n} old backups ({size} freed)',
+  'settings.versionLabel': 'App Version',
+  'settings.autoUpdateLabel': 'Auto-Update',
+  'settings.autoUpdateOn': 'On',
+  'settings.autoUpdateOff': 'Off',
+  'update.restartToUpdate': 'Restart to update v{version}',
 };

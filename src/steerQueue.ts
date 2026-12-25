@@ -531,4 +531,15 @@ export class SteerQueueController {
     if (list.length === 0) st.queues.delete(sessionId);
     return removed;
   }
+
+  /** Reports whether any foreground or background account scope currently has a running turn or queued steer. */
+  hasAnyActiveWork(): boolean {
+    for (const st of this.scopes.values()) {
+      if (st.activeRuns.size > 0 || st.autoHandoffAllowed.size > 0) return true;
+      for (const q of st.queues.values()) {
+        if (q.length > 0) return true;
+      }
+    }
+    return false;
+  }
 }

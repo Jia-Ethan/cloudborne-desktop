@@ -73,7 +73,8 @@ export function AccountMenu({
   const { mode: theme, setMode: setThemeMode } = useTheme();
   const wrap = useRef<HTMLDivElement>(null);
   const { state } = updater;
-  const offer = updateLabel(state, t);
+  const badgeOffer = updateLabel(state, t);
+  const menuOffer = updateLabel(state, t, { includeBackgroundDownload: true });
 
   useEffect(() => {
     if (!open) return;
@@ -267,11 +268,19 @@ export function AccountMenu({
             </div>
           </div>
 
-          {offer ? (
-            <button className="menu-item" role="menuitem" disabled={state.kind === 'installing'} onClick={updater.install}>
-              <Icon name="update" />
-              <span className="flex-1">{offer}</span>
-              <span className="update-dot" />
+          {menuOffer ? (
+            <button
+              className="menu-item"
+              role="menuitem"
+              disabled={state.kind === 'installing' || state.kind === 'downloading'}
+              onClick={updater.install}
+            >
+              <Icon
+                name="update"
+                className={state.kind === 'installing' || state.kind === 'downloading' ? 'animate-spin' : ''}
+              />
+              <span className="flex-1">{menuOffer}</span>
+              {state.kind !== 'installing' && state.kind !== 'downloading' && <span className="update-dot" />}
             </button>
           ) : (
             <button
@@ -319,7 +328,7 @@ export function AccountMenu({
           </span>
         )}
         <Icon name="chevronUpDown" className="size-3.5 text-ink-3" />
-        {offer && <span className="update-dot" />}
+        {badgeOffer && <span className="update-dot" />}
       </button>
     </div>
   );

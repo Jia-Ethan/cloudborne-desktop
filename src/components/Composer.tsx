@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import type { AgentModels, Attachment } from '../agent';
 import { useI18n } from '../i18n';
 import { MAX_ATTACHMENTS_PER_TURN } from '../steerQueue';
 import type { Agent } from '../useAgent';
+import { FloatingMenu } from './FloatingMenu';
 import { Icon } from './Icon';
 import { Logo, type LogoId } from './Logo';
 import { ModelMenu } from './ModelMenu';
@@ -73,30 +74,11 @@ export function Composer({
   const setImages = (f: (cur: Attachment[]) => Attachment[]) => updateDraft((d) => ({ ...d, images: f(d.images) }));
   const [dropping, setDropping] = useState(false);
   const [harnessMenu, setHarnessMenu] = useState(false);
-  const harnessWrap = useRef<HTMLDivElement>(null);
+  const harnessTriggerRef = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const running = agent.isRunning(targetSessionId);
   const queued = agent.getQueuedSteers(targetSessionId);
-
-  useEffect(() => {
-    if (!harnessMenu) return;
-    const onDown = (e: PointerEvent) => {
-      if (!harnessWrap.current?.contains(e.target as Node)) setHarnessMenu(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setHarnessMenu(false);
-      }
-    };
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [harnessMenu]);
 
   const slotModels = modelsOverride !== undefined ? modelsOverride : slot === 'split' ? agent.splitModels : agent.models;
   const slotModel = modelOverride !== undefined ? modelOverride : slot === 'split' ? agent.splitModel : agent.model;
@@ -303,8 +285,9 @@ export function Composer({
         />
 
         {/* Multi-Agent Harness Picker Pill */}
-        <div ref={harnessWrap} className="cb-picker-wrap">
+        <div className="cb-picker-wrap">
           <button
+            ref={harnessTriggerRef}
             type="button"
             className="model-trigger"
             aria-haspopup="menu"
@@ -318,31 +301,39 @@ export function Composer({
             </span>
             {availableHarnesses.length > 1 && <Icon name="chevronDown" className="size-3 shrink-0" />}
           </button>
-          {harnessMenu && availableHarnesses.length > 1 && (
-            <div className="menu model-menu" role="menu">
-              <div className="menu-label">{t('wb.harnessLabel')}</div>
-              {availableHarnesses
-                .filter((h) => h.installed || h.builtin)
-                .map((h) => (
-                  <button
-                    key={h.id}
-                    type="button"
-                    className="menu-item"
-                    onClick={() => {
-                      if (onHarnessChange) onHarnessChange(h.id);
-                      else agent.setSessionHarness(targetSessionId, slot, h.id);
-                      setHarnessMenu(false);
-                    }}
-                  >
-                    <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-                    <span className="flex-1 truncate">
-                      {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
-                    </span>
-                    {h.id === activeHarness && <Icon name="check" className="size-3.5 shrink-0" />}
-                  </button>
-                ))}
-            </div>
-          )}
+          <FloatingMenu
+            open={harnessMenu && availableHarnesses.length > 1}
+            anchorRef={harnessTriggerRef}
+            onClose={() => setHarnessMenu(false)}
+            preferredPlacement="top-start"
+            topSafe={56}
+            maxHeight={320}
+            defaultWidth={216}
+            className="model-menu"
+            ariaLabel={t('wb.harnessLabel')}
+          >
+            <div className="menu-label">{t('wb.harnessLabel')}</div>
+            {availableHarnesses
+              .filter((h) => h.installed || h.builtin)
+              .map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    if (onHarnessChange) onHarnessChange(h.id);
+                    else agent.setSessionHarness(targetSessionId, slot, h.id);
+                    setHarnessMenu(false);
+                  }}
+                >
+                  <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                  <span className="flex-1 truncate">
+                    {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
+                  </span>
+                  {h.id === activeHarness && <Icon name="check" className="size-3.5 shrink-0" />}
+                </button>
+              ))}
+          </FloatingMenu>
         </div>
 
         <ModelMenu

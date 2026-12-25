@@ -370,4 +370,23 @@ describe('turn ownership and terminal ordering', () => {
     expect(ctl.settleTurn(scope, session, run, 'failed', 0)).toEqual({ kind: 'idle' });
     expect(ctl.canPromoteAfterCancel(scope, run, run)).toBe(false);
   });
+
+  it('tracks hasAnyActiveWork across foreground and background account scopes so auto-update never kills live work', () => {
+    const { ctl, run } = start();
+    expect(ctl.hasAnyActiveWork()).toBe(true);
+
+    // Switching to another account still reports active background work for Account 1
+    ctl.setActiveScope('global:2');
+    expect(ctl.hasAnyActiveWork()).toBe(true);
+
+    // Settling with queued background items keeps work non-idle until drained/cancelled
+    ctl.enqueuePending(scope, session, pending('bg-q'));
+    ctl.resolveSteerIpc(scope, session, 'bg-q', false);
+    expect(ctl.settleTurn(scope, session, run, 'done', 0, { keepQueued: true })).toEqual({ kind: 'idle' });
+    expect(ctl.hasAnyActiveWork()).toBe(true);
+
+    ctl.setActiveScope(scope);
+    ctl.beginCancel(scope, session, 'bg-q');
+    expect(ctl.hasAnyActiveWork()).toBe(false);
+  });
 });
