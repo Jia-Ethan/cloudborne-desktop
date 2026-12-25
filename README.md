@@ -6,7 +6,12 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.2 为当前公开 Latest 版本（2026-12-23；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.243`）。已完成：
+v2.0.3 为当前公开 Latest 版本（2026-12-25；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+
+- Cloudborne Code 全厂商精选旗舰模型切换器、灵动运行状态动词与运行中实时补充/插话队列（v2.0.3）：
+  - **全厂商精选旗舰模型选择器与模型广场过滤**：收敛工作台杂乱模型列表，按厂商分组仅开放各家最新主力前 2 款旗舰模型（Claude 精选 `Opus 5.6` / `Sonnet 5.6` / `Fable` 前 3 款；覆盖 GPT `6.3 Astra` / `6.2 Sol`、DeepSeek `V4.1 Flash` / `V4 Pro`、Gemini `Helium` / `4 Neon`、Grok `4.7` / `4.6` 及 Kimi、GLM、Qwen、MiniMax、MiMo），统一展示规范产品名、厂商徽标与单字定位标签，并为内置 **Cloudborne Code** 引擎原生解锁 Gemini 旗舰（经 `/v1/messages` 保全多轮 `thinking` 签名）；「模型广场」默认聚焦「精选主力」并支持右上角一键切换「全部模型」，历史会话旧模型自动无缝保留。
+  - **灵动运行状态指示行（英文 Spinner Verb + 中文真实动作副标）**：将静态「思考中…」升级为多态矢量动态信标 + 阶段感知的流光英文动词（如 `Pondering…`、`Spelunking…`、`Sculpting…`、`Conducting…`，支持点击轻触翻牌彩蛋）+ 实时中文工具目标副标（流式生成参数阶段即提前解析目标文件/搜索词/命令）+ 精确读秒与 `↓` 流式字符脉冲，以及 `⌘O` / `Ctrl+O` 一键展开/收起查阅与命令卡片和 `Esc` 快捷中断（严格兼容中文输入法组词态）。
+  - **运行中实时补充队列与立即插话（Mid-Run Steer & Queue）**：Agent 运行期间不再锁死输入框——`Enter` 可随时追加排队补充（内置 Cloudborne Code 在当前工具边界同轮无感吸收并内嵌展示「运行中补充」气泡，外部 CLI 按严格 FIFO 在回合结束后自动接力），支持 `↑` 方向键或「编辑」撤回至草稿框、`⌘Enter` / `Ctrl+Enter` 或「立即插话」即时打断并转向新指令；当后台分栏或侧栏任务停在选择题或终端命令确认时，联动亮起暖琥珀呼吸「待你选择」提醒。
 
 - Cloudborne Code 主动通俗反问协议、搜索与局部编辑引擎、四阶宋韵深浅色主题与反重力官方标志（v2.0.2）：
   - **Cloudborne Code 主动通俗反问（`主动追问 / 直接执行`）**：内置智能体与 Codex 共享「先查阅项目、再通俗确认」协议，默认在动手改代码前用日常产品语言（避免框架/架构术语）提出 1–3 道点击即答的选择题（推荐项置顶），确保一次做对贴近原始需求；输入框底部支持一键切换「主动追问 / 直接执行」，直接执行模式下工具层与运行时同步抑制需求追问。
@@ -251,6 +256,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.3`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.3)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
