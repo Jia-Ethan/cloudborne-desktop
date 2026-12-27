@@ -83,9 +83,18 @@ impl NetworkConfig {
     }
 
     pub fn builder(&self) -> Result<reqwest::ClientBuilder> {
+        self.builder_with_snapshot(&crate::proxy::current())
+    }
+
+    pub fn builder_with_snapshot(&self, snapshot: &crate::proxy::ProxySnapshot) -> Result<reqwest::ClientBuilder> {
         let builder = reqwest::Client::builder();
         match self.mode {
-            NetworkMode::System => Ok(builder),
+            NetworkMode::System => {
+                let snapshot = snapshot.clone();
+                Ok(builder.no_proxy().proxy(reqwest::Proxy::custom(move |url| {
+                    snapshot.proxy_for(url).and_then(|raw| reqwest::Url::parse(raw).ok())
+                })))
+            }
             NetworkMode::Direct => Ok(builder.no_proxy()),
             NetworkMode::Custom => {
                 let invalid = || Error::Config(tr("请输入有效的 HTTP(S) 代理地址", "Invalid HTTP(S) proxy URL").into());

@@ -4,7 +4,8 @@
 pub(crate) mod exports;
 mod relay;
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -438,13 +439,21 @@ impl From<WireEnvelope> for Envelope {
     }
 }
 
-pub struct Client {
-    pub(crate) http: reqwest::Client,
-    pub network: crate::station::NetworkConfig,
+struct ClientState {
+    http: reqwest::Client,
     no_redirect_http: reqwest::Client,
+    snapshot: crate::proxy::ProxySnapshot,
+    checked_at: Instant,
+    generation: u64,
+}
+
+pub struct Client {
+    state: std::sync::RwLock<ClientState>,
+    pub network: crate::station::NetworkConfig,
     origin: String,
     admin_config: AdminConfig,
     user_agent: String,
+    snapshot_provider: Arc<dyn Fn() -> crate::proxy::ProxySnapshot + Send + Sync>,
 }
 
 /// HTTP verbs the admin pages use.
@@ -466,43 +475,125 @@ impl Client {
         Self::configured(origin, admin_config, device_id, Default::default())
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn with_snapshot_provider(mut self, provider: impl Fn() -> crate::proxy::ProxySnapshot + Send + Sync + 'static) -> Self {
+        let provider: Arc<dyn Fn() -> crate::proxy::ProxySnapshot + Send + Sync> = Arc::new(provider);
+        let snapshot = provider();
+        let generation = self.state.read().expect("client state lock").generation.wrapping_add(1);
+        let (http, no_redirect_http) = Self::build_clients(&self.network, &self.user_agent, &snapshot)
+            .expect("test snapshot provider must build valid clients");
+        self.snapshot_provider = provider;
+        let mut state = self.state.write().expect("client state lock");
+        state.http = http;
+        state.no_redirect_http = no_redirect_http;
+        state.snapshot = snapshot;
+        state.checked_at = Instant::now();
+        state.generation = generation;
+        drop(state);
+        self
+    }
+
     pub fn reconfigure(&self, device: &str, network: crate::station::NetworkConfig) -> Result<Self> {
         Self::configured(&self.origin, self.admin_config.clone(), device, network)
     }
 
     pub fn configured(origin: &str, admin_config: AdminConfig, device_id: &str, network: crate::station::NetworkConfig) -> Result<Self> {
         let ua = user_agent(device_id);
-        let http = network.builder()?
-            // A 307/308 can replay JSON credentials or a custom API key
-            // header. Only follow redirects within this station's origin.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
-                    reqwest::redirect::Policy::default().redirect(attempt)
-                } else {
-                    attempt.error("Cross-station redirect refused")
-                }
-            }))
-            .user_agent(ua.clone())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        // Admin calls and desktop exchange both carry secrets that must stay at the original URL.
-        let no_redirect_http = network.builder()?
-            .user_agent(ua.clone())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let snapshot = crate::proxy::current();
+        let (http, no_redirect_http) = Self::build_clients(&network, &ua, &snapshot)?;
         Ok(Self {
-            http,
-            no_redirect_http,
+            state: std::sync::RwLock::new(ClientState { http, no_redirect_http, snapshot: snapshot.clone(), checked_at: Instant::now(), generation: 0 }),
             network,
             origin: origin.trim_end_matches('/').to_string(),
             admin_config: admin_config.normalized(),
             user_agent: ua,
+            snapshot_provider: Arc::new(crate::proxy::current),
         })
+    }
+
+    fn build_clients(network: &crate::station::NetworkConfig, ua: &str, snapshot: &crate::proxy::ProxySnapshot) -> Result<(reqwest::Client, reqwest::Client)> {
+        let http = network.builder_with_snapshot(snapshot)?
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) { reqwest::redirect::Policy::default().redirect(attempt) } else { attempt.error("Cross-station redirect refused") }
+            }))
+            .user_agent(ua.to_owned()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build().map_err(Error::from_reqwest)?;
+        let no_redirect_http = network.builder_with_snapshot(snapshot)?.user_agent(ua.to_owned()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().map_err(Error::from_reqwest)?;
+        Ok((http, no_redirect_http))
+    }
+
+    fn refresh_proxy(&self, force: bool) -> Result<u64> {
+        if self.network.mode != crate::station::NetworkMode::System {
+            return Ok(self.state.read().expect("client state lock").generation);
+        }
+        let (baseline_generation, baseline_snapshot, checked_at) = {
+            let state = self.state.read().expect("client state lock");
+            (state.generation, state.snapshot.clone(), state.checked_at)
+        };
+        let now = Instant::now();
+        if !force && now.duration_since(checked_at) < Duration::from_secs(1) {
+            return Ok(baseline_generation);
+        }
+        let snapshot = (self.snapshot_provider)();
+        if snapshot == baseline_snapshot {
+            let mut state = self.state.write().expect("client state lock");
+            if state.generation == baseline_generation { state.checked_at = now; }
+            return Ok(state.generation);
+        }
+        let generation = baseline_generation.wrapping_add(1);
+        let (http, no_redirect_http) = Self::build_clients(&self.network, &self.user_agent, &snapshot)?;
+        let mut state = self.state.write().expect("client state lock");
+        if state.generation == baseline_generation && state.snapshot != snapshot {
+            state.http = http;
+            state.no_redirect_http = no_redirect_http;
+            state.snapshot = snapshot;
+            state.checked_at = now;
+            state.generation = generation;
+        }
+        Ok(state.generation)
+    }
+
+    pub fn http(&self) -> reqwest::Client {
+        let _ = self.refresh_proxy(false);
+        self.state.read().expect("client state lock").http.clone()
+    }
+    pub fn no_redirect_http(&self) -> reqwest::Client {
+        let _ = self.refresh_proxy(false);
+        self.state.read().expect("client state lock").no_redirect_http.clone()
+    }
+
+    async fn send_request(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        self.send_request_with(req, false).await
+    }
+
+    pub(crate) async fn send_no_redirect_request(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        self.send_request_with(req, true).await
+    }
+
+    async fn send_request_with(&self, builder: reqwest::RequestBuilder, no_redirect: bool) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let retry_builder = builder.try_clone();
+        let request = builder.build()?;
+        let (client, sent_generation) = {
+            let state = self.state.read().expect("client state lock");
+            (if no_redirect { state.no_redirect_http.clone() } else { state.http.clone() }, state.generation)
+        };
+        match client.execute(request).await {
+            Err(error) if self.network.mode == crate::station::NetworkMode::System && error.is_connect() => {
+                let refreshed_generation = self.refresh_proxy(true).unwrap_or(sent_generation);
+                if refreshed_generation != sent_generation {
+                    if let Some(builder) = retry_builder {
+                        let retry = builder.build()?;
+                        let client = {
+                            let state = self.state.read().expect("client state lock");
+                            if no_redirect { state.no_redirect_http.clone() } else { state.http.clone() }
+                        };
+                        return client.execute(retry).await;
+                    }
+                }
+                Err(error)
+            }
+            result => result,
+        }
     }
 
     pub fn origin(&self) -> &str {
@@ -511,6 +602,7 @@ impl Client {
 
     /// The User-Agent every request carries; the relay ties the session to
     /// the device ID in it, so a WebSocket handshake must send it too.
+    #[allow(dead_code)]
     pub fn user_agent(&self) -> &str {
         &self.user_agent
     }
@@ -521,12 +613,16 @@ impl Client {
         self.send_authenticated(req, false).await
     }
 
-    async fn send_authenticated<T: DeserializeOwned>(
-        &self,
-        req: reqwest::RequestBuilder,
-        agent_tokens_collection: bool,
-    ) -> Result<T> {
-        let response = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+    async fn send_no_redirect<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
+        self.send_authenticated_with(req, false, true).await
+    }
+
+    async fn send_authenticated<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder, agent_tokens_collection: bool) -> Result<T> {
+        self.send_authenticated_with(req, agent_tokens_collection, false).await
+    }
+
+    async fn send_authenticated_with<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder, agent_tokens_collection: bool, no_redirect: bool) -> Result<T> {
+        let response = if no_redirect { self.send_no_redirect_request(req).await } else { self.send_request(req).await }.map_err(Error::from_reqwest)?;
         match Self::read_response(response, agent_tokens_collection).await {
             Err(Unauth401(_)) => Err(Error::Unauthorized),
             Err(Other(e)) => Err(e),
@@ -537,7 +633,7 @@ impl Client {
     /// Sends a login-type request, where a 401 carries a message for the user
     /// (wrong password, bad 2FA code) rather than meaning "session expired".
     async fn send_public<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
-        let response = req.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        let response = self.send_request(req).await.map_err(Error::from_reqwest)?;
         Self::read_public_response(response).await
     }
 
@@ -571,7 +667,7 @@ impl Client {
         }
         let banned = resp.headers().get("x-security-guard").is_some_and(|v| v == "ip_banned");
         let body = resp.text().await.map_err(|e| {
-            Other(Self::relay_unavailable(status).unwrap_or_else(|| Error::Network(e.to_string())))
+            Other(Self::relay_unavailable(status).unwrap_or_else(|| Error::from_reqwest(e)))
         })?;
         Self::decode_response(status, banned, &body)
     }
@@ -668,9 +764,9 @@ impl Client {
         };
         let url = self.admin_url(path);
         let req = match method {
-            Method::Get => self.no_redirect_http.get(url),
-            Method::Post => self.no_redirect_http.post(url),
-            Method::Put => self.no_redirect_http.put(url),
+            Method::Get => self.no_redirect_http().get(url),
+            Method::Post => self.no_redirect_http().post(url),
+            Method::Put => self.no_redirect_http().put(url),
         };
         let mut req = req.query(query).bearer_auth(access);
         if let Some((id, secret)) = cf_headers {
@@ -684,80 +780,80 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        self.send(req).await
+        self.send_no_redirect(req).await
     }
 
     /// The lucky draw as this account sees it today.
     pub async fn lottery(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/lottery")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/lottery")).bearer_auth(access)).await
     }
 
     /// Opens up to `count` chests (1..10), today's low-spend ones first; the relay picks the prizes.
     pub async fn lottery_open(&self, access: &str, count: u32) -> Result<Value> {
-        self.send(self.http.post(self.url("/api/v1/lottery/open")).bearer_auth(access).json(&json!({ "count": count }))).await
+        self.send(self.http().post(self.url("/api/v1/lottery/open")).bearer_auth(access).json(&json!({ "count": count }))).await
     }
 
     /// Buys chests with balance.
     pub async fn lottery_buy(&self, access: &str, count: u32) -> Result<Value> {
-        self.send(self.http.post(self.url("/api/v1/lottery/buy")).bearer_auth(access).json(&json!({ "count": count }))).await
+        self.send(self.http().post(self.url("/api/v1/lottery/buy")).bearer_auth(access).json(&json!({ "count": count }))).await
     }
 
     pub async fn redeem(&self, access: &str, code: &str) -> Result<Value> {
-        self.send(self.http.post(self.url("/api/v1/redeem")).bearer_auth(access).json(&json!({ "code": code }))).await
+        self.send(self.http().post(self.url("/api/v1/redeem")).bearer_auth(access).json(&json!({ "code": code }))).await
     }
 
     /// Paged: `{ items, total, page, page_size }`.
     pub async fn redeem_history(&self, access: &str, page: u32, page_size: u32) -> Result<Value> {
         let q = [("page", page.max(1)), ("page_size", page_size.clamp(1, 100))];
-        self.send(self.http.get(self.url("/api/v1/redeem/history")).query(&q).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/redeem/history")).query(&q).bearer_auth(access)).await
     }
 
     /// Time-limited token packs, newest first: `[{ group_name, tokens_total, tokens_used, expires_at, status }]`.
     pub async fn token_packs(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/redeem/token-packs")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/redeem/token-packs")).bearer_auth(access)).await
     }
 
     /// Moves balance to another account found by email or username; the password confirms it.
     pub async fn transfer(&self, access: &str, recipient: &str, amount: f64, password: &str) -> Result<Value> {
         let body = json!({ "recipient": recipient, "amount": amount, "password": password });
-        self.send(self.http.post(self.url("/api/v1/transfer")).bearer_auth(access).json(&body)).await
+        self.send(self.http().post(self.url("/api/v1/transfer")).bearer_auth(access).json(&body)).await
     }
 
     /// `{ allowed, limit, open, ttl_days, items }`; `allowed` is false unless the admin turned invites on.
     pub async fn invites(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/invites")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/invites")).bearer_auth(access)).await
     }
 
     pub async fn invite_create(&self, access: &str) -> Result<Value> {
-        self.send(self.http.post(self.url("/api/v1/invites")).bearer_auth(access)).await
+        self.send(self.http().post(self.url("/api/v1/invites")).bearer_auth(access)).await
     }
 
     pub async fn invite_revoke(&self, access: &str, id: i64) -> Result<Value> {
-        self.send(self.http.delete(self.url(&format!("/api/v1/invites/{id}"))).bearer_auth(access)).await
+        self.send(self.http().delete(self.url(&format!("/api/v1/invites/{id}"))).bearer_auth(access)).await
     }
 
     /// Announcements this account can see now, unread first: `[{ id, title, content, notify_mode, read_at, created_at }]`.
     pub async fn announcements(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/announcements")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/announcements")).bearer_auth(access)).await
     }
 
     pub async fn announcement_read(&self, access: &str, id: i64) -> Result<Value> {
-        self.send(self.http.post(self.url(&format!("/api/v1/announcements/{id}/read"))).bearer_auth(access)).await
+        self.send(self.http().post(self.url(&format!("/api/v1/announcements/{id}/read"))).bearer_auth(access)).await
     }
 
     pub async fn public_settings(&self) -> Result<PublicSettings> {
-        self.send_public(self.http.get(self.url("/api/v1/settings/public"))).await
+        self.send_public(self.http().get(self.url("/api/v1/settings/public"))).await
     }
 
     pub async fn desktop_exchange(&self, code: &str, code_verifier: &str, redirect_uri: &str) -> Result<(User, Tokens)> {
-        let response = self.no_redirect_http
+        let req = self.no_redirect_http()
             .post(self.url("/api/v1/auth/desktop/exchange"))
             .json(&json!({
                 "code": code,
                 "code_verifier": code_verifier,
                 "redirect_uri": redirect_uri,
-            }))
-            .send().await.map_err(|e| Error::Network(e.to_string()))?;
+            }));
+        let response = self.send_no_redirect_request(req).await.map_err(Error::from_reqwest)?;
         if response.status().is_redirection() {
             return Err(Error::Api(tr(
                 "中转站返回异常重定向，已中止登录",
@@ -769,7 +865,7 @@ impl Client {
 
     pub async fn login(&self, email: &str, password: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
         let v: Value = self
-            .send_public(self.http.post(self.url("/api/v1/auth/login")).json(&json!({
+            .send_public(self.http().post(self.url("/api/v1/auth/login")).json(&json!({
                 "email": email,
                 "password": password,
             })))
@@ -779,7 +875,7 @@ impl Client {
 
     pub async fn login_2fa(&self, temp_token: &str, code: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
         let v: Value = self
-            .send_public(self.http.post(self.url("/api/v1/auth/login/2fa")).json(&json!({
+            .send_public(self.http().post(self.url("/api/v1/auth/login/2fa")).json(&json!({
                 "temp_token": temp_token,
                 "totp_code": code,
             })))
@@ -807,7 +903,7 @@ impl Client {
 
     pub async fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/auth/refresh"))
                 .json(&json!({ "refresh_token": refresh_token })),
         )
@@ -816,28 +912,28 @@ impl Client {
 
     pub async fn logout(&self, refresh_token: Option<&str>) {
         let body = json!({ "refresh_token": refresh_token.unwrap_or_default() });
-        let _ = self.http.post(self.url("/api/v1/auth/logout")).json(&body).send().await;
+        let _ = self.send_request(self.http().post(self.url("/api/v1/auth/logout")).json(&body)).await;
     }
 
     pub async fn profile(&self, access: &str) -> Result<User> {
-        self.send(self.http.get(self.url("/api/v1/user/profile")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/user/profile")).bearer_auth(access)).await
     }
 
     pub async fn groups(&self, access: &str) -> Result<Vec<Group>> {
-        self.send(self.http.get(self.url("/api/v1/groups/available")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/groups/available")).bearer_auth(access)).await
     }
 
     /// The account's own multipliers by group id, where an admin set one.
     pub async fn group_rates(&self, access: &str) -> Result<std::collections::HashMap<i64, f64>> {
         let m: Option<std::collections::HashMap<String, f64>> =
-            self.send(self.http.get(self.url("/api/v1/groups/rates")).bearer_auth(access)).await?;
+            self.send(self.http().get(self.url("/api/v1/groups/rates")).bearer_auth(access)).await?;
         Ok(m.unwrap_or_default().into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect())
     }
 
     /// Yuan per US dollar as set in the relay admin (the subscription
     /// exchange rate); 0 when unset.
     pub async fn cny_per_usd(&self, access: &str) -> Result<f64> {
-        let v: Value = self.send(self.http.get(self.url("/api/v1/payment/config")).bearer_auth(access)).await?;
+        let v: Value = self.send(self.http().get(self.url("/api/v1/payment/config")).bearer_auth(access)).await?;
         Ok(v.get("subscription_usd_to_cny_rate").and_then(Value::as_f64).unwrap_or(0.0))
     }
 
@@ -846,19 +942,19 @@ impl Client {
     }
 
     pub async fn agent_tokens_list(&self, access: &str) -> Result<Vec<AgentToken>> {
-        let req = self.http.get(self.url(AGENT_TOKENS_PATH))
+        let req = self.http().get(self.url(AGENT_TOKENS_PATH))
             .query(&[("include_revoked", false)])
             .bearer_auth(access);
         self.send_authenticated(req, true).await
     }
 
     pub async fn agent_token_create(&self, access: &str, req: &CreateAgentTokenRequest) -> Result<CreatedAgentToken> {
-        let req = self.http.post(self.url(AGENT_TOKENS_PATH)).bearer_auth(access).json(req);
+        let req = self.http().post(self.url(AGENT_TOKENS_PATH)).bearer_auth(access).json(req);
         self.send_authenticated(req, true).await
     }
 
     pub async fn agent_token_update(&self, access: &str, id: i64, req: &UpdateAgentTokenRequest) -> Result<AgentToken> {
-        self.send(self.http.patch(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access).json(req)).await
+        self.send(self.http().patch(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access).json(req)).await
     }
 
     pub async fn agent_token_revoke(&self, access: &str, id: i64) -> Result<()> {
@@ -867,7 +963,7 @@ impl Client {
             id: i64,
             revoked: bool,
         }
-        let result: Revoked = self.send(self.http.delete(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access)).await?;
+        let result: Revoked = self.send(self.http().delete(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access)).await?;
         if result.id != id || !result.revoked {
             return Err(Error::Api(tr("中转站未确认令牌已撤销", "The relay did not confirm token revocation").into()));
         }
@@ -875,7 +971,7 @@ impl Client {
     }
 
     pub async fn agent_token_audit_logs(&self, access: &str, id: i64, page: i64, page_size: i64) -> Result<AgentTokenAuditLogPage> {
-        let req = self.http.get(self.url(&format!("{AGENT_TOKENS_PATH}/{id}/audit-logs")))
+        let req = self.http().get(self.url(&format!("{AGENT_TOKENS_PATH}/{id}/audit-logs")))
             .query(&[("page", page), ("page_size", page_size)])
             .bearer_auth(access);
         self.send(req).await
@@ -898,7 +994,7 @@ impl Client {
         let mut ids = std::collections::HashSet::new();
         let incomplete = || Error::Api(tr("密钥分页数据不完整，请重试", "Incomplete key list. Please retry.").into());
         for page in 1..=MAX_PAGES {
-            let p: Page = self.send(self.http.get(self.url("/api/v1/keys"))
+            let p: Page = self.send(self.http().get(self.url("/api/v1/keys"))
                 .query(&[("page", page), ("page_size", SIZE)])
                 .bearer_auth(access)).await?;
             let count = p.items.len();
@@ -924,17 +1020,17 @@ impl Client {
     pub async fn omni_key_create(&self, access: &str, name: Option<&str>) -> Result<Value> {
         let mut body = json!({});
         if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) { body["name"] = name.into(); }
-        self.send(self.http.post(self.url("/api/v1/keys/omni")).bearer_auth(access).json(&body)).await
+        self.send(self.http().post(self.url("/api/v1/keys/omni")).bearer_auth(access).json(&body)).await
     }
 
     /// Creates a key from the relay's create body (name, group_id, quota, ...).
     pub async fn create_key_with(&self, access: &str, body: &Value) -> Result<Value> {
-        self.send(self.http.post(self.url("/api/v1/keys")).bearer_auth(access).json(body)).await
+        self.send(self.http().post(self.url("/api/v1/keys")).bearer_auth(access).json(body)).await
     }
 
     /// Changes only the fields present in `body`.
     pub async fn update_key(&self, access: &str, id: i64, body: &Value) -> Result<Value> {
-        self.send(self.http.put(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access).json(body)).await
+        self.send(self.http().put(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access).json(body)).await
     }
 
     /// Today's and the last 7 days' spend per key id. The relay takes at most
@@ -949,7 +1045,7 @@ impl Client {
         for chunk in ids.chunks(100) {
             let o: Out = self
                 .send(
-                    self.http
+                    self.http()
                         .post(self.url("/api/v1/usage/dashboard/api-keys-usage"))
                         .bearer_auth(access)
                         .json(&key_costs_body(chunk)),
@@ -962,12 +1058,12 @@ impl Client {
 
     /// The service status probes, one per monitored provider route.
     pub async fn monitors(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/channel-monitors")).bearer_auth(access)).await
+        self.send(self.http().get(self.url("/api/v1/channel-monitors")).bearer_auth(access)).await
     }
 
     pub async fn create_key(&self, access: &str, name: &str, group_id: i64) -> Result<ApiKey> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/keys"))
                 .bearer_auth(access)
                 .json(&json!({ "name": name, "group_id": group_id })),
@@ -977,7 +1073,7 @@ impl Client {
 
     pub async fn delete_key(&self, access: &str, id: i64) -> Result<()> {
         let _: Value = self
-            .send(self.http.delete(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access))
+            .send(self.http().delete(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access))
             .await?;
         Ok(())
     }
@@ -992,7 +1088,7 @@ impl Client {
             UsageKind::Snapshot => "/api/v1/usage/dashboard/snapshot-v2",
             UsageKind::Records => "/api/v1/usage",
         };
-        self.send(self.http.get(self.url(path)).query(query).bearer_auth(access)).await
+        self.send(self.http().get(self.url(path)).query(query).bearer_auth(access)).await
     }
 
     /// Model ids the key's group serves. All relay platforms answer with a
@@ -1003,13 +1099,11 @@ impl Client {
 
     pub async fn probe_models(&self, api_key: &str, gemini: bool) -> Result<Vec<String>> {
         let req = if gemini {
-            self.no_redirect_http.get(self.url("/v1beta/models")).header("x-goog-api-key", api_key)
+            self.no_redirect_http().get(self.url("/v1beta/models")).header("x-goog-api-key", api_key)
         } else {
-            self.no_redirect_http.get(self.url("/v1/models")).bearer_auth(api_key).header("x-api-key", api_key)
+            self.no_redirect_http().get(self.url("/v1/models")).bearer_auth(api_key).header("x-api-key", api_key)
         };
-        let resp = req.send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let resp = self.send_no_redirect_request(req).await.map_err(Error::from_reqwest)?;
         if matches!(resp.status().as_u16(), 401 | 403) {
             let status = resp.status().as_u16();
             if status == 403 {
@@ -1111,6 +1205,127 @@ pub(crate) mod test_relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn bind_local_listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    async fn serve_fixed(listener: TcpListener, body: String, count: usize) -> tokio::task::JoinHandle<Vec<String>> {
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..count {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(test_relay::read_request(&mut socket).await);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        })
+    }
+
+    fn proxy_snapshot(proxy: &str) -> crate::proxy::ProxySnapshot {
+        crate::proxy::ProxySnapshot { http: Some(proxy.to_owned()), ..Default::default() }
+    }
+
+    fn public_settings_body(passkey_enabled: bool) -> String {
+        json!({"code":0,"message":"success","data":{"passkey_enabled":passkey_enabled}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn system_proxy_connect_retry_switches_dead_proxy_and_recovers_concurrently() {
+        let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let dead_url = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let (proxy, _) = bind_local_listener().await;
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = serve_fixed(proxy, public_settings_body(true), 2).await;
+        let current = Arc::new(std::sync::Mutex::new(proxy_snapshot(&dead_url)));
+        let provider = current.clone();
+        let client = Client::new("http://example.test", "http://example.test", "test")
+            .unwrap()
+            .with_snapshot_provider(move || provider.lock().unwrap().clone());
+        *current.lock().unwrap() = proxy_snapshot(&proxy_url);
+        let (first, second) = tokio::join!(client.public_settings(), client.public_settings());
+        assert!(first.unwrap().passkey_enabled);
+        assert!(second.unwrap().passkey_enabled);
+        let requests = tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.starts_with("GET http://example.test/")));
+    }
+
+    #[tokio::test]
+    async fn system_proxy_connect_retry_switches_proxy_to_direct() {
+        let (origin, origin_port) = bind_local_listener().await;
+        let origin_url = format!("http://127.0.0.1:{origin_port}");
+        let (proxy, _) = bind_local_listener().await;
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
+        let current = Arc::new(std::sync::Mutex::new(proxy_snapshot(&proxy_url)));
+        let provider = current.clone();
+        let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
+        assert!(client.public_settings().await.unwrap().passkey_enabled);
+        proxy_task.abort();
+        *current.lock().unwrap() = crate::proxy::ProxySnapshot::default();
+        let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
+        assert!(!client.public_settings().await.unwrap().passkey_enabled);
+        let requests = tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap();
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn system_proxy_refreshes_direct_to_proxy_after_ttl_and_evicts_pool() {
+        let (origin, origin_port) = bind_local_listener().await;
+        let origin_url = format!("http://127.0.0.1:{origin_port}");
+        let current = Arc::new(std::sync::Mutex::new(crate::proxy::ProxySnapshot::default()));
+        let provider = current.clone();
+        let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
+        let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
+        assert!(!client.public_settings().await.unwrap().passkey_enabled);
+        let (proxy, _) = bind_local_listener().await;
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
+        *current.lock().unwrap() = proxy_snapshot(&proxy_url);
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        assert!(client.public_settings().await.unwrap().passkey_enabled);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap().len(), 1);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn system_proxy_bypass_routes_direct_and_non_bypassed_through_proxy() {
+        let (origin, origin_port) = bind_local_listener().await;
+        let direct_url = format!("http://localhost:{origin_port}");
+        let proxied_url = format!("http://127.0.0.1:{origin_port}");
+        let (proxy, _) = bind_local_listener().await;
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
+        let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
+        let snapshot = crate::proxy::ProxySnapshot { http: Some(proxy_url.clone()), bypass: vec!["localhost".into()], ..Default::default() };
+        let client = Client::new(&direct_url, &direct_url, "test").unwrap().with_snapshot_provider(move || snapshot.clone());
+        assert!(!client.public_settings().await.unwrap().passkey_enabled);
+        let client = Client::new(&proxied_url, &proxied_url, "test").unwrap().with_snapshot_provider(move || crate::proxy::ProxySnapshot { http: Some(proxy_url.clone()), bypass: vec!["localhost".into()], ..Default::default() });
+        assert!(client.public_settings().await.unwrap().passkey_enabled);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap().len(), 1);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reqwest_network_error_includes_underlying_connection_cause() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_millis(200)).build().unwrap();
+        let error = http.get(url).send().await.unwrap_err();
+        let message = Error::from_reqwest(error).to_string().to_ascii_lowercase();
+        assert!(message.contains("connection refused") || message.contains("connect error") || message.contains("failed to connect"), "{message}");
+    }
 
     #[tokio::test]
     async fn payment_resume_surfaces_recognized_relay_errors_including_503_and_408() {

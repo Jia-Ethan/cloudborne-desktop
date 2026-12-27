@@ -809,7 +809,7 @@ pub(crate) mod tests {
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let session = Session::start(store, Some(&origin)).unwrap();
         session.set_network(NetworkConfig { mode: NetworkMode::Custom, proxy_url: Some(proxy) }).await.unwrap();
-        session.current().await.client.http.get(format!("{origin}/test")).send().await.unwrap();
+        session.current().await.client.http().get(format!("{origin}/test")).send().await.unwrap();
         session.current().await.client.probe_models("dummy", false).await.unwrap();
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with(&format!("GET {origin}/test ")));

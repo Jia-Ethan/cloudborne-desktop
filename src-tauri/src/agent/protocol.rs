@@ -525,7 +525,7 @@ impl Wire {
         let mut res = req
             .send()
             .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+            .map_err(|e| Error::from_reqwest(e))?;
         if !res.status().is_success() {
             return Err(relay_error(res, &prep.api_key).await);
         }
@@ -537,7 +537,7 @@ impl Wire {
             let chunk = res
                 .chunk()
                 .await
-                .map_err(|e| Error::Network(e.to_string()))?;
+                .map_err(|e| Error::from_reqwest(e))?;
             if let Some(bytes) = &chunk {
                 total += bytes.len();
                 if total > 16 * 1024 * 1024 {

@@ -216,7 +216,7 @@ pub fn parse_zcode_version(html: &str) -> Option<String> {
 }
 
 async fn download_zcode(network: &crate::station::NetworkConfig) -> Result<PathBuf> {
-    let http = network.builder()?.build().map_err(|e| Error::Network(e.to_string()))?;
+    let http = network.builder()?.build().map_err(|e| Error::from_reqwest(e))?;
     let version = match http.get(ZCODE_PAGE).send().await {
         Ok(r) => r.text().await.ok().and_then(|h| parse_zcode_version(&h)),
         Err(_) => None,
@@ -246,7 +246,7 @@ async fn download_zcode(network: &crate::station::NetworkConfig) -> Result<PathB
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+            .map_err(|e| Error::from_reqwest(e))?;
         let part = dest.with_extension("part");
         tokio::fs::write(&part, &bytes)
             .await

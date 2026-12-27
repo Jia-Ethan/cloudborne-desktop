@@ -16,7 +16,7 @@ async fn bounded_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> 
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| Error::Network(e.to_string()))? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| Error::from_reqwest(e))? {
         if chunk.len() > limit - bytes.len() {
             return Err(too_large());
         }
@@ -27,7 +27,7 @@ async fn bounded_bytes(mut response: Response, limit: usize) -> Result<Vec<u8>> 
 
 impl Client {
     async fn export(&self, request: RequestBuilder, mime: &str) -> Result<Vec<u8>> {
-        let response = request.send().await.map_err(|e| Error::Network(e.to_string()))?;
+        let response = self.send_no_redirect_request(request).await.map_err(Error::from_reqwest)?;
         let status = response.status();
         let banned = response
             .headers()
@@ -64,7 +64,7 @@ impl Client {
         timezone: &str,
     ) -> Result<Vec<u8>> {
         let mut req = self
-            .no_redirect_http
+            .no_redirect_http()
             .get(self.url("/api/v1/usage/export"))
             .query(&[("start_date", start), ("end_date", end), ("timezone", timezone)])
             .bearer_auth(access);
@@ -76,7 +76,7 @@ impl Client {
 
     pub async fn usage_monthly_statement_export(&self, access: &str, month: &str, timezone: &str) -> Result<Vec<u8>> {
         let req = self
-            .no_redirect_http
+            .no_redirect_http()
             .get(self.url("/api/v1/usage/monthly-statement"))
             .query(&[("month", month), ("format", "markdown"), ("timezone", timezone)])
             .bearer_auth(access);
@@ -152,7 +152,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), too_large().to_string());
-        let resp = client.http.get(client.url("/")).send().await.unwrap();
+        let resp = client.http().get(client.url("/")).send().await.unwrap();
         assert_eq!(
             bounded_bytes(resp, 4).await.unwrap_err().to_string(),
             too_large().to_string()

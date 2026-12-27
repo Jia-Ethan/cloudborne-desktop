@@ -98,6 +98,7 @@ export function AdminUsers({ focus, onToast }: { focus: { id: number; email: str
       if (g !== generation.current) return;
       setItems(p.items);
       setTotal(p.total);
+      setError('');
     } catch {
       // The next tick or a manual refresh tries again.
     }

@@ -78,7 +78,7 @@ async fn check(app: &AppHandle, session: &Session) -> Result<Option<Update>> {
         .map_err(|e| Error::Other(e.to_string()))?
         .check()
         .await
-        .map_err(|e| Error::Network(e.to_string()))
+        .map_err(|e| Error::from_network_error(&e))
 }
 
 #[derive(Clone, Serialize)]
@@ -280,7 +280,7 @@ async fn download(update: &mut Update, session: &Session, on_event: &Channel<Upd
             || {},
         )
         .await
-        .map_err(|e| Error::Network(e.to_string()))
+        .map_err(|e| Error::from_network_error(&e))
 }
 
 #[cfg(test)]

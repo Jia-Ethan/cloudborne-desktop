@@ -5,13 +5,7 @@ use serde_json::{json, Value};
 
 impl Client {
     pub async fn service_status_v2(&self, access: &str) -> Result<Value> {
-        let resp = self
-            .http
-            .get(self.url("/api/v1/channel-monitor-v2/public-status"))
-            .bearer_auth(access)
-            .send()
-            .await
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let resp = self.send_request(self.http().get(self.url("/api/v1/channel-monitor-v2/public-status")).bearer_auth(access)).await.map_err(Error::from_reqwest)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(Error::Coded {
                 code: "NOT_FOUND".into(),
@@ -26,13 +20,13 @@ impl Client {
     }
 
     pub async fn membership_info(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/user/membership")).bearer_auth(access))
+        self.send(self.http().get(self.url("/api/v1/user/membership")).bearer_auth(access))
             .await
     }
 
     pub async fn membership_update_identity(&self, access: &str, payload: &Value) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url("/api/v1/user/membership/identity"))
                 .bearer_auth(access)
                 .json(payload),
@@ -42,7 +36,7 @@ impl Client {
 
     pub async fn membership_update_overdraft(&self, access: &str, payload: &Value) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url("/api/v1/user/membership/overdraft"))
                 .bearer_auth(access)
                 .json(payload),
@@ -52,7 +46,7 @@ impl Client {
 
     pub async fn payment_checkout_info(&self, access: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/payment/checkout-info"))
                 .bearer_auth(access),
         )
@@ -76,7 +70,7 @@ impl Client {
     pub async fn payment_create_order(&self, access: &str, payload: &Value) -> Result<Value> {
         let body = self.payment_order_body(payload)?;
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/payment/orders"))
                 .bearer_auth(access)
                 .json(&body),
@@ -86,7 +80,7 @@ impl Client {
 
     pub async fn payment_order_get(&self, access: &str, id: i64) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url(&format!("/api/v1/payment/orders/{id}")))
                 .bearer_auth(access),
         )
@@ -95,7 +89,7 @@ impl Client {
 
     pub async fn payment_order_verify(&self, access: &str, out_trade_no: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/payment/orders/verify"))
                 .bearer_auth(access)
                 .json(&json!({ "out_trade_no": out_trade_no })),
@@ -109,7 +103,7 @@ impl Client {
             Some(payload) => self.payment_order_body(payload)?,
         };
         self.send(
-            self.http
+            self.http()
                 .post(self.url(&format!("/api/v1/payment/orders/{id}/resume")))
                 .bearer_auth(access)
                 .json(&body),
@@ -119,7 +113,7 @@ impl Client {
 
     pub async fn payment_order_cancel(&self, access: &str, id: i64) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url(&format!("/api/v1/payment/orders/{id}/cancel")))
                 .bearer_auth(access),
         )
@@ -134,7 +128,7 @@ impl Client {
         status: Option<&str>,
     ) -> Result<Value> {
         let mut req = self
-            .http
+            .http()
             .get(self.url("/api/v1/payment/orders/my"))
             .query(&[("page", page), ("page_size", page_size)])
             .bearer_auth(access);
@@ -146,7 +140,7 @@ impl Client {
 
     pub async fn payment_refund_request(&self, access: &str, id: i64, reason: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url(&format!("/api/v1/payment/orders/{id}/refund-request")))
                 .bearer_auth(access)
                 .json(&json!({ "reason": reason })),
@@ -156,7 +150,7 @@ impl Client {
 
     pub async fn payment_refund_eligible_providers(&self, access: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/payment/orders/refund-eligible-providers"))
                 .bearer_auth(access),
         )
@@ -165,7 +159,7 @@ impl Client {
 
     pub async fn usage_monthly_statement(&self, access: &str, month: &str, timezone: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/usage/monthly-statement"))
                 .query(&[("month", month), ("format", "json"), ("timezone", timezone)])
                 .bearer_auth(access),
@@ -175,7 +169,7 @@ impl Client {
 
     pub async fn usage_errors(&self, access: &str, query: &[(String, String)]) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/usage/errors"))
                 .query(query)
                 .bearer_auth(access),
@@ -185,7 +179,7 @@ impl Client {
 
     pub async fn usage_error_detail(&self, access: &str, id: i64) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url(&format!("/api/v1/usage/errors/{id}")))
                 .bearer_auth(access),
         )
@@ -194,7 +188,7 @@ impl Client {
 
     pub async fn profile_update(&self, access: &str, payload: &Value) -> Result<User> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url("/api/v1/user"))
                 .bearer_auth(access)
                 .json(payload),
@@ -210,8 +204,8 @@ impl Client {
         revoke_agent_tokens: bool,
     ) -> Result<Value> {
         let body = json!({ "old_password": old_password, "new_password": new_password, "revoke_agent_tokens": revoke_agent_tokens });
-        self.send(
-            self.no_redirect_http
+        self.send_no_redirect(
+            self.no_redirect_http()
                 .put(self.url("/api/v1/user/password"))
                 .bearer_auth(access)
                 .json(&body),
@@ -221,7 +215,7 @@ impl Client {
 
     pub async fn notify_email_send_code(&self, access: &str, email: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/user/notify-email/send-code"))
                 .bearer_auth(access)
                 .json(&json!({ "email": email })),
@@ -231,7 +225,7 @@ impl Client {
 
     pub async fn notify_email_verify(&self, access: &str, email: &str, code: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/user/notify-email/verify"))
                 .bearer_auth(access)
                 .json(&json!({ "email": email, "code": code })),
@@ -241,7 +235,7 @@ impl Client {
 
     pub async fn notify_email_toggle(&self, access: &str, email: &str, disabled: bool) -> Result<User> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url("/api/v1/user/notify-email/toggle"))
                 .bearer_auth(access)
                 .json(&json!({ "email": email, "disabled": disabled })),
@@ -251,7 +245,7 @@ impl Client {
 
     pub async fn notify_email_remove(&self, access: &str, email: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .delete(self.url("/api/v1/user/notify-email"))
                 .bearer_auth(access)
                 .json(&json!({ "email": email })),
@@ -261,7 +255,7 @@ impl Client {
 
     pub async fn alert_webhooks_list(&self, access: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/user/alert-webhooks"))
                 .bearer_auth(access),
         )
@@ -270,7 +264,7 @@ impl Client {
 
     pub async fn alert_webhook_create(&self, access: &str, payload: &Value) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url("/api/v1/user/alert-webhooks"))
                 .bearer_auth(access)
                 .json(payload),
@@ -280,7 +274,7 @@ impl Client {
 
     pub async fn alert_webhook_update(&self, access: &str, id: i64, payload: &Value) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url(&format!("/api/v1/user/alert-webhooks/{id}")))
                 .bearer_auth(access)
                 .json(payload),
@@ -290,7 +284,7 @@ impl Client {
 
     pub async fn alert_webhook_delete(&self, access: &str, id: i64) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .delete(self.url(&format!("/api/v1/user/alert-webhooks/{id}")))
                 .bearer_auth(access),
         )
@@ -299,7 +293,7 @@ impl Client {
 
     pub async fn alert_webhook_test(&self, access: &str, id: i64) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .post(self.url(&format!("/api/v1/user/alert-webhooks/{id}/test")))
                 .bearer_auth(access),
         )
@@ -308,7 +302,7 @@ impl Client {
 
     pub async fn alert_settings_update(&self, access: &str, daily_spend_alert_threshold: Option<f64>) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .put(self.url("/api/v1/user/alert-settings"))
                 .bearer_auth(access)
                 .json(&json!({ "daily_spend_alert_threshold": daily_spend_alert_threshold })),
@@ -317,7 +311,7 @@ impl Client {
     }
 
     pub async fn model_plaza(&self, access: Option<&str>) -> Result<Value> {
-        let req = self.http.get(self.url("/api/v1/model-plaza"));
+        let req = self.http().get(self.url("/api/v1/model-plaza"));
         match access {
             Some(token) => self.send(req.bearer_auth(token)).await,
             None => self.send(req).await,
@@ -325,13 +319,13 @@ impl Client {
     }
 
     pub async fn partner_overview(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/partner/overview")).bearer_auth(access))
+        self.send(self.http().get(self.url("/api/v1/partner/overview")).bearer_auth(access))
             .await
     }
 
     pub async fn partner_commission_summary(&self, access: &str) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/partner/commission/summary"))
                 .bearer_auth(access),
         )
@@ -340,7 +334,7 @@ impl Client {
 
     pub async fn partner_commission_settlements(&self, access: &str, page: u32, page_size: u32) -> Result<Value> {
         self.send(
-            self.http
+            self.http()
                 .get(self.url("/api/v1/partner/commission/settlements"))
                 .query(&[("page", page), ("page_size", page_size)])
                 .bearer_auth(access),
@@ -349,13 +343,13 @@ impl Client {
     }
 
     pub async fn partner_showcase(&self, access: &str) -> Result<Value> {
-        self.send(self.http.get(self.url("/api/v1/partner/showcase")).bearer_auth(access))
+        self.send(self.http().get(self.url("/api/v1/partner/showcase")).bearer_auth(access))
             .await
     }
 
     pub async fn totp_step_up(&self, access: &str, code: &str) -> Result<Value> {
-        self.send(
-            self.no_redirect_http
+        self.send_no_redirect(
+            self.no_redirect_http()
                 .post(self.url("/api/v1/user/totp/step-up"))
                 .bearer_auth(access)
                 .json(&json!({ "code": code })),

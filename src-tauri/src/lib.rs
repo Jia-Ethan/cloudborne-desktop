@@ -15,6 +15,7 @@ mod workbench;
 mod session;
 mod state;
 mod station;
+mod proxy;
 mod tools;
 mod update;
 

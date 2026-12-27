@@ -1535,7 +1535,7 @@ pub async fn agent_send(
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
-        Ok(agent::Prepared { network: s.client.network.clone(), api_key: key.key, owner, agent_pat, http: s.client.http.clone(), vendor: selected.vendor })
+        Ok(agent::Prepared { network: s.client.network.clone(), api_key: key.key, owner, agent_pat, http: s.client.http(), vendor: selected.vendor })
     };
     let prepared = tokio::select! {
         biased;

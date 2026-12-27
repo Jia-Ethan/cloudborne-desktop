@@ -1,3 +1,4 @@
+use std::error::Error as StdError;
 use std::path::Path;
 
 use serde::{ser::SerializeStruct, Serialize};
@@ -64,6 +65,70 @@ impl Error {
     pub fn io(path: &Path, source: std::io::Error) -> Self {
         Error::Io { path: path.display().to_string(), source }
     }
+
+    pub fn from_reqwest(error: reqwest::Error) -> Self {
+        Self::from_network_error(&error)
+    }
+
+    pub fn from_network_error(error: &(dyn StdError + 'static)) -> Self {
+        let mut parts = Vec::new();
+        let mut current: Option<&dyn StdError> = Some(error);
+        while let Some(err) = current {
+            let text = redact_network_text(&err.to_string());
+            if !text.is_empty() && !parts.iter().any(|item| item == &text) {
+                parts.push(text);
+            }
+            current = err.source();
+        }
+        Error::Network(parts.join(": "))
+    }
+}
+
+fn redact_network_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        let rest = &input[index..];
+        let boundary = index == 0
+            || input[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        if boundary && rest.get(..3).is_some_and(|value| value.eq_ignore_ascii_case("sk-")) {
+            let end = rest[3..]
+                .char_indices()
+                .find(|(_, ch)| !ch.is_ascii_alphanumeric() && *ch != '_' && *ch != '-')
+                .map(|(offset, _)| index + 3 + offset)
+                .unwrap_or(input.len());
+            if end > index + 3 {
+                out.push_str("[redacted]");
+                index = end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("index within input");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+
+    let mut search = 0;
+    while let Some(relative) = out[search..].find("://") {
+        let authority_start = search + relative + 3;
+        let authority_end = out[authority_start..]
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',' | ';')
+            })
+            .map(|offset| authority_start + offset)
+            .unwrap_or(out.len());
+        if let Some(at_relative) = out[authority_start..authority_end].rfind('@') {
+            let at = authority_start + at_relative;
+            out.replace_range(authority_start..at, "[redacted]");
+            search = authority_start + "[redacted]".len() + 1;
+        } else {
+            search = authority_end;
+        }
+    }
+    out
 }
 
 // Existing errors retain their string IPC representation.
@@ -85,6 +150,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_text_redacts_credentials_and_api_keys_and_deduplicates_chain() {
+        let redacted = redact_network_text("https://user:pass@example.test/path sk-live-secret");
+        assert!(!redacted.contains("user:pass@"));
+        assert!(!redacted.contains("sk-live-secret"));
+        assert!(redacted.contains("[redacted]"));
+        assert_eq!(redact_network_text("task-list.tsx desk-app mask-image"), "task-list.tsx desk-app mask-image");
+        assert_eq!(redact_network_text("(https://u:p@ss@proxy.test)"), "(https://[redacted]@proxy.test)");
+    }
 
     #[test]
     fn payment_errors_have_bilingual_messages_and_structured_ipc_codes() {

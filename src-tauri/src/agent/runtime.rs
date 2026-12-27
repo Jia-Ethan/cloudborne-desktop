@@ -89,7 +89,7 @@ pub async fn ensure(root: &Path, network: &crate::station::NetworkConfig, mut pr
     let http = network.builder()?
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
+        .map_err(|e| Error::from_reqwest(e))?;
 
     let codex_dir = root.join("codex");
     fs::create_dir_all(&codex_dir).map_err(|e| Error::io(&codex_dir, e))?;
@@ -117,7 +117,7 @@ pub async fn ensure(root: &Path, network: &crate::station::NetworkConfig, mut pr
 
 /// Streams `url` into `dest`, hashing as it goes.
 async fn download(http: &reqwest::Client, url: &str, dest: &Path, integrity: &str, progress: &mut impl FnMut(u8)) -> Result<()> {
-    let resp = http.get(url).send().await.map_err(|e| Error::Network(e.to_string()))?;
+    let resp = http.get(url).send().await.map_err(|e| Error::from_reqwest(e))?;
     if !resp.status().is_success() {
         return Err(Error::Network(format!("HTTP {}", resp.status())));
     }
@@ -128,7 +128,7 @@ async fn download(http: &reqwest::Client, url: &str, dest: &Path, integrity: &st
     let mut stream = resp.bytes_stream();
     let mut shown = 0u8;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Error::Network(e.to_string()))?;
+        let chunk = chunk.map_err(|e| Error::from_reqwest(e))?;
         hasher.update(&chunk);
         file.write_all(&chunk).map_err(|e| Error::io(dest, e))?;
         written += chunk.len() as u64;
