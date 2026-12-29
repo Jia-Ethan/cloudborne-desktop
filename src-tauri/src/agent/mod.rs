@@ -482,10 +482,10 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         // begin_turn already persisted the prompt. Confirm that even if workspace
         // setup failed, while still sending the resolved metadata on success.
         let work = prepare_work(&root, &mut opts, &mut session).await;
-        let _ = ch.send(Event::session(&session));
+        let _ = ch.send(Event::session_at(&root, &session));
         work?;
         match opts.harness.as_deref().unwrap_or("builtin") {
-            "builtin" => builtin::drive(&opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
+            "builtin" => builtin::drive_at(&root, &opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
             "codex" => {
                 let bin = tokio::select! {
                     _ = &mut stop_rx => return Ok(Outcome::Stopped),

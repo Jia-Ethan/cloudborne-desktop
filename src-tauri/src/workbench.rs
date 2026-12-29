@@ -11,15 +11,18 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use futures_util::StreamExt;
+use crate::station::{NetworkConfig, NetworkMode};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
-use std::net::{IpAddr, Ipv4Addr};
+use tokio::sync::OnceCell;
 
 const FILE_LIMIT: usize = 512 * 1024;
 const OUTPUT_LIMIT: usize = 128 * 1024;
@@ -233,21 +236,40 @@ pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
     write_with_kind(root, rel, content).map(|_| ())
 }
 
-fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+fn target_lock(root: &Path, rel: &str, create: bool) -> Result<(PathBuf, Arc<Mutex<()>>)> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(Mutex::default);
-    // Resolve only for the key here. Recheck the path inside the lock after waiting.
-    let key = resolve(root, rel, true)?;
+    let key = resolve(root, rel, create)?;
     let lock = {
         let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, lock| lock.strong_count() > 0);
         locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
             let lock = Arc::new(Mutex::new(()));
-            locks.insert(key, Arc::downgrade(&lock));
+            locks.insert(key.clone(), Arc::downgrade(&lock));
             lock
         })
     };
+    Ok((key, lock))
+}
+
+fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (_, lock) = target_lock(root, rel, true)?;
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     op()
+}
+
+fn with_two_target_locks<T>(root: &Path, from: &str, to: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (from_key, from_lock) = target_lock(root, from, false)?;
+    let (to_key, to_lock) = target_lock(root, to, true)?;
+    if from_key == to_key { return Err(fail("Source and destination are the same file")); }
+    if from_key < to_key {
+        let _first = from_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _second = to_lock.lock().unwrap_or_else(|e| e.into_inner());
+        op()
+    } else {
+        let _first = to_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _second = from_lock.lock().unwrap_or_else(|e| e.into_inner());
+        op()
+    }
 }
 
 pub(crate) fn write_with_kind(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
@@ -357,21 +379,7 @@ pub(crate) fn edit(
     new: &str,
     replace_all: bool,
 ) -> Result<()> {
-    check_agent_path(rel)?;
-    if old.is_empty() {
-        return Err(fail("old_string must not be empty"));
-    }
-    with_target_lock(root, rel, || {
-        let file = read(root, rel)?;
-        if file.truncated {
-            return Err(fail("Cannot safely edit a truncated file"));
-        }
-        let at = file.content.find(old).ok_or_else(|| fail("old_string was not found"))?;
-        if !replace_all && file.content[at + old.chars().next().unwrap().len_utf8()..].contains(old) {
-            return Err(fail("Multiple matches. Supply more context or set replace_all"));
-        }
-        write_locked(root, rel, &file.content.replace(old, new)).map(|_| ())
-    })
+    edit_ex(root, rel, &[EditSpec { old_string: old.to_owned(), new_string: new.to_owned(), replace_all }])
 }
 
 fn skipped(name: &str) -> bool {
@@ -380,21 +388,27 @@ fn skipped(name: &str) -> bool {
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-fn ignored_by_gitignore(root: &Path, rel: &str) -> bool {
-    let Ok(text) = fs::read_to_string(root.join(".gitignore")) else { return false };
-    let path = rel.replace('\\', "/");
-    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).any(|pattern| {
-        let negated = pattern.starts_with('!');
-        if negated { return false; }
+#[derive(Clone)]
+struct IgnoreRules(Vec<Regex>);
+
+fn load_gitignore(root: &Path) -> IgnoreRules {
+    let Ok(text) = fs::read_to_string(root.join(".gitignore")) else { return IgnoreRules(vec![]) };
+    IgnoreRules(text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).filter_map(|pattern| {
+        if pattern.starts_with('!') { return None; }
         let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
-        if pattern.is_empty() { return false; }
-        if pattern.contains('*') {
-            let re = format!("^{}(?:/.*)?$", regex::escape(pattern).replace(r"\\*", ".*"));
-            Regex::new(&re).ok().is_some_and(|r| r.is_match(&path))
+        if pattern.is_empty() { return None; }
+        let expression = if pattern.contains('*') {
+            format!("^{}(?:/.*)?$", regex::escape(pattern).replace(r"\*", ".*"))
         } else {
-            path == pattern || path.starts_with(&format!("{pattern}/")) || path.split('/').any(|part| part == pattern)
-        }
-    })
+            format!("^(?:{}|.*/{})/?(?:/.*)?$", regex::escape(pattern), regex::escape(pattern))
+        };
+        Regex::new(&expression).ok()
+    }).collect())
+}
+
+fn ignored_by_gitignore(rules: &IgnoreRules, rel: &str) -> bool {
+    let path = rel.replace('\\', "/");
+    rules.0.iter().any(|rule| rule.is_match(&path))
 }
 
 // list resolves every directory (including an explicit search base) and
@@ -408,13 +422,14 @@ fn visit_files(
     if Path::new(rel).iter().any(|part| skipped(&part.to_string_lossy())) {
         return Err(fail("Excluded search directory"));
     }
+    let rules = load_gitignore(root);
     let mut pending = list(root, rel)?;
     pending.reverse();
     while let Some(entry) = pending.pop() {
         if sensitive(Path::new(&entry.name)) || skipped(&entry.name) {
             continue;
         }
-        if ignored_by_gitignore(root, &entry.rel_path) {
+        if ignored_by_gitignore(&rules, &entry.rel_path) {
             continue;
         }
         if entry.is_dir {
@@ -498,6 +513,7 @@ pub(crate) struct SearchHit {
     text: String,
 }
 
+#[cfg(test)]
 pub(crate) fn grep(root: &Path, rel: &str, query: &str, case_sensitive: bool) -> Result<Vec<SearchHit>> {
     if query.is_empty() {
         return Err(fail("Expected a non-empty search query"));
@@ -546,8 +562,11 @@ pub struct GrepOptions {
 pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Result<Vec<SearchHit>> {
     if query.is_empty() { return Err(fail("Expected a non-empty search query")); }
     let context = options.context_lines.min(5);
-    let pattern = if options.regex && !options.fixed_strings { Regex::new(query).ok() } else { None };
-    let needle = if options.case_sensitive { query.to_owned() } else { query.to_lowercase() };
+    let regex_mode = options.regex || !options.fixed_strings;
+    let pattern = if regex_mode && !options.fixed_strings {
+        RegexBuilder::new(query).case_insensitive(!options.case_sensitive).build().ok()
+    } else { None };
+    let needle = query.to_owned();
     let mut hits = Vec::new();
     visit_files(root, rel, |entry| {
         if entry.size > FILE_LIMIT as u64 || options.glob.as_deref().is_some_and(|g| !wildcard(&g.chars().collect::<Vec<_>>(), &entry.rel_path.chars().collect::<Vec<_>>(), '*', |a,b| *a=='?' || a==b)) { return true; }
@@ -555,8 +574,8 @@ pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Re
         let lines: Vec<_> = file.content.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let matched = if let Some(re) = &pattern {
-                if options.case_sensitive { re.is_match(line) } else { re.is_match(&line.to_lowercase()) }
-            } else if options.case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle) };
+                re.is_match(line)
+            } else if options.case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle.to_lowercase()) };
             if matched {
                 let start = index.saturating_sub(context);
                 let end = (index + context + 1).min(lines.len());
@@ -573,12 +592,11 @@ pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Re
 
 pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
     let q = query.trim().to_lowercase();
-    if q.is_empty() { return Ok(vec![]); }
     let mut found = Vec::<(usize, String)>::new();
     visit_files(root, "", |entry| {
         let path = entry.rel_path.to_lowercase();
         let name = entry.name.to_lowercase();
-        if name.contains(&q) || path.contains(&q) {
+        if q.is_empty() || name.contains(&q) || path.contains(&q) {
             let score = if name == q { 0 } else if name.starts_with(&q) { 1 } else if name.contains(&q) { 2 } else { 3 };
             found.push((score, entry.rel_path.clone()));
         }
@@ -606,20 +624,39 @@ fn blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub async fn web_fetch(url: &str) -> Result<String> {
+static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").expect("static script regex"));
+static STYLE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").expect("static style regex"));
+static NOSCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<noscript[^>]*>.*?</noscript>").expect("static noscript regex"));
+static HTML_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("static html regex"));
+
+pub async fn web_fetch(url: &str, network: &NetworkConfig) -> Result<String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("Only HTTP and HTTPS URLs are allowed")); }
     let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
     let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
-    let addrs = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| fail("Could not resolve URL host"))?;
-    if addrs.map(|addr| addr.ip()).any(blocked_ip) { return Err(fail("URL resolves to a private or local address")); }
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build().map_err(|e| fail(&e.to_string()))?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
+    let mut builder = network.builder()?.redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15));
+    if network.mode == NetworkMode::Direct {
+        for addr in &addrs { builder = builder.resolve(&host, *addr); }
+    }
+    let client = builder.build().map_err(|e| fail(&e.to_string()))?;
     let response = client.get(parsed).send().await.map_err(|e| fail(&e.to_string()))?;
     if response.status().is_redirection() { return Err(fail("Redirects are not allowed")); }
     if !response.status().is_success() { return Err(fail(&format!("HTTP {}", response.status()))); }
-    let text = response.text().await.map_err(|e| fail(&e.to_string()))?;
-    let text = Regex::new(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>").unwrap().replace_all(&text, "");
-    let text = Regex::new(r"(?is)<[^>]+>").unwrap().replace_all(&text, " ");
+    if response.content_length().is_some_and(|n| n > 512 * 1024) { return Err(fail("Response body exceeds 512 KiB")); }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| fail(&e.to_string()))?;
+        if bytes.len() + chunk.len() > 512 * 1024 { return Err(fail("Response body exceeds 512 KiB")); }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = SCRIPT_RE.replace_all(&text, "");
+    let text = STYLE_RE.replace_all(&text, "");
+    let text = NOSCRIPT_RE.replace_all(&text, "");
+    let text = HTML_RE.replace_all(&text, " ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     Ok(text.chars().take(24 * 1024).collect())
 }
@@ -636,7 +673,7 @@ pub fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
         let mut content = file.content;
         for edit in edits {
             if edit.old_string.is_empty() { return Err(fail("old_string must not be empty")); }
-            let count = content.matches(&edit.old_string).count();
+            let count = content.char_indices().filter(|(index, _)| content[*index..].starts_with(&edit.old_string)).count();
             if count == 0 {
                 let hint = content.lines().enumerate().find(|(_, line)| line.contains(edit.old_string.split_whitespace().next().unwrap_or(""))).map(|(i, line)| format!(" Closest line {}: {}", i + 1, line.chars().take(160).collect::<String>())).unwrap_or_default();
                 return Err(fail(&format!("old_string was not found.{hint}")));
@@ -661,12 +698,15 @@ pub fn delete_file(root: &Path, rel: &str) -> Result<()> {
 
 pub fn move_file(root: &Path, from: &str, to: &str) -> Result<()> {
     check_agent_path(from)?; check_agent_path(to)?;
-    let src = resolve(root, from, false)?;
-    let dst = resolve(root, to, true)?;
-    let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
-    if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
-    if dst.exists() { return Err(fail("Destination already exists")); }
-    fs::rename(src, dst).map_err(|e| Error::Other(e.to_string()))
+    with_two_target_locks(root, from, to, || {
+        let src = resolve(root, from, false)?;
+        let dst = resolve(root, to, true)?;
+        let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
+        if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
+        if dst.exists() { return Err(fail("Destination already exists")); }
+        if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?; }
+        fs::rename(src, dst).map_err(|e| Error::Other(e.to_string()))
+    })
 }
 
 #[derive(Serialize, Debug)]
@@ -688,14 +728,17 @@ pub async fn exec_streaming(
     let base = cwd.map(|rel| resolve(root, rel, false)).transpose()?.unwrap_or_else(|| root.to_owned());
     let mut child = {
         #[cfg(windows)]
-        let mut cmd = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-Command", command]); c };
+        let mut cmd = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::install::encoded(command)]); c };
         #[cfg(not(windows))]
         let mut cmd = { let mut c = Command::new("/bin/sh"); c.args(["-c", command]); c };
         cmd.current_dir(&base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)] cmd.process_group(0);
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        apply_path(&mut cmd).await;
         cmd.spawn().map_err(|e| Error::io(&base, e))?
     };
     let start = Instant::now();
+    let mut group = ProcessGroup(child.id());
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut out = String::new();
@@ -719,20 +762,44 @@ pub async fn exec_streaming(
     tokio::pin!(collect);
     tokio::pin!(collect_err);
     let mut exit_code = 0;
-    tokio::time::timeout(Duration::from_secs(timeout), async {
-        let mut done = 0;
+    let result = tokio::time::timeout(Duration::from_secs(timeout), async {
+        let mut wait_done = false;
+        let mut out_done = false;
+        let mut err_done = false;
         loop {
             tokio::select! {
-                result = &mut wait, if done < 3 => { exit_code = result.map_err(|e| Error::io(&base, e))?.code().unwrap_or(-1); done += 1; }
-                result = &mut collect, if done < 3 => { result.map_err(|e| Error::io(&base, e))?; done += 1; }
-                result = &mut collect_err, if done < 3 => { result.map_err(|e| Error::io(&base, e))?; done += 1; }
-                Some((is_err, chunk)) = rx.recv() => { if is_err { err.push_str(&chunk); } else { out.push_str(&chunk); } on_output(chunk); }
+                result = &mut wait, if !wait_done => { exit_code = result.map_err(|e| Error::io(&base, e))?.code().unwrap_or(-1); wait_done = true; }
+                result = &mut collect, if !out_done => { result.map_err(|e| Error::io(&base, e))?; out_done = true; }
+                result = &mut collect_err, if !err_done => { result.map_err(|e| Error::io(&base, e))?; err_done = true; }
+                Some((is_err, chunk)) = rx.recv() => {
+                    let target = if is_err { &mut err } else { &mut out };
+                    let remaining = OUTPUT_LIMIT.saturating_sub(target.len());
+                    if remaining > 0 {
+                        let end = chunk.floor_char_boundary(remaining.min(chunk.len()));
+                        target.push_str(&chunk[..end]);
+                        on_output(chunk[..end].to_owned());
+                    }
+                }
                 else => break,
             }
-            if done == 3 { while let Ok((is_err, chunk)) = rx.try_recv() { if is_err { err.push_str(&chunk); } else { out.push_str(&chunk); } on_output(chunk); } break; }
+            if wait_done && out_done && err_done {
+                while let Ok((is_err, chunk)) = rx.try_recv() {
+                    let target = if is_err { &mut err } else { &mut out };
+                    let remaining = OUTPUT_LIMIT.saturating_sub(target.len());
+                    if remaining > 0 {
+                        let end = chunk.floor_char_boundary(remaining.min(chunk.len()));
+                        target.push_str(&chunk[..end]);
+                        on_output(chunk[..end].to_owned());
+                    }
+                }
+                break;
+            }
         }
         Ok::<(), Error>(())
-    }).await.map_err(|_| fail("Command timed out"))??;
+    }).await;
+    if result.is_err() { drop(group); return Err(fail("Command timed out")); }
+    result.map_err(|_| fail("Command timed out"))??;
+    group.0 = None;
     Ok(WorkbenchExecResult { exit_code, stdout: out, stderr: err, duration_ms: start.elapsed().as_millis() as u64 })
 }
 
@@ -754,6 +821,31 @@ async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Res
         out.push_str("\n[truncated]");
     }
     Ok(out)
+}
+
+static LOGIN_PATH: OnceLock<OnceCell<Vec<PathBuf>>> = OnceLock::new();
+
+async fn effective_path() -> Vec<PathBuf> {
+    let cell = LOGIN_PATH.get_or_init(OnceCell::new);
+    cell.get_or_init(|| async {
+        let mut paths = crate::tools::detect::search_path(&crate::tools::home_dir());
+        #[cfg(unix)]
+        {
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+            let result = tokio::time::timeout(Duration::from_secs(3), Command::new(shell).args(["-lc", "printf %s \"$PATH\""]).output()).await;
+            if let Ok(Ok(output)) = result {
+                let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+                for path in std::env::split_paths(&raw) {
+                    if path.is_absolute() && !paths.contains(&path) { paths.push(path); }
+                }
+            }
+        }
+        paths
+    }).await.clone()
+}
+
+async fn apply_path(cmd: &mut Command) {
+    if let Ok(path) = std::env::join_paths(effective_path().await) { cmd.env("PATH", path); }
 }
 
 // Dropping an in-flight turn must also terminate the shell's descendants.
@@ -831,11 +923,7 @@ pub async fn exec(root: &Path, command: &str) -> Result<WorkbenchExecResult> {
     let mut cmd = Command::new("/bin/sh");
     #[cfg(not(windows))]
     cmd.args(["-c", command]);
-    if let Ok(path) =
-        std::env::join_paths(crate::tools::detect::search_path(&crate::tools::home_dir()))
-    {
-        cmd.env("PATH", path);
-    }
+    apply_path(&mut cmd).await;
     run(root, cmd, OUTPUT_LIMIT, 180).await
 }
 
@@ -848,11 +936,23 @@ pub fn is_safe_readonly_command(command: &str) -> bool {
     let allowed = ["pwd", "ls", "head", "tail", "cat", "rg", "grep", "wc", "find", "git", "which", "where"];
     if !allowed.iter().any(|p| *p == program) { return false; }
     if parts.iter().any(|p| matches!(*p, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fls")) { return false; }
-    if program == "find" && parts.iter().any(|p| p.starts_with('-') && !matches!(*p, "-H" | "-L" | "-P" | "-name" | "-iname" | "-path" | "-type" | "-maxdepth" | "-mindepth" | "-print")) { return false; }
+    if program == "find" && parts.iter().any(|p| p == &"-L" || (p.starts_with('-') && !matches!(*p, "-H" | "-P" | "-name" | "-iname" | "-path" | "-type" | "-maxdepth" | "-mindepth" | "-print"))) { return false; }
+    if program == "rg" && parts.iter().any(|p| p == &"--pre" || p.starts_with("--pre=" ) || p == &"--pre-glob" || p.starts_with("--pre-glob=")) { return false; }
     if program == "git" {
         let Some(sub) = parts.get(1).copied() else { return false };
         if !matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "grep" | "blame" | "version") { return false; }
-        if parts.iter().any(|p| matches!(*p, "-c" | "--config" | "--exec-path" | "--upload-pack" | "--ext-diff" | "--textconv" | "-D" | "-M" | "-C") || *p == "-d" || *p == "--delete" || *p == "--move" || *p == "-f" || *p == "--force" || *p == "--create") { return false; }
+        if parts.iter().any(|p| p == &"-o" || p.starts_with("--output") || p == &"-c" || p.starts_with("-c") || p == &"--config" || p.starts_with("--config") || p == &"--git-dir" || p.starts_with("--git-dir") || p == &"--work-tree" || p.starts_with("--work-tree") || p == &"--exec-path" || p.starts_with("--exec-path") || p == &"--upload-pack" || p.starts_with("--upload-pack") || p == &"--ext-diff" || p.starts_with("--ext-diff") || p == &"--textconv" || p.starts_with("--textconv") || matches!(*p, "-D" | "-M" | "-C" | "-d" | "--delete" | "--move" | "-f" | "--force" | "--create")) { return false; }
+        if sub == "branch" {
+            let args = &parts[2..];
+            if args.iter().any(|p| !matches!(*p, "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list" | "--show-current" | "--no-color")) { return false; }
+        }
+    }
+    let path_program = matches!(program, "cat" | "head" | "tail" | "ls" | "rg" | "grep" | "wc" | "find");
+    if path_program && parts.iter().skip(1).any(|arg| {
+        let path = Path::new(arg);
+        arg.contains("..") || path.is_absolute() || sensitive(path)
+    }) {
+        return false;
     }
     true
 }
@@ -870,6 +970,7 @@ mod readonly_tests {
         }
     }
 }
+
 
 async fn git(root: &Path, args: &[&str]) -> Result<WorkbenchExecResult> {
     let mut cmd = Command::new("git");
@@ -1198,7 +1299,7 @@ mod tests {
     fn windows_reach_past_preview_and_edits_never_write_partial_files() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let content = format!("begin\n{}\nlast\n", "字".repeat(FILE_LIMIT));
+        let content = format!("begin\n{}\nlast\n", "字".repeat(2 * 1024 * 1024));
         write(&root, "big", &content).unwrap();
         let last = read_lines(&root, "big", Some(3), None).unwrap();
         assert_eq!((last.content.as_str(), last.total_lines), ("last", 3));

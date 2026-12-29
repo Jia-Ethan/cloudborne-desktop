@@ -40,10 +40,15 @@ pub enum Event {
 }
 
 impl Event {
+    #[cfg(test)]
     pub(super) fn session(s: &store::Session) -> Self {
+        Self::session_at(&super::root(), s)
+    }
+
+    pub(super) fn session_at(root: &std::path::Path, s: &store::Session) -> Self {
         Self::Session {
             workdir: s.workdir.clone(),
-            workdir_is_scratch: store::is_scratch_workdir(&super::root(), s.workdir.as_deref()),
+            workdir_is_scratch: store::is_scratch_workdir(root, s.workdir.as_deref()),
             base_workdir: s.base_workdir.clone(),
             worktree_branch: s.worktree_branch.clone(),
             harness: s.harness.clone(),
@@ -90,10 +95,10 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
             json!({"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","required":["old_string","new_string"],"properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}}}}),
             vec!["path"]),
         ("write_file","Create or replace a project text file",json!({"path":path,"content":{"type":"string"}}),vec!["path","content"]),
-        ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"}}),vec!["command"]),
+        ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":5,"maximum":600},"cwd":{"type":"string","description":"Optional relative project subdirectory"}}),vec!["command"]),
         ("delete_file","Delete one project file after confirmation",json!({"path":path}),vec!["path"]),
         ("move_file","Move one project file to another project path",json!({"path":path,"destination":path}),vec!["path","destination"]),
-        ("todo_write","Replace the task checklist",json!({"todos":{"type":"array","items":{"type":"object"}}}),vec!["todos"]),
+        ("todo_write","Replace the task checklist",json!({"items":{"type":"array","items":{"type":"object","required":["text","completed"],"properties":{"text":{"type":"string"},"completed":{"type":"boolean"}}}},"todos":{"type":"array","items":{"type":"object"}}}),vec!["items"]),
         ("web_fetch","Fetch public HTTP or HTTPS content as plain text",json!({"url":{"type":"string"}}),vec!["url"]),
         ("set_workspace","Ask the user to switch the project workspace",json!({"path":{"type":"string"}}),vec![]),
         ("request_user_input","When clarification is enabled, inspect relevant files first. If product behavior, visual style, UI/UX flow, scope, trade-offs or edge cases are ambiguous, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
@@ -112,12 +117,29 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
 fn invalid() -> Error {
     Error::Api("Invalid or incomplete relay stream".into())
 }
-fn invalid_with(value: &Value) -> Error {
-    let detail = relay_detail(&value.to_string(), "");
-    if detail.is_empty() { invalid() } else { Error::Api(format!("Relay stream error: {detail}")) }
+fn stream_failure(v: &Value) -> Error {
+    let detail = v["response"]["error"]["message"].as_str()
+        .or_else(|| v["response"]["incomplete_details"]["reason"].as_str())
+        .or_else(|| v["error"]["message"].as_str())
+        .or_else(|| v["incomplete_details"]["reason"].as_str())
+        .map(|s| scrub(s)).filter(|s| !s.is_empty());
+    detail.map_or_else(invalid, |s| Error::Api(format!("Relay stream error: {s}")))
 }
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
+}
+
+fn effort(opts: &SendOptions) -> &'static str {
+    match opts.effort.as_str() { "low" => "low", "high" => "high", "xhigh" => "xhigh", _ => "medium" }
+}
+
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let nums: Vec<u32> = model.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    Some((*nums.first()?, *nums.get(1).unwrap_or(&0)))
+}
+
+fn adaptive_claude(model: &str) -> bool {
+    model.contains("mythos") || claude_version(model).is_some_and(|(major, minor)| major >= 5 || (major == 4 && minor >= 6))
 }
 
 // Redact before shortening or serializing so escaped whitespace or a
@@ -439,19 +461,29 @@ impl Wire {
     pub fn history(self, session: &store::Session, opts: &SendOptions) -> Result<Vec<Value>> {
         let mut history = vec![];
         let mut total = 0usize;
-        let turns = session.turns.iter().rev().skip(1).take(64).collect::<Vec<_>>();
-        for turn in turns.into_iter().rev() {
+        let mut kept = Vec::new();
+        let mut older = Vec::new();
+        for turn in session.turns.iter().rev().skip(1) {
             let reply = previous_reply(turn);
-            if !reply.is_empty() {
-                let user = scrub(&turn.prompt);
-                total += user.len() + reply.len();
-                if total > 240 * 1024 {
-                    history.insert(0, json!({"role":"assistant","content":"<earlier_conversation_summary>Earlier turns were compacted to preserve the current task context.</earlier_conversation_summary>"}));
-                    break;
-                }
-                history.push(json!({"role":"user","content":user}));
-                history.push(json!({"role":"assistant","content":reply}));
+            if reply.is_empty() { continue; }
+            let user = scrub(&turn.prompt);
+            let size = user.len() + reply.len();
+            if kept.len() < 6 && total + size <= 240 * 1024 {
+                total += size;
+                kept.push((user, reply));
+            } else {
+                older.push(format!("Goal: {}. Reply: {}", user.chars().take(600).collect::<String>(), reply.chars().take(900).collect::<String>()));
             }
+        }
+        kept.reverse();
+        if !older.is_empty() {
+            let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>", older.into_iter().rev().take(12).collect::<Vec<_>>().join("\n"));
+            if let Some((user, _)) = kept.first_mut() { user.insert_str(0, &format!("{summary}\n")); }
+            else { kept.push((summary, "Earlier context compacted".into())); }
+        }
+        for (user, reply) in kept {
+            history.push(json!({"role":"user","content":user}));
+            history.push(json!({"role":"assistant","content":reply}));
         }
         let mut prompt = opts.prompt.clone();
         let mut mentioned = Vec::new();
@@ -544,7 +576,9 @@ impl Wire {
                 Ok(reply) => return Ok(reply),
                 Err(error) if !prep.vendor.is_empty() && attempts < 2 && !visible && transient_error(&error) => {
                     attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })) => {},
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -570,10 +604,11 @@ impl Wire {
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
                 if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen") {
-                    if matches!(opts.effort.as_str(), "high" | "xhigh") || (prep.vendor == "deepseek" && opts.effort == "medium") {
-                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && opts.effort == "xhigh" { "max" } else { opts.effort.as_str() });
+                    let level = effort(opts);
+                    if matches!(level, "high" | "xhigh") || (prep.vendor == "deepseek" && level == "medium") {
+                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && level == "xhigh" { "max" } else { level });
                     }
-                    if prep.vendor == "deepseek" && opts.effort == "medium" || prep.vendor == "zhipu" && matches!(opts.effort.as_str(), "high" | "xhigh") {
+                    if prep.vendor == "deepseek" && matches!(level, "medium" | "high" | "xhigh") || prep.vendor == "zhipu" && matches!(level, "high" | "xhigh") {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
@@ -586,12 +621,11 @@ impl Wire {
                 if prep.vendor == "openai" {
                     body["include"] = json!(["reasoning.encrypted_content"]);
                     body["reasoning"] = json!({"summary":"auto"});
-                    if matches!(opts.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
-                        body["reasoning"]["effort"] = opts.effort.clone().into();
-                    }
+                    body["reasoning"]["effort"] = effort(opts).into();
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 } else if prep.vendor == "grok" {
-                    body["reasoning"] = json!({"effort": if opts.effort == "xhigh" { "high" } else { opts.effort.as_str() }});
+                    let level = effort(opts);
+                    body["reasoning"] = json!({"effort": if level == "xhigh" { "high" } else { level }});
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 }
                 "/v1/responses"
@@ -615,16 +649,18 @@ impl Wire {
                 body["messages"] = json!(messages);
                 if matches!(prep.vendor.as_str(), "anthropic") {
                     let model = opts.model.to_ascii_lowercase();
-                    let adaptive = model.contains("4.6") || model.contains("4.7") || model.contains("4.8") || model.contains("5") || model.contains("mythos");
-                    if adaptive {
+                    let level = effort(opts);
+                    if adaptive_claude(&model) {
+                        let xhigh = if model.contains("mythos") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
                         body["thinking"] = json!({"type":"adaptive"});
-                        body["output_config"] = json!({"effort": if opts.effort == "xhigh" && (model.contains("4.6") || model.contains("mythos")) { "max" } else { opts.effort.as_str() }});
-                    } else if matches!(opts.effort.as_str(), "medium" | "high" | "xhigh") {
-                        body["thinking"] = json!({"type":"enabled","budget_tokens":match opts.effort.as_str() { "medium" => 4096, "high" => 10000, _ => 16384 }});
+                        body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
+                    } else if matches!(level, "medium" | "high" | "xhigh") {
+                        body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, _ => 16384 }});
                     }
                 } else if matches!(prep.vendor.as_str(), "gemini" | "antigravity") {
-                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":opts.effort});
-                    body["reasoning_effort"] = opts.effort.clone().into();
+                    let level = effort(opts);
+                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":level});
+                    body["reasoning_effort"] = level.into();
                 }
                 "/v1/messages"
             }
@@ -782,7 +818,7 @@ impl Reply {
         if !v["error"].is_null()
             || matches!(kind, "response.failed" | "response.incomplete" | "error")
         {
-            return Err(invalid_with(v));
+            return Err(stream_failure(v));
         }
         let mut text = "";
         let mut thinking = "";
@@ -808,7 +844,7 @@ impl Reply {
                     call.arguments(s(&t["function"]["arguments"]), false, activity);
                 }
                 if matches!(s(&choice["finish_reason"]), "length" | "content_filter") {
-                    return Err(invalid());
+                    return Err(stream_failure(v));
                 }
                 self.complete = matches!(s(&choice["finish_reason"]), "stop" | "tool_calls");
             }
@@ -902,7 +938,7 @@ impl Reply {
                             }
                         }
                     }
-                    "message_delta" if d["stop_reason"] == "max_tokens" => return Err(invalid()),
+                    "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v)),
                     "message_stop" => self.complete = true,
                     _ => (),
                 }
@@ -1218,7 +1254,7 @@ mod tests {
                 ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),
                 ("request_user_input", json!(["questions"])),
                 ("delete_file", json!(["path"])), ("move_file", json!(["path", "destination"])),
-                ("todo_write", json!(["todos"])), ("web_fetch", json!(["url"])), ("set_workspace", json!([])),
+                ("todo_write", json!(["items"])), ("web_fetch", json!(["url"])), ("set_workspace", json!([])),
             ] {
                 assert_eq!(tools[name]["required"], required);
             }

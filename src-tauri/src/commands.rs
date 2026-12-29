@@ -49,7 +49,9 @@ pub async fn station_switch(
     station: String,
 ) -> Result<StationSwitchResult> {
     agent::catalog::invalidate();
-    s.switch_station(&station, &auth).await
+    let result = s.switch_station(&station, &auth).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 #[tauri::command]
@@ -480,13 +482,17 @@ pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -
     agent::catalog::invalidate();
     let s = &*s.current().await;
     s.logout(|id| runs.clear_owner(&owner_for(s, id))).await?;
-    current_user(s).await
+    let result = current_user(s).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 #[tauri::command]
 pub async fn me(s: State<'_, Session>) -> Result<Option<User>> {
     let s = &*s.current().await;
-    current_user(s).await
+    let result = current_user(s).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 async fn current_user(s: &StationSession) -> Result<Option<User>> {
@@ -520,7 +526,7 @@ pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktop
     let Some((email, password)) = s.saved_login(user_id).await else { return Ok(out) };
     *s.pending_2fa.lock().await = None;
     match sign_in(s, &email, &password, true).await {
-        Ok(LoginOutcome::Done { user }) => Ok(SwitchOutcome::Done { user }),
+        Ok(LoginOutcome::Done { user }) => { agent::catalog::invalidate(); Ok(SwitchOutcome::Done { user }) },
         Ok(LoginOutcome::TwoFactor { email_masked, .. }) => Ok(SwitchOutcome::TwoFactor { email_masked }),
         // The password was changed since it was remembered.
         Err(Error::Api(m)) if m == crate::api::bad_credentials() => {
@@ -1040,7 +1046,9 @@ pub async fn omni_key_create(s: State<'_, Session>, name: Option<String>) -> Res
     let s = &*s.current().await;
     let c = &s.client;
     let name = name.as_deref();
-    s.authed(|a| async move { c.omni_key_create(&a, name).await }).await
+    let result = s.authed(|a| async move { c.omni_key_create(&a, name).await }).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 #[tauri::command]
@@ -1049,7 +1057,9 @@ pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Resul
     let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
-    s.authed(|a| async move { c.create_key_with(&a, body).await }).await
+    let result = s.authed(|a| async move { c.create_key_with(&a, body).await }).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 #[tauri::command]
@@ -1058,7 +1068,9 @@ pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value)
     let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
-    s.authed(|a| async move { c.update_key(&a, id, body).await }).await
+    let result = s.authed(|a| async move { c.update_key(&a, id, body).await }).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 #[tauri::command]
@@ -1066,7 +1078,9 @@ pub async fn key_delete(s: State<'_, Session>, id: i64) -> Result<()> {
     agent::catalog::invalidate();
     let s = &*s.current().await;
     let c = &s.client;
-    s.authed(|a| async move { c.delete_key(&a, id).await }).await
+    let result = s.authed(|a| async move { c.delete_key(&a, id).await }).await;
+    if result.is_ok() { agent::catalog::invalidate(); }
+    result
 }
 
 /// Model ids a key can call, for the usage examples.

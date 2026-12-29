@@ -337,10 +337,11 @@ impl Catalog {
             self.all_items.iter().find(|i| i.id == requested)
         }
         .ok_or_else(|| Error::Api("Selected model is unavailable for this harness".into()))?;
-        let key = match self.keys.get(&item.group_id) {
-            Some(key) => key.clone(),
-            None => create(s, uid, item.group_id.ok_or_else(super::not_available)?).await?,
+        let (key, created) = match self.keys.get(&item.group_id) {
+            Some(key) => (key.clone(), false),
+            None => (create(s, uid, item.group_id.ok_or_else(super::not_available)?).await?, true),
         };
+        if created { invalidate(); }
         Ok((key, item.clone()))
     }
 }
