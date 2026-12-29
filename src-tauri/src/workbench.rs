@@ -25,7 +25,9 @@ use tokio::{
 use tokio::sync::OnceCell;
 
 const FILE_LIMIT: usize = 512 * 1024;
-const OUTPUT_LIMIT: usize = 128 * 1024;
+pub(crate) const OUTPUT_LIMIT: usize = 128 * 1024;
+const TRUNCATED: &str = "\n[truncated]";
+const STREAM_LIMIT: usize = OUTPUT_LIMIT - TRUNCATED.len() - 128; // Also reserve a terminal diagnostic.
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
 fn fail(msg: &str) -> Error {
     Error::Other(msg.into())
@@ -171,10 +173,20 @@ pub struct WorkbenchFileContent {
 }
 
 pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
+    list_cancellable(root, rel, &|| false)
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() { Err(fail("File operation cancelled")) } else { Ok(()) }
+}
+
+pub(crate) fn list_cancellable(root: &Path, rel: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<WorkbenchFileEntry>> {
+    check_cancelled(cancelled)?;
     check_agent_path(rel)?;
     let path = resolve(root, rel, false)?;
     let mut entries = vec![];
     for e in fs::read_dir(&path).map_err(|e| Error::io(&path, e))? {
+        check_cancelled(cancelled)?;
         let e = e.map_err(|e| Error::io(&path, e))?;
         let p = e.path();
         let meta = fs::symlink_metadata(&p).map_err(|e| Error::io(&p, e))?;
@@ -233,7 +245,7 @@ fn utf8_text(mut bytes: Vec<u8>, truncated: bool) -> Result<String> {
     Ok(String::from_utf8(bytes).unwrap())
 }
 pub fn write(root: &Path, rel: &str, content: &str) -> Result<()> {
-    write_with_kind(root, rel, content).map(|_| ())
+    write_with_kind(root, rel, content, &|| false).map(|_| ())
 }
 
 fn target_lock(root: &Path, rel: &str, create: bool) -> Result<(PathBuf, Arc<Mutex<()>>)> {
@@ -272,18 +284,21 @@ fn with_two_target_locks<T>(root: &Path, from: &str, to: &str, op: impl FnOnce()
     }
 }
 
-pub(crate) fn write_with_kind(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
+pub(crate) fn write_with_kind(
+    root: &Path, rel: &str, content: &str, cancelled: &dyn Fn() -> bool,
+) -> Result<&'static str> {
     check_agent_path(rel)?;
-    with_target_lock(root, rel, || write_locked(root, rel, content))
+    with_target_lock(root, rel, || write_locked(root, rel, content, cancelled))
 }
 
-fn write_locked(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
+fn write_locked(root: &Path, rel: &str, content: &str, cancelled: &dyn Fn() -> bool) -> Result<&'static str> {
+    check_cancelled(cancelled)?;
     let p = resolve(root, rel, true)?;
     let exists = p.exists();
     if p == root || (exists && !p.is_file()) {
         return Err(fail("Expected a regular file"));
     }
-    fsx::write_atomic(&p, content)?;
+    fsx::write_atomic_checked(&p, content, || check_cancelled(cancelled))?;
     Ok(if exists { "update" } else { "add" })
 }
 
@@ -306,11 +321,17 @@ pub(crate) struct LineWindow {
 
 // Count the entire file even for windows beyond the inspector's preview.
 // Bound retained bytes even for a single very long line.
-pub(crate) fn read_lines(
+#[cfg(test)]
+fn read_lines(root: &Path, rel: &str, start: Option<usize>, end: Option<usize>) -> Result<LineWindow> {
+    read_lines_cancellable(root, rel, start, end, &|| false)
+}
+
+pub(crate) fn read_lines_cancellable(
     root: &Path,
     rel: &str,
     start: Option<usize>,
     end: Option<usize>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<LineWindow> {
     let first = start.unwrap_or(1);
     let last = end.unwrap_or(usize::MAX);
@@ -330,6 +351,7 @@ pub(crate) fn read_lines(
     let mut end_line = 0;
     let mut truncated = false;
     loop {
+        check_cancelled(cancelled)?;
         let n = file.read(&mut buffer).map_err(|e| Error::io(&path, e))?;
         if n == 0 {
             break;
@@ -372,7 +394,8 @@ pub(crate) fn read_lines(
     })
 }
 
-pub(crate) fn edit(
+#[cfg(test)]
+fn edit(
     root: &Path,
     rel: &str,
     old: &str,
@@ -392,9 +415,17 @@ fn skipped(name: &str) -> bool {
 struct IgnoreRules(Vec<Regex>);
 
 fn load_gitignore(root: &Path) -> IgnoreRules {
-    let Ok(text) = fs::read_to_string(root.join(".gitignore")) else { return IgnoreRules(vec![]) };
-    IgnoreRules(text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).filter_map(|pattern| {
-        if pattern.starts_with('!') { return None; }
+    let Ok(file) = read_limited(root, ".gitignore", 64 * 1024) else {
+        return IgnoreRules(vec![]);
+    };
+    let text = if file.truncated {
+        file.content.rsplit_once('\n').map_or("", |(complete, _)| complete)
+    } else {
+        &file.content
+    };
+    IgnoreRules(text.lines().map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', '!']))
+        .take(256).filter_map(|pattern| {
         let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
         if pattern.is_empty() { return None; }
         let expression = if pattern.contains('*') {
@@ -416,16 +447,19 @@ fn ignored_by_gitignore(rules: &IgnoreRules, rel: &str) -> bool {
 fn visit_files(
     root: &Path,
     rel: &str,
+    cancelled: &dyn Fn() -> bool,
     mut visit: impl FnMut(&WorkbenchFileEntry) -> bool,
 ) -> Result<()> {
     check_agent_path(rel)?;
     if Path::new(rel).iter().any(|part| skipped(&part.to_string_lossy())) {
         return Err(fail("Excluded search directory"));
     }
+    check_cancelled(cancelled)?;
     let rules = load_gitignore(root);
-    let mut pending = list(root, rel)?;
+    let mut pending = list_cancellable(root, rel, cancelled)?;
     pending.reverse();
     while let Some(entry) = pending.pop() {
+        check_cancelled(cancelled)?;
         if sensitive(Path::new(&entry.name)) || skipped(&entry.name) {
             continue;
         }
@@ -433,14 +467,14 @@ fn visit_files(
             continue;
         }
         if entry.is_dir {
-            if let Ok(children) = list(root, &entry.rel_path) {
+            if let Ok(children) = list_cancellable(root, &entry.rel_path, cancelled) {
                 pending.extend(children.into_iter().rev());
             }
         } else if !visit(&entry) {
             break;
         }
     }
-    Ok(())
+    check_cancelled(cancelled)
 }
 
 // Match '*' within a component, or '**' across whole components. Only
@@ -471,7 +505,12 @@ fn wildcard<T: PartialEq>(
     pattern[p..].iter().all(|part| part == &star)
 }
 
-pub(crate) fn glob(root: &Path, rel: &str, pattern: &str) -> Result<Vec<String>> {
+#[cfg(test)]
+fn glob(root: &Path, rel: &str, pattern: &str) -> Result<Vec<String>> {
+    glob_cancellable(root, rel, pattern, &|| false)
+}
+
+pub(crate) fn glob_cancellable(root: &Path, rel: &str, pattern: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>> {
     if pattern.is_empty() || pattern.starts_with('/') || pattern.contains(['\\', ':'])
         || pattern.split('/').any(|part| part == "..") || sensitive(Path::new(pattern))
     {
@@ -481,7 +520,7 @@ pub(crate) fn glob(root: &Path, rel: &str, pattern: &str) -> Result<Vec<String>>
     check_agent_path(rel)?;
     let base = resolve(root, rel, false)?;
     let mut found = std::collections::BTreeSet::new();
-    visit_files(root, rel, |entry| {
+    visit_files(root, rel, cancelled, |entry| {
         let relative = relative_path(&base, &root.join(&entry.rel_path));
         let path = if parts.len() == 1 {
             vec![entry.name.as_str()]
@@ -520,7 +559,7 @@ pub(crate) fn grep(root: &Path, rel: &str, query: &str, case_sensitive: bool) ->
     }
     let needle = if case_sensitive { query.to_owned() } else { query.to_lowercase() };
     let mut hits = Vec::new();
-    visit_files(root, rel, |entry| {
+    visit_files(root, rel, &|| false, |entry| {
         if entry.size > FILE_LIMIT as u64 {
             return true;
         }
@@ -553,29 +592,37 @@ pub(crate) fn grep(root: &Path, rel: &str, query: &str, case_sensitive: bool) ->
 #[derive(Debug, Clone, Default)]
 pub struct GrepOptions {
     pub case_sensitive: bool,
-    pub regex: bool,
+    pub regex: Option<bool>,
     pub fixed_strings: bool,
     pub glob: Option<String>,
     pub context_lines: usize,
 }
 
-pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Result<Vec<SearchHit>> {
+#[cfg(test)]
+fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Result<Vec<SearchHit>> {
+    grep_cancellable(root, rel, query, options, &|| false)
+}
+
+pub(crate) fn grep_cancellable(
+    root: &Path, rel: &str, query: &str, options: &GrepOptions, cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SearchHit>> {
     if query.is_empty() { return Err(fail("Expected a non-empty search query")); }
     let context = options.context_lines.min(5);
-    let regex_mode = options.regex || !options.fixed_strings;
-    let pattern = if regex_mode && !options.fixed_strings {
-        RegexBuilder::new(query).case_insensitive(!options.case_sensitive).build().ok()
+    let pattern = if options.regex.unwrap_or(true) && !options.fixed_strings {
+        Some(RegexBuilder::new(query).case_insensitive(!options.case_sensitive).build()
+            .map_err(|e| Error::Other(format!("Invalid regular expression: {e}")))?)
     } else { None };
-    let needle = query.to_owned();
+    let needle = if options.case_sensitive { query.to_owned() } else { query.to_lowercase() };
     let mut hits = Vec::new();
-    visit_files(root, rel, |entry| {
+    visit_files(root, rel, cancelled, |entry| {
         if entry.size > FILE_LIMIT as u64 || options.glob.as_deref().is_some_and(|g| !wildcard(&g.chars().collect::<Vec<_>>(), &entry.rel_path.chars().collect::<Vec<_>>(), '*', |a,b| *a=='?' || a==b)) { return true; }
         let Ok(file) = read(root, &entry.rel_path) else { return true };
         let lines: Vec<_> = file.content.lines().collect();
         for (index, line) in lines.iter().enumerate() {
+            if index % 256 == 0 && cancelled() { return false; }
             let matched = if let Some(re) = &pattern {
                 re.is_match(line)
-            } else if options.case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle.to_lowercase()) };
+            } else if options.case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle) };
             if matched {
                 let start = index.saturating_sub(context);
                 let end = (index + context + 1).min(lines.len());
@@ -593,7 +640,7 @@ pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Re
 pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
     let q = query.trim().to_lowercase();
     let mut found = Vec::<(usize, String)>::new();
-    visit_files(root, "", |entry| {
+    visit_files(root, "", &|| false, |entry| {
         let path = entry.rel_path.to_lowercase();
         let name = entry.name.to_lowercase();
         if q.is_empty() || name.contains(&q) || path.contains(&q) {
@@ -604,13 +651,6 @@ pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String
     })?;
     found.sort_by(|a,b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(found.into_iter().take(limit.clamp(1, 50)).map(|(_, p)| p).collect())
-}
-
-pub fn is_directory(path: &str) -> Result<bool> {
-    let p = Path::new(path);
-    if !p.is_absolute() { return Ok(false); }
-    let Ok(meta) = fs::symlink_metadata(p) else { return Ok(false) };
-    Ok(meta.is_dir() && !linked(&meta))
 }
 
 fn blocked_ip(ip: IpAddr) -> bool {
@@ -629,18 +669,27 @@ static STYLE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<style[^>]
 static NOSCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<noscript[^>]*>.*?</noscript>").expect("static noscript regex"));
 static HTML_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("static html regex"));
 
+fn check_fetch_route(mode: NetworkMode, url: &reqwest::Url, snapshot: &crate::proxy::ProxySnapshot) -> Result<()> {
+    if mode == NetworkMode::Custom || (mode == NetworkMode::System && snapshot.proxy_for(url).is_some()) {
+        return Err(fail("Cannot fetch this URL through a proxy"));
+    }
+    Ok(())
+}
+
 pub async fn web_fetch(url: &str, network: &NetworkConfig) -> Result<String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("Only HTTP and HTTPS URLs are allowed")); }
+    check_fetch_route(network.mode, &parsed, &crate::proxy::current())?;
     let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
     let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
     if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
-    let mut builder = network.builder()?.redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15));
-    if network.mode == NetworkMode::Direct {
-        for addr in &addrs { builder = builder.resolve(&host, *addr); }
-    }
-    let client = builder.build().map_err(|e| fail(&e.to_string()))?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &addrs)
+        .timeout(Duration::from_secs(15))
+        .build().map_err(Error::from_reqwest)?;
     let response = client.get(parsed).send().await.map_err(|e| fail(&e.to_string()))?;
     if response.status().is_redirection() { return Err(fail("Redirects are not allowed")); }
     if !response.status().is_success() { return Err(fail(&format!("HTTP {}", response.status()))); }
@@ -664,49 +713,308 @@ pub async fn web_fetch(url: &str, network: &NetworkConfig) -> Result<String> {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct EditSpec { pub old_string: String, pub new_string: String, #[serde(default)] pub replace_all: bool }
 
-pub fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
+#[cfg(test)]
+fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
+    edit_ex_cancellable(root, rel, edits, &|| false)
+}
+
+pub(crate) fn edit_ex_cancellable(
+    root: &Path, rel: &str, edits: &[EditSpec], cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    const EDIT_LIMIT: usize = 4 * 1024 * 1024;
     check_agent_path(rel)?;
     if edits.is_empty() { return Err(fail("At least one edit is required")); }
     with_target_lock(root, rel, || {
-        let file = read_limited(root, rel, 4 * 1024 * 1024)?;
+        check_cancelled(cancelled)?;
+        let file = read_limited(root, rel, EDIT_LIMIT)?;
         if file.truncated { return Err(fail("Cannot safely edit a file larger than 4 MiB")); }
         let mut content = file.content;
         for edit in edits {
+            check_cancelled(cancelled)?;
             if edit.old_string.is_empty() { return Err(fail("old_string must not be empty")); }
-            let count = content.char_indices().filter(|(index, _)| content[*index..].starts_with(&edit.old_string)).count();
+            // replace() skips overlapping matches. A single edit must also
+            // reject ambiguous overlapping occurrences (e.g. aa in aaa).
+            let count = if edit.replace_all {
+                content.matches(&edit.old_string).count()
+            } else {
+                content.char_indices().filter(|(i, _)| content[*i..].starts_with(&edit.old_string)).take(2).count()
+            };
             if count == 0 {
                 let hint = content.lines().enumerate().find(|(_, line)| line.contains(edit.old_string.split_whitespace().next().unwrap_or(""))).map(|(i, line)| format!(" Closest line {}: {}", i + 1, line.chars().take(160).collect::<String>())).unwrap_or_default();
                 return Err(fail(&format!("old_string was not found.{hint}")));
             }
             if count > 1 && !edit.replace_all { return Err(fail("Multiple matches. Supply more context or set replace_all")); }
-            content = if edit.replace_all { content.replace(&edit.old_string, &edit.new_string) } else { content.replacen(&edit.old_string, &edit.new_string, 1) };
+            let size = count.checked_mul(edit.old_string.len())
+                .and_then(|removed| content.len().checked_sub(removed))
+                .and_then(|rest| rest.checked_add(count.checked_mul(edit.new_string.len())?));
+            if size.is_none_or(|n| n > EDIT_LIMIT) {
+                return Err(fail("Edited file exceeds 4 MiB"));
+            }
+            content = content.replace(&edit.old_string, &edit.new_string);
         }
-        if content.len() > 4 * 1024 * 1024 { return Err(fail("Edited file exceeds 4 MiB")); }
-        write_locked(root, rel, &content).map(|_| ())
+        write_locked(root, rel, &content, cancelled).map(|_| ())
     })
 }
 
-pub fn delete_file(root: &Path, rel: &str) -> Result<()> {
+pub fn delete_file(root: &Path, rel: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
     check_agent_path(rel)?;
     with_target_lock(root, rel, || {
+        check_cancelled(cancelled)?;
         let p = resolve(root, rel, false)?;
         let meta = fs::symlink_metadata(&p).map_err(|e| Error::io(&p, e))?;
         if linked(&meta) || !meta.is_file() { return Err(fail("Expected a regular file")); }
+        check_cancelled(cancelled)?;
         fs::remove_file(&p).map_err(|e| Error::io(&p, e))
     })
 }
 
-pub fn move_file(root: &Path, from: &str, to: &str) -> Result<()> {
+pub fn move_file(root: &Path, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
     check_agent_path(from)?; check_agent_path(to)?;
     with_two_target_locks(root, from, to, || {
+        check_cancelled(cancelled)?;
         let src = resolve(root, from, false)?;
         let dst = resolve(root, to, true)?;
         let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
         if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
-        if dst.exists() { return Err(fail("Destination already exists")); }
         if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?; }
-        fs::rename(src, dst).map_err(|e| Error::Other(e.to_string()))
+        check_cancelled(cancelled)?;
+        match move_exclusive(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copy_exclusive(&src, &dst, cancelled),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(fail("Destination already exists")),
+            Err(e) => Err(Error::io(&dst, e)),
+        }
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn move_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and live through the syscall.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(),
+            libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn move_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+fn move_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(src), wide(dst));
+    // SAFETY: both buffers are NUL terminated and live through the call.
+    // Zero flags disallow replacement and implicit cross-volume copies.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> std::io::Result<[u64; 3]> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: std::os::windows::io::RawHandle, class: i32, buffer: *mut u8, size: u32,
+        ) -> i32;
+    }
+    const FILE_ID_INFO: i32 = 18;
+    // FILE_ID_INFO contains an eight-byte volume serial and a 128-bit file ID.
+    let mut id = [0u64; 3];
+    // SAFETY: the handle stays open and the aligned buffer holds the entire result.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO,
+            id.as_mut_ptr().cast(), std::mem::size_of_val(&id) as u32)
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(id) }
+}
+
+fn matches_copy(file: &fs::File, before: &fs::Metadata, path: &Path) -> std::io::Result<bool> {
+    let open = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if !current.is_file() || linked(&current) || open.len() != before.len()
+        || open.modified()? != before.modified()? || current.len() != open.len()
+        || current.modified()? != open.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(open.dev() == current.dev() && open.ino() == current.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(file_id(file)? == file_id(&fs::File::open(path)?)?)
+    }
+}
+
+// A path can be replaced even after a successful stat. Claim it on the source
+// volume, then check what the rename actually took before unlinking anything.
+fn remove_copied_source(src: &Path, input: &fs::File, before: &fs::Metadata) -> Result<()> {
+    let held = src.with_file_name(format!(".cloudborne-move-{}.tmp", uuid::Uuid::new_v4()));
+    move_exclusive(src, &held).map_err(|e| Error::io(src, e))?;
+    let result = if matches_copy(input, before, &held).unwrap_or(false) {
+        fs::remove_file(&held).map_err(|e| Error::io(&held, e))
+    } else {
+        Err(fail("Move conflict: source changed during copy"))
+    };
+    if result.is_err() {
+        // Never overwrite another file that arrived at src during rollback.
+        move_exclusive(&held, src).map_err(|e| fail(&format!(
+            "Move conflict: could not restore source ({e}). File preserved at {}", held.display()
+        )))?;
+    }
+    result
+}
+
+fn hash_file(file: &mut fs::File) -> std::io::Result<([u8; 32], u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((digest, total))
+}
+
+fn copy_and_hash(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<([u8; 32], u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((digest, total))
+}
+
+fn same_file_identity(file: &fs::File, path: &Path) -> std::io::Result<bool> {
+    let open = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if !current.is_file() || linked(&current) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(open.dev() == current.dev() && open.ino() == current.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(file_id(file)? == file_id(&fs::File::open(path)?)?)
+    }
+}
+
+fn remove_owned_staged(staged: &Path, output: &fs::File) -> Result<()> {
+    let held = staged.with_file_name(format!(".cloudborne-rb-{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = move_exclusive(staged, &held) {
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(Error::io(staged, e)) };
+    }
+    if same_file_identity(output, &held).unwrap_or(false) {
+        fs::remove_file(&held).map_err(|e| Error::io(&held, e))
+    } else {
+        move_exclusive(&held, staged).map_err(|e| fail(&format!(
+            "Move cleanup conflict: could not restore replaced staged path ({e}). File preserved at {}", held.display()
+        )))
+    }
+}
+
+fn rollback_published_destination(dst: &Path, output: &fs::File, published: &fs::Metadata) -> Result<()> {
+    let held = dst.with_file_name(format!(".cloudborne-rb-{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = move_exclusive(dst, &held) {
+        return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(Error::io(dst, e)) };
+    }
+    if matches_copy(output, published, &held).unwrap_or(false) {
+        fs::remove_file(&held).map_err(|e| Error::io(&held, e))
+    } else {
+        // External file replaced dst after publication; restore it cleanly or report its preserved path.
+        move_exclusive(&held, dst).map_err(|e| fail(&format!(
+            "Move rollback conflict: could not restore destination ({e}). File preserved at {}", held.display()
+        )))
+    }
+}
+
+fn copy_exclusive(src: &Path, dst: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let mut source = fs::OpenOptions::new();
+    source.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut source, libc::O_NOFOLLOW);
+    let mut input = source.open(src).map_err(|e| Error::io(src, e))?;
+    let before = input.metadata().map_err(|e| Error::io(src, e))?;
+    if !before.is_file() { return Err(fail("Expected a regular file")); }
+    check_cancelled(cancelled)?;
+    // Copy, sync, hash-verify, and apply permissions into a private temp file on the destination volume,
+    // then publish atomically with move_exclusive so an external writer cannot corrupt dst or delete src (H06-R1).
+    let staged = dst.with_file_name(format!(".cloudborne-dst-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut output = options.open(&staged).map_err(|e| Error::io(&staged, e))?;
+    let mut published: Option<fs::Metadata> = None;
+    let result = (|| {
+        let (expected_hash, copied_bytes) = copy_and_hash(&mut input, &mut output).map_err(|e| Error::io(&staged, e))?;
+        output.sync_all().map_err(|e| Error::io(&staged, e))?;
+        check_cancelled(cancelled)?;
+        output.set_permissions(before.permissions()).map_err(|e| Error::io(&staged, e))?;
+        if copied_bytes != before.len() || !matches_copy(&input, &before, src).unwrap_or(false) {
+            return Err(fail("Move conflict: source changed during copy"));
+        }
+        let staged_meta = output.metadata().map_err(|e| Error::io(&staged, e))?;
+        let (verified_hash, verified_bytes) = hash_file(&mut output).map_err(|e| Error::io(&staged, e))?;
+        if verified_bytes != before.len()
+            || verified_hash != expected_hash
+            || !matches_copy(&output, &staged_meta, &staged).unwrap_or(false)
+        {
+            return Err(fail("Move conflict: destination changed during copy"));
+        }
+        move_exclusive(&staged, dst).map_err(|e| Error::io(dst, e))?;
+        published = Some(staged_meta);
+        remove_copied_source(src, &input, &before)
+    })();
+    if let Err(err) = result {
+        if let Some(meta) = &published {
+            if let Err(rb_err) = rollback_published_destination(dst, &output, meta) {
+                return Err(fail(&format!("{err}; {rb_err}")));
+            }
+        } else if let Err(rb_err) = remove_owned_staged(&staged, &output) {
+            return Err(fail(&format!("{err}; {rb_err}")));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Debug)]
@@ -717,90 +1025,164 @@ pub struct WorkbenchExecResult {
     pub duration_ms: u64,
 }
 
+#[derive(Default)]
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn decode(&mut self, chunk: &[u8]) -> String {
+        self.pending.extend_from_slice(chunk);
+        let mut text = String::new();
+        let mut rest = self.pending.as_slice();
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                }
+                Err(error) => {
+                    let (valid, tail) = rest.split_at(error.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).expect("valid prefix"));
+                    rest = tail;
+                    match error.error_len() {
+                        Some(len) => rest = &tail[len..],
+                        None if !chunk.is_empty() => break,
+                        None => rest = &[],
+                    }
+                    text.push('\u{fffd}');
+                }
+            }
+        }
+        self.pending.drain(..self.pending.len() - rest.len());
+        text
+    }
+}
+
+// Record the stream of each run so the workbench IPC can still return separate
+// stdout/stderr. Live events and the agent transcript use the exact read order.
+#[derive(Default)]
+struct StreamOutput {
+    text: String,
+    runs: Vec<(bool, usize)>,
+    full: bool,
+}
+
+impl StreamOutput {
+    fn append(&mut self, stderr: bool, mut chunk: String, emit: &mut impl FnMut(String)) {
+        if self.full { return; }
+        let remaining = STREAM_LIMIT.saturating_sub(self.text.len());
+        if chunk.len() > remaining {
+            chunk.truncate(chunk.floor_char_boundary(remaining));
+            chunk.push_str(TRUNCATED);
+            self.full = true;
+        }
+        self.record(stderr, chunk, emit);
+    }
+
+    fn record(&mut self, stderr: bool, chunk: String, emit: &mut impl FnMut(String)) {
+        if chunk.is_empty() { return; }
+        debug_assert!(self.text.len() + chunk.len() <= OUTPUT_LIMIT);
+        if self.runs.last().is_none_or(|&(prev, _)| prev != stderr) {
+            self.runs.push((stderr, self.text.len()));
+        }
+        self.text.push_str(&chunk);
+        emit(chunk);
+    }
+
+    fn split(self) -> (String, String) {
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        for (i, &(is_err, start)) in self.runs.iter().enumerate() {
+            let end = self.runs.get(i + 1).map_or(self.text.len(), |&(_, offset)| offset);
+            let dest = if is_err { &mut stderr } else { &mut stdout };
+            dest.push_str(&self.text[start..end]);
+        }
+        (stdout, stderr)
+    }
+}
+
+pub(crate) fn exec_directory(root: &Path, cwd: Option<&str>) -> Result<PathBuf> {
+    let root = project_root(root)?;
+    let dir = project_root(&resolve(&root, cwd.unwrap_or_default(), false)?)?;
+    if !dir.starts_with(&root) {
+        return Err(fail("Path outside project"));
+    }
+    Ok(dir)
+}
+
 pub async fn exec_streaming(
     root: &Path,
     command: &str,
     timeout_secs: Option<u64>,
     cwd: Option<&str>,
+    on_output: impl FnMut(String) + Send,
+) -> Result<WorkbenchExecResult> {
+    let dir = exec_directory(root, cwd)?;
+    exec_streaming_in_dir(&dir, command, timeout_secs, on_output).await
+}
+
+pub(crate) async fn exec_streaming_in_dir(
+    base: &Path,
+    command: &str,
+    timeout_secs: Option<u64>,
     mut on_output: impl FnMut(String) + Send,
 ) -> Result<WorkbenchExecResult> {
     let timeout = timeout_secs.unwrap_or(180).clamp(5, 600);
-    let base = cwd.map(|rel| resolve(root, rel, false)).transpose()?.unwrap_or_else(|| root.to_owned());
     let mut child = {
         #[cfg(windows)]
         let mut cmd = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::install::encoded(command)]); c };
         #[cfg(not(windows))]
         let mut cmd = { let mut c = Command::new("/bin/sh"); c.args(["-c", command]); c };
-        cmd.current_dir(&base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd.current_dir(base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)] cmd.process_group(0);
-        #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        #[cfg(windows)] cmd.creation_flags(0x08000000);
         apply_path(&mut cmd).await;
-        cmd.spawn().map_err(|e| Error::io(&base, e))?
+        if project_root(base)? != base {
+            return Err(fail("Execution directory changed"));
+        }
+        cmd.spawn().map_err(|e| Error::io(base, e))?
     };
     let start = Instant::now();
     let mut group = ProcessGroup(child.id());
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut out = String::new();
-    let mut err = String::new();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(bool, String)>();
-    let tx_out = tx.clone();
-    let collect = async move {
-        let mut reader = tokio::io::BufReader::new(stdout);
-        let mut buf = vec![0u8; 8192];
-        loop { let n = reader.read(&mut buf).await?; if n == 0 { break; } let chunk = String::from_utf8_lossy(&buf[..n]).into_owned(); let _ = tx_out.send((false, chunk)); }
-        Ok::<(), std::io::Error>(())
-    };
-    let collect_err = async move {
-        let mut reader = tokio::io::BufReader::new(stderr);
-        let mut buf = vec![0u8; 8192];
-        loop { let n = reader.read(&mut buf).await?; if n == 0 { break; } let chunk = String::from_utf8_lossy(&buf[..n]).into_owned(); let _ = tx.send((true, chunk)); }
-        Ok::<(), std::io::Error>(())
-    };
-    let wait = child.wait();
-    tokio::pin!(wait);
-    tokio::pin!(collect);
-    tokio::pin!(collect_err);
-    let mut exit_code = 0;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut output = StreamOutput::default();
     let result = tokio::time::timeout(Duration::from_secs(timeout), async {
-        let mut wait_done = false;
-        let mut out_done = false;
-        let mut err_done = false;
-        loop {
+        let (mut out_buf, mut err_buf) = ([0; 8192], [0; 8192]);
+        let (mut out_decoder, mut err_decoder) = (Utf8Decoder::default(), Utf8Decoder::default());
+        let (mut out_done, mut err_done) = (false, false);
+        while !out_done || !err_done {
             tokio::select! {
-                result = &mut wait, if !wait_done => { exit_code = result.map_err(|e| Error::io(&base, e))?.code().unwrap_or(-1); wait_done = true; }
-                result = &mut collect, if !out_done => { result.map_err(|e| Error::io(&base, e))?; out_done = true; }
-                result = &mut collect_err, if !err_done => { result.map_err(|e| Error::io(&base, e))?; err_done = true; }
-                Some((is_err, chunk)) = rx.recv() => {
-                    let target = if is_err { &mut err } else { &mut out };
-                    let remaining = OUTPUT_LIMIT.saturating_sub(target.len());
-                    if remaining > 0 {
-                        let end = chunk.floor_char_boundary(remaining.min(chunk.len()));
-                        target.push_str(&chunk[..end]);
-                        on_output(chunk[..end].to_owned());
-                    }
+                n = stdout.read(&mut out_buf), if !out_done => {
+                    let n = n?;
+                    out_done = n == 0;
+                    output.append(false, out_decoder.decode(&out_buf[..n]), &mut on_output);
                 }
-                else => break,
-            }
-            if wait_done && out_done && err_done {
-                while let Ok((is_err, chunk)) = rx.try_recv() {
-                    let target = if is_err { &mut err } else { &mut out };
-                    let remaining = OUTPUT_LIMIT.saturating_sub(target.len());
-                    if remaining > 0 {
-                        let end = chunk.floor_char_boundary(remaining.min(chunk.len()));
-                        target.push_str(&chunk[..end]);
-                        on_output(chunk[..end].to_owned());
-                    }
+                n = stderr.read(&mut err_buf), if !err_done => {
+                    let n = n?;
+                    err_done = n == 0;
+                    output.append(true, err_decoder.decode(&err_buf[..n]), &mut on_output);
                 }
-                break;
             }
         }
-        Ok::<(), Error>(())
+        child.wait().await
     }).await;
-    if result.is_err() { drop(group); return Err(fail("Command timed out")); }
-    result.map_err(|_| fail("Command timed out"))??;
-    group.0 = None;
-    Ok(WorkbenchExecResult { exit_code, stdout: out, stderr: err, duration_ms: start.elapsed().as_millis() as u64 })
+    let exit_code = match result {
+        Ok(status) => {
+            let status = status.map_err(|e| Error::io(base, e))?;
+            group.0 = None;
+            status.code().unwrap_or(-1)
+        }
+        Err(_) => {
+            drop(group);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            output.record(true, "\nCommand timed out".into(), &mut on_output);
+            -1
+        }
+    };
+    let (stdout, stderr) = output.split();
+    Ok(WorkbenchExecResult { exit_code, stdout, stderr, duration_ms: start.elapsed().as_millis() as u64 })
 }
 
 async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<String> {
@@ -927,47 +1309,476 @@ pub async fn exec(root: &Path, command: &str) -> Result<WorkbenchExecResult> {
     run(root, cmd, OUTPUT_LIMIT, 180).await
 }
 
-/// Conservative shell-free allowlist used for harmless workspace inspection.
-/// Anything that could compose commands or mutate state must use confirmation.
-pub fn is_safe_readonly_command(command: &str) -> bool {
-    if command.is_empty() || command.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '>' | '<' | '\n' | '\r')) { return false; }
-    let parts: Vec<&str> = command.split_whitespace().collect();
-    let Some(program) = parts.first().map(|s| s.rsplit('/').next().unwrap_or(s)) else { return false };
-    let allowed = ["pwd", "ls", "head", "tail", "cat", "rg", "grep", "wc", "find", "git", "which", "where"];
-    if !allowed.iter().any(|p| *p == program) { return false; }
-    if parts.iter().any(|p| matches!(*p, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fls")) { return false; }
-    if program == "find" && parts.iter().any(|p| p == &"-L" || (p.starts_with('-') && !matches!(*p, "-H" | "-P" | "-name" | "-iname" | "-path" | "-type" | "-maxdepth" | "-mindepth" | "-print"))) { return false; }
-    if program == "rg" && parts.iter().any(|p| p == &"--pre" || p.starts_with("--pre=" ) || p == &"--pre-glob" || p.starts_with("--pre-glob=")) { return false; }
-    if program == "git" {
-        let Some(sub) = parts.get(1).copied() else { return false };
-        if !matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "grep" | "blame" | "version") { return false; }
-        if parts.iter().any(|p| p == &"-o" || p.starts_with("--output") || p == &"-c" || p.starts_with("-c") || p == &"--config" || p.starts_with("--config") || p == &"--git-dir" || p.starts_with("--git-dir") || p == &"--work-tree" || p.starts_with("--work-tree") || p == &"--exec-path" || p.starts_with("--exec-path") || p == &"--upload-pack" || p.starts_with("--upload-pack") || p == &"--ext-diff" || p.starts_with("--ext-diff") || p == &"--textconv" || p.starts_with("--textconv") || matches!(*p, "-D" | "-M" | "-C" | "-d" | "--delete" | "--move" | "-f" | "--force" | "--create")) { return false; }
-        if sub == "branch" {
-            let args = &parts[2..];
-            if args.iter().any(|p| !matches!(*p, "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list" | "--show-current" | "--no-color")) { return false; }
-        }
-    }
-    let path_program = matches!(program, "cat" | "head" | "tail" | "ls" | "rg" | "grep" | "wc" | "find");
-    if path_program && parts.iter().skip(1).any(|arg| {
-        let path = Path::new(arg);
-        arg.contains("..") || path.is_absolute() || sensitive(path)
-    }) {
-        return false;
-    }
-    true
-}
-
 #[cfg(test)]
 mod readonly_tests {
-    use super::is_safe_readonly_command;
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
     #[test]
-    fn readonly_classifier_rejects_shell_composition_and_mutating_flags() {
-        for command in ["git status", "git diff --stat", "rg TODO", "find . -name '*.rs' -print", "pwd"] {
-            assert!(is_safe_readonly_command(command), "{command}");
+    fn ignore_rules_respect_byte_rule_and_link_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, ".gitignore", &format!("first\n#{}\ntoo-late\n", "x".repeat(65536))).unwrap();
+        let rules = load_gitignore(&root);
+        assert!(ignored_by_gitignore(&rules, "first"));
+        assert!(!ignored_by_gitignore(&rules, "too-late"));
+        write(&root, ".gitignore", &format!("{}extra\n", "rule\n".repeat(256))).unwrap();
+        let rules = load_gitignore(&root);
+        assert_eq!(rules.0.len(), 256);
+        assert!(!ignored_by_gitignore(&rules, "extra"));
+        #[cfg(unix)]
+        {
+            let sub = root.join("nested");
+            fs::create_dir(&sub).unwrap();
+            std::os::unix::fs::symlink(root.join(".gitignore"), sub.join(".gitignore")).unwrap();
+            assert!(load_gitignore(&sub).0.is_empty());
         }
-        for command in ["git status; rm -rf .", "git -c core.hooksPath=x status", "find . -exec cat {} ;", "echo $HOME", "cat x > y", "git branch -D main", "unknown --version"] {
-            assert!(!is_safe_readonly_command(command), "{command}");
+    }
+
+    #[test]
+    fn cancellation_reaches_traversal_and_long_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "long.txt", &"x".repeat(50000)).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        };
+        assert!(read_lines_cancellable(&root, "long.txt", None, None, &cancelled).is_err());
+        checks.set(0);
+        assert!(glob_cancellable(&root, "", "*", &cancelled).is_err());
+        assert!(grep_cancellable(&root, "", "x", &GrepOptions::default(), &|| true).is_err());
+    }
+
+    #[test]
+    fn explicit_false_means_literal_and_invalid_regex_never_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "demo.txt", "a.b\naxb\n[\n").unwrap();
+        let mut opt = GrepOptions::default();
+        assert_eq!(grep_ex(&root, "", "a.b", &opt).unwrap().len(), 2);
+        assert!(grep_ex(&root, "", "[", &opt).is_err());
+        opt.regex = Some(true);
+        assert!(grep_ex(&root, "", "[", &opt).is_err());
+        opt.regex = Some(false);
+        assert_eq!(grep_ex(&root, "", "a.b", &opt).unwrap().len(), 1);
+        assert_eq!(grep_ex(&root, "", "[", &opt).unwrap()[0].line, 3);
+        opt.regex = None;
+        opt.fixed_strings = true;
+        assert_eq!(grep_ex(&root, "", "[", &opt).unwrap()[0].line, 3);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_effective_proxy_but_respects_bypass_and_scheme() {
+        let snapshot = crate::proxy::ProxySnapshot {
+            https: Some("http://proxy.invalid".into()), bypass: vec!["bypass.test".into()], ..Default::default()
+        };
+        let url = reqwest::Url::parse("https://example.test/").unwrap();
+        assert!(check_fetch_route(NetworkMode::System, &url, &snapshot).is_err());
+        assert!(check_fetch_route(NetworkMode::Direct, &url, &snapshot).is_ok());
+        for direct in ["https://bypass.test/", "http://example.test/"] {
+            let url = reqwest::Url::parse(direct).unwrap();
+            assert!(check_fetch_route(NetworkMode::System, &url, &snapshot).is_ok());
         }
+        let config = NetworkConfig { mode: NetworkMode::Custom, proxy_url: None };
+        assert!(web_fetch(url.as_str(), &config).await.unwrap_err().to_string().contains("proxy"));
+        let direct = NetworkConfig { mode: NetworkMode::Direct, proxy_url: None };
+        assert!(web_fetch("http://[::1]/", &direct).await.unwrap_err().to_string().contains("private"));
+    }
+
+    #[test]
+    fn streaming_decodes_split_characters_and_bounds_combined_streams() {
+        let mut decoder = Utf8Decoder::default();
+        let text = "A字🚀B";
+        let decoded: String = text.as_bytes().chunks(1).map(|part| decoder.decode(part)).collect();
+        assert_eq!(decoded, text);
+        assert_eq!(decoder.decode(&[0xff, b'X', 0xf0]), "�X");
+        assert_eq!(decoder.decode(&[]), "�");
+        let mut output = StreamOutput::default();
+        let mut streamed = String::new();
+        let mut append = |s: String| streamed.push_str(&s);
+        output.append(true, "a".repeat(STREAM_LIMIT - 4), &mut append);
+        output.append(false, "字🚀".into(), &mut append);
+        output.append(true, "z".into(), &mut append);
+        assert_eq!(output.text.len(), STREAM_LIMIT - 1 + TRUNCATED.len());
+        assert!(output.text.ends_with("字\n[truncated]"));
+        output.record(true, "\nCommand timed out".into(), &mut append);
+        assert!(streamed.len() <= OUTPUT_LIMIT && streamed.ends_with("字\n[truncated]\nCommand timed out"));
+        assert_eq!(streamed.matches(TRUNCATED).count(), 1);
+        assert_eq!(streamed, output.text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_truncation_matches_the_actual_command_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut live = String::new();
+        let result = exec_streaming(tmp.path(), "printf '%150000s' x", Some(10), None,
+            |s| live.push_str(&s)).await.unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(live, result.stdout);
+        assert!(live.len() <= OUTPUT_LIMIT && live.ends_with(TRUNCATED));
+        assert_eq!(live.matches(TRUNCATED).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_timeout_keeps_partial_output_in_arrival_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut live = String::new();
+        let result = exec_streaming(tmp.path(), "printf 'one'; sleep 0.1; printf 'two' >&2; sleep 0.1; printf 'three'; sleep 10",
+            Some(5), None, |s| live.push_str(&s)).await.unwrap();
+        assert_eq!(result.exit_code, -1);
+        assert_eq!(live, "onetwothree\nCommand timed out");
+        assert_eq!(result.stdout, "onethree");
+        assert!(result.stderr.starts_with("two"));
+    }
+
+    #[test]
+    fn grep_ex_supports_case_insensitive_regex_gitignore_and_search_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, ".gitignore", "ignored_dir/\n*.log\n").unwrap();
+        write(&root, "src/auth.rs", "line1\nfn authProvider() {}\nline3\n").unwrap();
+        write(&root, "ignored_dir/skip.rs", "fn authProvider() {}\n").unwrap();
+        write(&root, "debug.log", "authProvider\n").unwrap();
+
+        let hits = grep_ex(&root, "", "Auth.*Provider", &GrepOptions {
+            case_sensitive: false, regex: Some(true), fixed_strings: false, glob: Some("src/*.rs".into()), context_lines: 1,
+        }).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[1].path, "src/auth.rs");
+        assert_eq!(hits[1].line, 2);
+
+        // search_files handles both empty and non-empty queries, excluding .gitignore entries
+        let all = search_files(&root, "", 20).unwrap();
+        assert!(all.contains(&"src/auth.rs".to_string()));
+        assert!(!all.iter().any(|p| p.contains("ignored_dir") || p.ends_with(".log")));
+        let ranked = search_files(&root, "auth", 10).unwrap();
+        assert_eq!(ranked[0], "src/auth.rs");
+    }
+
+    #[test]
+    fn mutations_recheck_stop_under_lock_and_before_atomic_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "sample", "original").unwrap();
+        let (_, lock) = target_lock(&root, "sample", true).unwrap();
+        let stopped = || lock.try_lock().is_err();
+        let edits = [EditSpec { old_string: "original".into(), new_string: "late".into(), replace_all: false }];
+        assert!(write_with_kind(&root, "sample", "late", &stopped).is_err());
+        assert!(edit_ex_cancellable(&root, "sample", &edits, &stopped).is_err());
+        assert!(delete_file(&root, "sample", &stopped).is_err());
+        assert!(move_file(&root, "sample", "new-dir/moved", &stopped).is_err());
+        assert!(!root.join("new-dir").exists());
+
+        let temp_written = || fs::read_dir(&root).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(write_with_kind(&root, "sample", "late", &temp_written).is_err());
+        assert!(!temp_written());
+        assert!(edit_ex_cancellable(&root, "sample", &edits, &temp_written).is_err());
+        assert!(!temp_written());
+        assert_eq!(fs::read_to_string(root.join("sample")).unwrap(), "original");
+    }
+
+    #[test]
+    fn edit_checks_intermediate_byte_size_before_the_next_hunk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let original = "a".repeat(4096);
+        write(&root, "sample", &original).unwrap();
+        let block = "字".repeat(342);
+        let err = edit_ex(&root, "sample", &[
+            EditSpec { old_string: "a".into(), new_string: block.clone(), replace_all: true },
+            EditSpec { old_string: block, new_string: "b".into(), replace_all: true },
+        ]).unwrap_err();
+        assert!(err.to_string().contains("4 MiB"));
+        assert_eq!(fs::read_to_string(root.join("sample")).unwrap(), original);
+        edit(&root, "sample", "aa", &"b".repeat(2048), true).unwrap();
+        assert_eq!(root.join("sample").metadata().unwrap().len(), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn exclusive_rename_preserves_existing_target_and_moves_the_original_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        fs::write(&src, "original").unwrap();
+        fs::write(&dst, "occupied").unwrap();
+        let input = fs::File::open(&src).unwrap();
+        let before = input.metadata().unwrap();
+        assert_eq!(move_exclusive(&src, &dst).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"occupied");
+        assert_eq!(fs::read(&src).unwrap(), b"original");
+        let moved = tmp.path().join("moved");
+        move_exclusive(&src, &moved).unwrap();
+        assert!(!src.exists());
+        assert!(matches_copy(&input, &before, &moved).unwrap());
+
+        // Exercise the primitive directly. A directory cannot be hard-linked,
+        // and a plain rename would replace an existing empty directory on Unix.
+        #[cfg(unix)]
+        {
+            let first = tmp.path().join("first-dir");
+            let second = tmp.path().join("second-dir");
+            fs::create_dir(&first).unwrap();
+            fs::create_dir(&second).unwrap();
+            assert!(move_exclusive(&first, &second).is_err());
+            assert!(first.is_dir() && second.is_dir());
+            move_exclusive(&first, &tmp.path().join("moved-dir")).unwrap();
+        }
+    }
+
+    #[test]
+    fn cross_device_copy_rejects_replacement_even_with_identical_length_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        let replacement = tmp.path().join("replacement");
+        fs::write(&src, "old").unwrap();
+        fs::write(&replacement, "new").unwrap();
+        let time = src.metadata().unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&replacement).unwrap().set_modified(time).unwrap();
+        assert_eq!(replacement.metadata().unwrap().modified().unwrap(), time);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                assert!(!dst.exists());
+                fs::rename(&replacement, &src).unwrap();
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("source changed"));
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cross_device_copy_rejects_a_symlink_back_to_the_open_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        let saved = tmp.path().join("saved");
+        fs::write(&src, "original").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                assert!(!dst.exists());
+                fs::rename(&src, &saved).unwrap();
+                std::os::unix::fs::symlink(&saved, &src).unwrap();
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("source changed"));
+        assert_eq!(fs::read_link(&src).unwrap(), saved);
+        assert_eq!(fs::read(&src).unwrap(), b"original");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn cross_device_copy_restores_a_replacement_after_the_first_identity_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::write(&src, "old").unwrap();
+        let input = fs::File::open(&src).unwrap();
+        let before = input.metadata().unwrap();
+        assert!(matches_copy(&input, &before, &src).unwrap());
+        let replacement = tmp.path().join("replacement");
+        fs::write(&replacement, "new").unwrap();
+        fs::rename(&replacement, &src).unwrap();
+        let err = remove_copied_source(&src, &input, &before).unwrap_err();
+        assert!(err.to_string().contains("source changed"));
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cross_device_copy_rejects_in_place_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        fs::write(&src, "old").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                fs::write(&src, "new").unwrap();
+                fs::File::options().write(true).open(&src).unwrap()
+                    .set_modified(std::time::UNIX_EPOCH).unwrap();
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("source changed"));
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn cross_device_copy_does_not_overwrite_dst_created_mid_copy_and_preserves_rollback_on_external_dst_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        fs::write(&src, "from source").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                // External process creates dst after copy completes, before atomic publish
+                fs::write(&dst, "external dst").unwrap();
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("target"));
+        assert_eq!(fs::read(&src).unwrap(), b"from source");
+        assert_eq!(fs::read(&dst).unwrap(), b"external dst");
+        // No leaked staged temp files
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+
+        // Verify rollback_published_destination never deletes a destination modified externally after publish
+        let dst2 = tmp.path().join("target2");
+        fs::write(&dst2, "initial").unwrap();
+        let handle = fs::File::open(&dst2).unwrap();
+        let before = handle.metadata().unwrap();
+        fs::write(&dst2, "modified externally").unwrap();
+        rollback_published_destination(&dst2, &handle, &before).unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"modified externally");
+    }
+
+    #[test]
+    fn cross_device_copy_rejects_in_place_staged_tampering_even_with_same_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        fs::write(&src, "good").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let staged = fs::read_dir(tmp.path()).unwrap().flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(".cloudborne-dst-"))
+                    .expect("staged temp file")
+                    .path();
+                // Same-length in-place overwrite of staged temp file must fail SHA-256 verification!
+                fs::write(&staged, "evil").unwrap();
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("destination changed"));
+        assert_eq!(fs::read(&src).unwrap(), b"good");
+        assert!(!dst.exists());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cross_device_copy_preserves_external_file_that_replaces_staged_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("target");
+        let displaced = tmp.path().join("displaced");
+        let external = tmp.path().join("external");
+        fs::write(&src, "good").unwrap();
+        fs::write(&external, "keep external").unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let replaced_path = std::sync::Mutex::new(None::<PathBuf>);
+        let err = copy_exclusive(&src, &dst, &|| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let staged = fs::read_dir(tmp.path()).unwrap().flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(".cloudborne-dst-"))
+                    .expect("staged temp file")
+                    .path();
+                fs::rename(&staged, &displaced).unwrap();
+                fs::rename(&external, &staged).unwrap();
+                *replaced_path.lock().unwrap() = Some(staged);
+            }
+            false
+        }).unwrap_err();
+        assert!(err.to_string().contains("destination changed"));
+        assert_eq!(fs::read(&src).unwrap(), b"good");
+        assert!(!dst.exists());
+        // Cleanup MUST NOT delete the external file that replaced the staged path!
+        let staged = replaced_path.into_inner().unwrap().unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"keep external");
+    }
+
+    #[test]
+    fn move_cannot_replace_a_destination_created_after_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("source");
+        let dst = root.join("nested/target");
+        fs::write(&src, "source data").unwrap();
+        let race = || {
+            if dst.parent().unwrap().exists() && !dst.exists() {
+                fs::write(&dst, "other data").unwrap();
+            }
+            false
+        };
+        assert!(move_file(&root, "source", "nested/target", &race).is_err());
+        assert!(copy_exclusive(&src, &dst, &|| false).is_err());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "other data");
+        assert_eq!(fs::read_to_string(&src).unwrap(), "source data");
+        let copy = root.join("copy");
+        let cancel_calls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(copy_exclusive(&src, &copy, &|| cancel_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1).is_err());
+        assert!(!copy.exists());
+        assert!(src.exists());
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".cloudborne-dst-")));
+        copy_exclusive(&src, &copy, &|| false).unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "source data");
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn edit_ex_applies_multi_hunks_atomically_and_reports_closest_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "demo.rs", "alpha\nbeta\ngamma\n").unwrap();
+        // Atomic rollback if hunk 2 fails
+        let err = edit_ex(&root, "demo.rs", &[
+            EditSpec { old_string: "alpha".into(), new_string: "ALPHA".into(), replace_all: false },
+            EditSpec { old_string: "beta missing".into(), new_string: "X".into(), replace_all: false },
+        ]).unwrap_err();
+        assert!(err.to_string().contains("Closest line 2"));
+        assert_eq!(read(&root, "demo.rs").unwrap().content, "alpha\nbeta\ngamma\n");
+        // Succeeds when all hunks match
+        edit_ex(&root, "demo.rs", &[
+            EditSpec { old_string: "alpha".into(), new_string: "ALPHA".into(), replace_all: false },
+            EditSpec { old_string: "gamma".into(), new_string: "GAMMA".into(), replace_all: false },
+        ]).unwrap();
+        assert_eq!(read(&root, "demo.rs").unwrap().content, "ALPHA\nbeta\nGAMMA\n");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_blocks_ssrf_and_exec_streaming_collects_without_panic() {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fd00::1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        ] {
+            assert!(blocked_ip(ip), "{ip}");
+        }
+        assert!(!blocked_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(web_fetch("file:///etc/passwd", &NetworkConfig::default()).await.is_err());
+        assert!(web_fetch("http://127.0.0.1:80/", &NetworkConfig::default()).await.is_err());
+
+        // HTML stripping regexes never panic
+        let no_script = SCRIPT_RE.replace_all("<script>bad()</script><p>Hello</p>", "");
+        let cleaned = HTML_RE.replace_all(&no_script, " ");
+        assert_eq!(cleaned.trim(), "Hello");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut streamed = String::new();
+        let res = exec_streaming(&root, "echo hi-out && echo hi-err >&2", Some(10), None, |chunk| {
+            streamed.push_str(&chunk);
+        }).await.unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("hi-out"));
+        assert!(res.stderr.contains("hi-err"));
+        assert!(streamed.contains("hi-out") && streamed.contains("hi-err"));
     }
 }
 
@@ -1058,6 +1869,9 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
     }
     for entry in raw.split_terminator('\0') {
         let Some(name) = entry.get(3..) else { continue };
+        if sensitive(Path::new(name)) {
+            continue;
+        }
         let full = top.join(name);
         let Ok(rel) = full.strip_prefix(root) else {
             continue;
@@ -1388,8 +2202,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let h = tmp.path().canonicalize().unwrap();
         write(&h, "src/a.txt", "你好").unwrap();
-        assert_eq!(write_with_kind(&h, "src/b.txt", "start").unwrap(), "add");
-        assert_eq!(write_with_kind(&h, "src/b.txt", "new").unwrap(), "update");
+        assert_eq!(write_with_kind(&h, "src/b.txt", "start", &|| false).unwrap(), "add");
+        assert_eq!(write_with_kind(&h, "src/b.txt", "new", &|| false).unwrap(), "update");
         assert!(list(&h, "").unwrap()[0].is_dir);
         assert_eq!(read(&h, "src/a.txt").unwrap().content, "你好");
         let native = Path::new("src").join("a.txt");
@@ -1409,6 +2223,29 @@ mod tests {
         let file = read(&h, "large").unwrap();
         assert!(file.truncated && file.content.len() <= FILE_LIMIT);
     }
+    #[tokio::test]
+    async fn sensitive_tracked_and_untracked_changes_never_reach_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path().canonicalize().unwrap();
+        checked(git(&h, &["init", "-b", "main"]).await.unwrap()).unwrap();
+        let private = h.join(".cloudborne-desktop");
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("tracked.txt"), "before").unwrap();
+        checked(git(&h, &["add", "."]).await.unwrap()).unwrap();
+        checked(git(&h, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "initial"]).await.unwrap()).unwrap();
+        fs::write(private.join("tracked.txt"), "hidden change").unwrap();
+        fs::write(private.join("untracked.txt"), "hidden addition").unwrap();
+        let dirty = status(&h).await.unwrap();
+        assert!(!dirty.clean);
+        assert!(dirty.files.is_empty() && dirty.summary_diff.is_empty());
+        write(&h, "public.txt", "visible").unwrap();
+        let mixed = status(&h).await.unwrap();
+        assert_eq!(mixed.files.len(), 1);
+        assert!(mixed.summary_diff.contains("visible"));
+        assert!(!mixed.summary_diff.contains("hidden") && !mixed.summary_diff.contains(".cloudborne-desktop"));
+    }
+
     #[tokio::test]
     async fn staged_and_untracked_diff_and_clean_worktree_removal() {
         let tmp = tempfile::tempdir().unwrap();

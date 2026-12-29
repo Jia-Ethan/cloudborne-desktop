@@ -630,7 +630,7 @@ mod tests {
             harness: None, workdir: None, use_worktree: None, clarify: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
-            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None })
+            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None })
         };
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
 
@@ -727,7 +727,7 @@ mod tests {
             lang: "zh-CN".into(),
             harness: None, workdir: None, use_worktree: None, clarify: None,
         };
-        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], items: vec![], status: "running".into(), failure: None });
+        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel::<Answer>();
         let seen = events.clone();

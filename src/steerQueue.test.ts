@@ -389,4 +389,19 @@ describe('turn ownership and terminal ordering', () => {
     ctl.beginCancel(scope, session, 'bg-q');
     expect(ctl.hasAnyActiveWork()).toBe(false);
   });
+
+  it('H8: updateSessionWorkdir syncs activeRoute and all queued follow-ups to the new workspace', () => {
+    const { ctl, run } = start();
+    ctl.enqueuePending(scope, session, pending('q1'));
+    ctl.resolveSteerIpc(scope, session, 'q1', false);
+
+    ctl.updateSessionWorkdir(scope, session, '/repo/b');
+    expect(ctl.getActiveRoute(scope, session)?.workdir).toBe('/repo/b');
+
+    const settled = ctl.settleTurn(scope, session, run, 'done', 0);
+    expect(settled).toMatchObject({
+      kind: 'auto_send',
+      next: { id: 'q1', routing: { workdir: '/repo/b' } },
+    });
+  });
 });

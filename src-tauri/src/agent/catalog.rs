@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::{BTreeMap, HashMap}, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap}, sync::{Arc, LazyLock, Mutex}, time::{Duration, Instant}};
 
 pub const AGENT_KEY_NAME: &str = "Cloudborne Desktop · Agent";
 
@@ -34,10 +34,43 @@ pub struct Catalog {
     keys: HashMap<Option<i64>, ApiKey>,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<(String, i64, String), (Instant, Catalog)>>> = OnceLock::new();
+#[derive(Default)]
+struct AccountCache {
+    // A load holds its epoch alive until publication, including across a global clear.
+    epoch: Arc<()>,
+    entries: HashMap<String, (Instant, Catalog)>,
+}
+
+type Account = (String, i64);
+static CACHE: LazyLock<Mutex<HashMap<Account, AccountCache>>> = LazyLock::new(Default::default);
 
 pub fn invalidate() {
-    if let Some(cache) = CACHE.get() { cache.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+pub fn invalidate_for(origin: &str, uid: i64) {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(origin.to_owned(), uid));
+}
+
+pub fn invalidate_entry(origin: &str, uid: i64, harness: &str) {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(account) = cache.get_mut(&(origin.to_owned(), uid)) {
+        account.epoch = Arc::new(());
+        account.entries.remove(harness);
+    }
+}
+
+impl AccountCache {
+    fn cached(&self, harness: &str) -> Option<Catalog> {
+        self.entries.get(harness).filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+            .map(|(_, catalog)| catalog.clone())
+    }
+
+    fn publish(&mut self, epoch: &Arc<()>, harness: &str, result: &Catalog) {
+        if Arc::ptr_eq(epoch, &self.epoch) {
+            self.entries.insert(harness.to_owned(), (Instant::now(), result.clone()));
+        }
+    }
 }
 
 pub struct AgentCandidate {
@@ -341,7 +374,7 @@ impl Catalog {
             Some(key) => (key.clone(), false),
             None => (create(s, uid, item.group_id.ok_or_else(super::not_available)?).await?, true),
         };
-        if created { invalidate(); }
+        if created { invalidate_for(s.client.origin(), uid); }
         Ok((key, item.clone()))
     }
 }
@@ -356,11 +389,24 @@ async fn create(s: &StationSession, uid: i64, id: i64) -> Result<ApiKey> {
 
 pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog> {
     super::harness(harness)?;
-    let key = (s.client.origin().to_owned(), uid, harness.to_owned());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((at, catalog)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
-        if at.elapsed() < Duration::from_secs(60) { return Ok(catalog); }
+    let key = (s.client.origin().to_owned(), uid);
+    let epoch = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let account = cache.entry(key.clone()).or_default();
+        if let Some(catalog) = account.cached(harness) {
+            return Ok(catalog);
+        }
+        account.epoch.clone()
+    };
+    let result = discover(s, uid, harness).await?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(account) = cache.get_mut(&key) {
+        account.publish(&epoch, harness, &result);
     }
+    Ok(result)
+}
+
+async fn discover(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog> {
     let c = &s.client;
     let rows = s
         .authed_as(uid, |a| async move { c.keys_full(&a).await })
@@ -392,9 +438,7 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
             match c.probe_models(&k.key, harness == "antigravity").await {
                 Ok(ids) => {
                     if result.add(harness, None, "", ids, Some(k)) {
-                        let result = result.finish();
-                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (Instant::now(), result.clone()));
-                        return Ok(result);
+                        return Ok(result.finish());
                     }
                 }
                 Err(e) => failure = Some(e),
@@ -428,9 +472,7 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
     if result.all_items.is_empty() {
         return Err(failure.unwrap_or_else(super::not_available));
     }
-    let result = result.finish();
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), result.clone()));
-    Ok(result)
+    Ok(result.finish())
 }
 
 #[cfg(test)]
@@ -678,6 +720,72 @@ mod tests {
         assert_eq!(c.models.models, ["deepseek-chat", "gpt-5.4"]);
         assert_eq!(c.select(&s, 3, "gpt-5.4").await.unwrap().0.id, 1);
         assert_eq!(c.select(&s, 3, "").await.unwrap().0.id, 2);
+        assert_eq!(seen.await.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn stale_load_cannot_overwrite_a_refreshed_or_recreated_account() {
+        let mut account = AccountCache::default();
+        let old = account.epoch.clone();
+        let fresh = Catalog { models: agent_model_list(vec!["gpt-5.4".into()]), ..Default::default() };
+        for mut next in [AccountCache::default(), {
+            account.epoch = Arc::new(());
+            account
+        }] {
+            next.publish(&next.epoch.clone(), "builtin", &fresh);
+            next.publish(&old, "builtin", &Catalog::default());
+            assert_eq!(next.cached("builtin").unwrap().models.models, fresh.models.models);
+            next.publish(&old, "codex", &fresh);
+            assert!(next.cached("codex").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_while_probe_is_in_flight_prevents_stale_publication() {
+        use crate::api::test_relay::serve_with;
+        let rows = ok(json!({"items":[{"id":7,"is_omni":true,"status":"active","group_id":null,"name":"omni","key":"dummy"}]}));
+        let mut requests = 0;
+        let (origin, seen) = serve_with(vec![
+            rows.clone(), ("200 OK", json!({"data":[{"id":"gpt-5.4"}]}).to_string()),
+            rows, ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
+        ], move |req| {
+            requests += 1;
+            if requests == 2 {
+                let host = req.lines().find_map(|line| line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim())).unwrap();
+                invalidate_entry(&format!("http://{host}"), 98, "builtin");
+            }
+        }).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path(), &origin);
+        sign_in(&s, 98).await;
+        assert_eq!(load(&s, 98, "builtin").await.unwrap().models.models, ["gpt-5.4"]);
+        assert_eq!(load(&s, 98, "builtin").await.unwrap().models.models, ["gpt-6.2-sol"]);
+        assert_eq!(load(&s, 98, "builtin").await.unwrap().models.models, ["gpt-6.2-sol"]);
+        assert!(seen.await.unwrap().iter().all(|req| req.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn cache_reuses_fresh_catalog_and_invalidates_on_explicit_clear() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"items":[{"id":7,"is_omni":true,"status":"active","group_id":null,"name":"omni","key":"dummy"}]})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string()),
+            ok(json!({"items":[{"id":7,"is_omni":true,"status":"active","group_id":null,"name":"omni","key":"dummy"}]})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
+        ]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path(), &origin);
+        sign_in(&s, 99).await;
+        let first = load(&s, 99, "builtin").await.unwrap();
+        invalidate_for(&origin, 101);
+        invalidate_for("another-origin", 99);
+        invalidate_entry(&origin, 99, "codex");
+        let cached = load(&s, 99, "builtin").await.unwrap();
+        assert_eq!(first.models.models, ["gpt-6.3-astra"]);
+        assert_eq!(cached.models.models, ["gpt-6.3-astra"]);
+        invalidate_entry(&origin, 99, "builtin");
+        let refreshed = load(&s, 99, "builtin").await.unwrap();
+        assert_eq!(refreshed.models.models, ["gpt-6.2-sol"]);
         assert_eq!(seen.await.unwrap().len(), 4);
     }
 }

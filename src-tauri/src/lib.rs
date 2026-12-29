@@ -160,7 +160,6 @@ pub fn run() {
             commands::workbench_exec,
             commands::workbench_exec_streaming,
             commands::workbench_search_files,
-            commands::workbench_is_directory,
             commands::agent_harnesses,
             commands::agent_models,
             commands::agent_sessions,

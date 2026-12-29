@@ -5,7 +5,7 @@ use base64::Engine;
 use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::LazyLock, time::Duration};
 use tauri::ipc::Channel;
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,13 +117,34 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
 fn invalid() -> Error {
     Error::Api("Invalid or incomplete relay stream".into())
 }
-fn stream_failure(v: &Value) -> Error {
-    let detail = v["response"]["error"]["message"].as_str()
+fn stream_failure(v: &Value, api_key: &str) -> Error {
+    let mut detail = v["response"]["error"]["message"]
+        .as_str()
         .or_else(|| v["response"]["incomplete_details"]["reason"].as_str())
         .or_else(|| v["error"]["message"].as_str())
         .or_else(|| v["incomplete_details"]["reason"].as_str())
-        .map(|s| scrub(s)).filter(|s| !s.is_empty());
-    detail.map_or_else(invalid, |s| Error::Api(format!("Relay stream error: {s}")))
+        .map(scrub)
+        .filter(|s| !s.is_empty());
+    if detail.is_none() {
+        let stop = v["choices"][0]["finish_reason"]
+            .as_str()
+            .or_else(|| v["delta"]["stop_reason"].as_str())
+            .unwrap_or("");
+        if stop == "length" || stop == "max_tokens" {
+            detail = Some("Model output reached max_tokens limit".into());
+        } else if stop == "content_filter" {
+            detail = Some("Model output was stopped by content_filter".into());
+        }
+    }
+    match detail {
+        Some(mut text) => {
+            if !api_key.is_empty() {
+                text = text.replace(api_key, "[redacted]");
+            }
+            Error::Api(format!("Relay stream error: {text}"))
+        }
+        None => invalid(),
+    }
 }
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
@@ -134,7 +155,7 @@ fn effort(opts: &SendOptions) -> &'static str {
 }
 
 fn claude_version(model: &str) -> Option<(u32, u32)> {
-    let nums: Vec<u32> = model.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    let nums: Vec<u32> = model.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty() && s.len() < 4).filter_map(|s| s.parse().ok()).collect();
     Some((*nums.first()?, *nums.get(1).unwrap_or(&0)))
 }
 
@@ -192,7 +213,10 @@ fn previous_reply(turn: &store::Turn) -> String {
                     let question = item["questions"].as_array().into_iter().flatten()
                         .find(|q| q["id"] == id.as_str());
                     if question.is_some_and(|q| q["isSecret"] == true || q["is_secret"] == true
-                        || (id == "run" && matches!(s(&q["header"]), "Terminal" | "终端命令"))) {
+                        || matches!((id.as_str(), s(&q["header"])),
+                            ("run", "Terminal" | "终端命令")
+                            | ("workspace", "Workspace" | "工作区")
+                            | ("delete", "Delete file" | "删除文件"))) {
                         continue;
                     }
                     let label = question.and_then(|q| q["question"].as_str()).unwrap_or(id);
@@ -210,7 +234,7 @@ fn previous_reply(turn: &store::Turn) -> String {
                     }
                 }
             }
-            "explore" => {
+            "explore" if item["status"] != "failed" => {
                 let kind = s(&item["kind"]);
                 let target = s(&item["target"]);
                 if !target.is_empty() { parts.push(format!("Explored {kind}: {target}")); }
@@ -229,8 +253,38 @@ fn previous_reply(turn: &store::Turn) -> String {
     scrub(&parts.join("\n"))
 }
 
-fn replay_images(session: &store::Session) -> Vec<String> {
-    session.turns.iter().rev().skip(1).take(2).flat_map(|t| t.images.iter().cloned()).take(4).collect()
+// Preserve whole checklist entries, including when compacting older tool results.
+pub(super) fn todo_result(mut todo: Value, limit: usize) -> String {
+    let encoded = todo.to_string();
+    if encoded.len() <= limit {
+        return encoded;
+    }
+    let items = todo["items"].take();
+    todo["items"] = json!([]);
+    todo["truncated"] = true.into();
+    let mut remaining = limit.saturating_sub(todo.to_string().len());
+    let kept = todo["items"].as_array_mut().expect("todo array");
+    if let Value::Array(items) = items {
+        for item in items {
+            let cost = item.to_string().len() + usize::from(!kept.is_empty());
+            if cost > remaining { break; }
+            remaining -= cost;
+            kept.push(item);
+        }
+    }
+    todo.to_string()
+}
+
+fn replay_images(session: &store::Session, model: &str) -> Vec<String> {
+    let Some(previous) = session.turns.iter().rev().nth(1) else { return vec![] };
+    if model.is_empty() || previous.model.as_deref() != Some(model) { return vec![] }
+    // Legacy approvals didn't save the answer. Don't replay across a possible switch.
+    let switched = previous.workspace_changed.unwrap_or_else(|| previous.items.iter().any(|item| {
+        item["type"] == "question" && item["questions"].as_array().into_iter().flatten()
+            .any(|q| q["id"] == "workspace")
+    }));
+    if switched { return vec![] }
+    previous.images.iter().take(4).cloned().collect()
 }
 
 fn relay_detail(body: &str, api_key: &str) -> String {
@@ -305,9 +359,10 @@ impl<'a> Activity<'a> {
 
     pub fn tool(&mut self, name: &str, target: Option<&str>) {
         let phase = match name {
-            "edit_file" | "write_file" => "editing",
+            "edit_file" | "write_file" | "delete_file" | "move_file" => "editing",
             "exec" | "run_command" | "exec_command" => "command",
-            "request_user_input" => "asking",
+            "request_user_input" | "set_workspace" => "asking",
+            "todo_write" => "thinking",
             _ => "exploring",
         };
         let target = target.map(|v| scrub(v).chars().take(160).collect::<String>());
@@ -450,6 +505,56 @@ impl Attachment {
     }
 }
 
+const MENTION_BUDGET: usize = 32 * 1024;
+
+fn extract_mentions(prompt: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    static MENTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|[\s(\[（【「『])@(?:"((?:[^"\\\r\n]|\\[^\r\n])+)"|([^\s@"][^\s@]*))"#)
+            .expect("mention regex")
+    });
+    static ESCAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"\\(["\\])"#).expect("quoted mention escape")
+    });
+    MENTION.captures_iter(prompt).filter_map(|caps| {
+        let path = match caps.get(1) {
+            Some(quoted) => ESCAPE.replace_all(quoted.as_str(), "$1"),
+            None => Cow::Borrowed(caps.get(2)?.as_str().trim_end_matches([
+                '\u{60}', '"', '\'', ',', '.', ')', ']', '}', ':', ';', '!', '?',
+                '，', '。', '）', '】', '」', '』', '：', '；', '！', '？', '、', '”', '’',
+            ])),
+        };
+        (!path.is_empty() && !crate::workbench::sensitive(Path::new(path.as_ref()))).then_some(path)
+    })
+}
+
+fn expand_mentions(prompt: &str, work: Option<&Path>) -> String {
+    let Some(work) = work else { return prompt.to_owned() };
+    const OPEN: &str = "\n\n<mentioned_files>\n";
+    const CLOSE: &str = "\n</mentioned_files>";
+    let mut remaining = MENTION_BUDGET.saturating_sub(OPEN.len() + CLOSE.len());
+    let mut files = Vec::new();
+    for path in extract_mentions(prompt) {
+        if files.len() == 5 || remaining == 0 { break; }
+        let overhead = path.len() + 1 + if files.is_empty() { 0 } else { 2 };
+        let limit = remaining.saturating_sub(overhead);
+        if limit == 0 { continue; }
+        let Ok(file) = crate::workbench::read_limited(work, &path, limit) else { continue };
+        let text = &file.content[..file.content.floor_char_boundary(limit)];
+        remaining = remaining.saturating_sub(overhead + text.len());
+        files.push(format!("{path}\n{text}"));
+    }
+    if files.is_empty() { return prompt.to_owned(); }
+    format!("{prompt}{OPEN}{}{CLOSE}", files.join("\n\n"))
+}
+
+fn trim_history_part(text: &mut String, limit: usize) {
+    const MARK: &str = "\n[truncated]";
+    if text.len() > limit {
+        text.truncate(text.floor_char_boundary(limit.saturating_sub(MARK.len())));
+        text.push_str(MARK);
+    }
+}
+
 impl Wire {
     pub fn for_vendor(vendor: &str) -> Self {
         match vendor {
@@ -460,48 +565,45 @@ impl Wire {
     }
     pub fn history(self, session: &store::Session, opts: &SendOptions) -> Result<Vec<Value>> {
         let mut history = vec![];
-        let mut total = 0usize;
         let mut kept = Vec::new();
         let mut older = Vec::new();
         for turn in session.turns.iter().rev().skip(1) {
             let reply = previous_reply(turn);
             if reply.is_empty() { continue; }
             let user = scrub(&turn.prompt);
-            let size = user.len() + reply.len();
-            if kept.len() < 6 && total + size <= 240 * 1024 {
-                total += size;
+            if kept.len() < 6 {
                 kept.push((user, reply));
             } else {
                 older.push(format!("Goal: {}. Reply: {}", user.chars().take(600).collect::<String>(), reply.chars().take(900).collect::<String>()));
+                if older.len() == 12 { break; }
             }
+        }
+        // Keep the six newest pairs in place. Leave room for each earlier
+        // pair, even when the newest reply alone exhausts the wire budget.
+        let mut remaining = 240 * 1024usize;
+        let mut reserved: usize = kept.iter().map(|(user, reply)| (user.len() + reply.len()).min(4096)).sum();
+        for (user, reply) in &mut kept {
+            reserved -= (user.len() + reply.len()).min(4096);
+            let available = remaining - reserved;
+            let user_limit = available - reply.len().min(available / 2);
+            trim_history_part(user, user_limit);
+            trim_history_part(reply, available - user.len());
+            remaining -= user.len() + reply.len();
         }
         kept.reverse();
         if !older.is_empty() {
-            let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>", older.into_iter().rev().take(12).collect::<Vec<_>>().join("\n"));
-            if let Some((user, _)) = kept.first_mut() { user.insert_str(0, &format!("{summary}\n")); }
-            else { kept.push((summary, "Earlier context compacted".into())); }
+            older.reverse();
+            let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>\n", older.join("\n"));
+            kept[0].0.insert_str(0, &summary);
         }
         for (user, reply) in kept {
             history.push(json!({"role":"user","content":user}));
             history.push(json!({"role":"assistant","content":reply}));
         }
-        let mut prompt = opts.prompt.clone();
-        let mut mentioned = Vec::new();
-        for token in opts.prompt.split_whitespace().filter_map(|t| t.strip_prefix('@')) {
-            if mentioned.len() >= 5 { break; }
-            let path = token.trim_matches(['`', '"', '\'', ',', ')', ']', '.']);
-            if path.is_empty() || path.contains("..") || crate::workbench::sensitive(std::path::Path::new(path)) { continue; }
-            if let Some(work) = session.workdir.as_deref() {
-                if let Ok(file) = crate::workbench::read_lines(std::path::Path::new(work), path, None, None) {
-                    let text = file.content.chars().take(32 * 1024 - mentioned.iter().map(String::len).sum::<usize>()).collect::<String>();
-                    mentioned.push(format!("{path}\n{text}"));
-                }
-            }
-        }
-        if !mentioned.is_empty() { prompt.push_str("\n\n<mentioned_files>\n"); prompt.push_str(&mentioned.join("\n\n")); prompt.push_str("\n</mentioned_files>"); }
+        let prompt = expand_mentions(&opts.prompt, session.workdir.as_deref().map(Path::new));
         let mut images = opts.images.clone();
         if images.is_empty() {
-            images.extend(replay_images(session).into_iter().map(|data| Attachment { data }));
+            images.extend(replay_images(session, &opts.model).into_iter().map(|data| Attachment { data }));
         }
         let content = self.user_content(&prompt, &images)?;
         history.push(json!({"role":"user","content":content}));
@@ -529,7 +631,7 @@ impl Wire {
 
     // Some(text) closes a plain or interrupted reply. None follows a complete
     // tool batch, where Messages already has an open user turn for its results.
-    pub fn steer(self, history: &mut Vec<Value>, assistant: Option<&str>, steers: &[SteerOptions]) -> Result<()> {
+    pub fn steer(self, history: &mut Vec<Value>, assistant: Option<&str>, steers: &[SteerOptions], work: Option<&Path>) -> Result<()> {
         if let Some(text) = assistant {
             let text = if text.trim().is_empty() {
                 "[Interrupted by user to receive updated instructions.]"
@@ -539,7 +641,8 @@ impl Wire {
             history.push(json!({"role":"assistant","content":text}));
         }
         for steer in steers {
-            let content = self.user_content(&steer.prompt, &steer.images)?;
+            let prompt = expand_mentions(&steer.prompt, work);
+            let content = self.user_content(&prompt, &steer.images)?;
             if self == Self::Messages && history.last().is_some_and(|m| m["role"] == "user") {
                 let previous = &mut history.last_mut().unwrap()["content"];
                 if previous.is_string() {
@@ -568,19 +671,19 @@ impl Wire {
         let mut attempts = 0;
         loop {
             let mut visible = false;
+            let before = activity.chars;
             let result = self.stream_once(prep, opts, history, system, activity, |kind, text| {
                 if !text.is_empty() { visible = true; }
                 emit(kind, text);
             }).await;
             match result {
                 Ok(reply) => return Ok(reply),
-                Err(error) if !prep.vendor.is_empty() && attempts < 2 && !visible && transient_error(&error) => {
+                Err(failure) if !prep.vendor.is_empty() && attempts < 2
+                    && failure.retryable && !visible && activity.chars == before && activity.tool.is_none() => {
                     attempts += 1;
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })) => {},
-                    }
+                    tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })).await;
                 }
-                Err(error) => return Err(error),
+                Err(failure) => return Err(failure.error),
             }
         }
     }
@@ -593,7 +696,7 @@ impl Wire {
         system: &str,
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
-    ) -> Result<Reply> {
+    ) -> std::result::Result<Reply, StreamError> {
         activity.text("thinking", "");
         let mut tools = specs(self, opts.clarify);
         if self == Wire::Messages && prep.vendor == "anthropic" { if let Some(last) = tools.last_mut() { last["cache_control"] = json!({"type":"ephemeral"}); } }
@@ -651,7 +754,7 @@ impl Wire {
                     let model = opts.model.to_ascii_lowercase();
                     let level = effort(opts);
                     if adaptive_claude(&model) {
-                        let xhigh = if model.contains("mythos") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
+                        let xhigh = if model.contains("mythos-preview") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
                         body["thinking"] = json!({"type":"adaptive"});
                         body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
                     } else if matches!(level, "medium" | "high" | "xhigh") {
@@ -683,7 +786,8 @@ impl Wire {
             .await
             .map_err(|e| Error::from_reqwest(e))?;
         if !res.status().is_success() {
-            return Err(relay_error(res, &prep.api_key).await);
+            let status = res.status().as_u16();
+            return Err(StreamError::http(status, relay_error(res, &prep.api_key).await));
         }
         let mut reply = Reply::default();
         let mut buffer = vec![];
@@ -697,7 +801,7 @@ impl Wire {
             if let Some(bytes) = &chunk {
                 total += bytes.len();
                 if total > 16 * 1024 * 1024 {
-                    return Err(Error::Api("Stream exceeded size limit".into()));
+                    return Err(Error::Api("Stream exceeded size limit".into()).into());
                 }
                 buffer.extend_from_slice(bytes);
             } else {
@@ -728,7 +832,7 @@ impl Wire {
                 }
                 let v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 data.clear();
-                reply.accept(self, &v, activity, &mut emit)?;
+                reply.accept(self, &v, &prep.api_key, activity, &mut emit)?;
                 if reply.complete {
                     break;
                 }
@@ -745,7 +849,7 @@ impl Wire {
                 .values()
                 .any(|c| c.id.is_empty() || c.name.is_empty())
         {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         Ok(reply)
     }
@@ -798,12 +902,102 @@ impl Wire {
         }
         Ok(())
     }
+    /// Compacts stale large tool outputs older than the most recent 6 tool
+    /// results inside a long single-turn loop while preserving exact tool call
+    /// / result ID pairing on every wire format.
+    pub fn compact_turn(self, history: &mut [Value]) {
+        const KEEP_RECENT: usize = 6;
+        const COMPACT_THRESHOLD: usize = 2048;
+        fn shrink(text: &str) -> Option<String> {
+            if text.len() <= COMPACT_THRESHOLD {
+                return None;
+            }
+            let preview = |s: &str| {
+                let head = &s[..s.floor_char_boundary(400)];
+                let tail = &s[s.ceil_char_boundary(s.len().saturating_sub(400))..];
+                format!("{head}\n...[compacted earlier tool output ({} bytes); re-read if needed]...\n{tail}", s.len())
+            };
+            // Never slice through the JSON envelope of an earlier tool result.
+            if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+                if let Some(output) = value["output"].as_str().filter(|s| s.len() > 800) {
+                    value["output"] = preview(output).into();
+                } else if value["type"] == "todo_list" && value["items"].is_array() {
+                    return Some(todo_result(value, COMPACT_THRESHOLD));
+                } else {
+                    let mut summary = json!({"preview":preview(text),"truncated":true});
+                    if let Some(reminder) = value.get("reminder") {
+                        summary["reminder"] = reminder.clone();
+                    }
+                    value = summary;
+                }
+                return Some(value.to_string());
+            }
+            Some(preview(text))
+        }
+        let mut seen = 0usize;
+        match self {
+            Self::Chat => {
+                for msg in history.iter_mut().rev() {
+                    if msg["role"] == "tool" {
+                        seen += 1;
+                        if seen > KEEP_RECENT {
+                            if let Some(s) = msg["content"].as_str().and_then(shrink) {
+                                msg["content"] = Value::String(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Responses => {
+                for item in history.iter_mut().rev() {
+                    if item["type"] == "function_call_output" {
+                        seen += 1;
+                        if seen > KEEP_RECENT {
+                            if let Some(s) = item["output"].as_str().and_then(shrink) {
+                                item["output"] = Value::String(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Messages => {
+                for msg in history.iter_mut().rev() {
+                    if msg["role"] == "user" {
+                        if let Some(blocks) = msg["content"].as_array_mut() {
+                            for block in blocks.iter_mut().rev() {
+                                if block["type"] == "tool_result" {
+                                    seen += 1;
+                                    if seen > KEEP_RECENT {
+                                        if let Some(s) = block["content"].as_str().and_then(shrink) {
+                                            block["content"] = Value::String(s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn transient_error(error: &Error) -> bool {
-    let text = error.to_string().to_ascii_lowercase();
-    ["429", "502", "503", "504", "524", "timed out", "connection", "reset", "temporary network"]
-        .iter().any(|needle| text.contains(needle))
+#[derive(Debug)]
+struct StreamError {
+    error: Error,
+    retryable: bool,
+}
+
+impl StreamError {
+    fn http(status: u16, error: Error) -> Self {
+        Self { error, retryable: matches!(status, 429 | 502 | 503 | 504 | 524) }
+    }
+}
+
+impl From<Error> for StreamError {
+    fn from(error: Error) -> Self {
+        Self { retryable: matches!(error, Error::Network(_)), error }
+    }
 }
 
 impl Reply {
@@ -811,6 +1005,7 @@ impl Reply {
         &mut self,
         wire: Wire,
         v: &Value,
+        api_key: &str,
         activity: &mut Activity<'_>,
         emit: &mut impl FnMut(&'static str, &str),
     ) -> Result<()> {
@@ -818,7 +1013,7 @@ impl Reply {
         if !v["error"].is_null()
             || matches!(kind, "response.failed" | "response.incomplete" | "error")
         {
-            return Err(stream_failure(v));
+            return Err(stream_failure(v, api_key));
         }
         let mut text = "";
         let mut thinking = "";
@@ -844,7 +1039,7 @@ impl Reply {
                     call.arguments(s(&t["function"]["arguments"]), false, activity);
                 }
                 if matches!(s(&choice["finish_reason"]), "length" | "content_filter") {
-                    return Err(stream_failure(v));
+                    return Err(stream_failure(v, api_key));
                 }
                 self.complete = matches!(s(&choice["finish_reason"]), "stop" | "tool_calls");
             }
@@ -938,7 +1133,7 @@ impl Reply {
                             }
                         }
                     }
-                    "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v)),
+                    "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v, api_key)),
                     "message_stop" => self.complete = true,
                     _ => (),
                 }
@@ -989,7 +1184,7 @@ mod tests {
                     Wire::Responses => json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":name}}),
                     Wire::Messages => json!({"type":"content_block_start","content_block":{"type":"tool_use","name":name,"id":"a","input":{}}}),
                 };
-                reply.accept(wire, &start, &mut activity, &mut |_, _| {}).unwrap();
+                reply.accept(wire, &start, "", &mut activity, &mut |_, _| {}).unwrap();
                 assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"tool":name,"streamed_chars":0}));
                 let prefix = r#"{"content":"\"path\":\"fake\"","nested":{"path":"hidden"},""#;
                 let arg = format!("{field}\":{}", json!(target));
@@ -1001,7 +1196,7 @@ mod tests {
                         Wire::Responses => json!({"type":"response.function_call_arguments.delta","delta":part}),
                         Wire::Messages => json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":part}}),
                     };
-                    reply.accept(wire, &delta, &mut activity, &mut |_, _| {}).unwrap();
+                    reply.accept(wire, &delta, "", &mut activity, &mut |_, _| {}).unwrap();
                 }
                 assert!(!reply.complete);
                 assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"tool":name,
@@ -1009,7 +1204,7 @@ mod tests {
                 if wire == Wire::Responses {
                     args.push_str("\"}");
                     let done = json!({"type":"response.function_call_arguments.done","arguments":args});
-                    reply.accept(wire, &done, &mut activity, &mut |_, _| {}).unwrap();
+                    reply.accept(wire, &done, "", &mut activity, &mut |_, _| {}).unwrap();
                     assert_eq!(activity.chars, args.chars().count());
                     assert!(events.try_recv().is_err());
                 }
@@ -1034,6 +1229,95 @@ mod tests {
     }
 
     #[test]
+    fn mentions_match_frontend_paths_and_share_limits_across_wires() {
+        let prompt = r#"@.hidden.md （@"two words.txt"） 【@三.txt】 「@four」 『@five』 (@six) [@seven], mail@site"#;
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            [".hidden.md", "two words.txt", "三.txt", "four", "five", "six", "seven"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for (index, name) in extract_mentions(prompt).enumerate() {
+            crate::workbench::write(&root, &name, &format!("content{index}")).unwrap();
+        }
+        let session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,"workdir":root,"turns":[{"prompt":prompt,"status":"running"}]
+        })).unwrap();
+        let input = json!({"session":"s","id":"one","prompt":prompt});
+        let opts = serde_json::from_value(input.clone()).unwrap();
+        let steer = serde_json::from_value(input).unwrap();
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let initial = wire.history(&session, &opts).unwrap();
+            let mut history = Vec::new();
+            wire.steer(&mut history, None, std::slice::from_ref(&steer), Some(&root)).unwrap();
+            assert_eq!(history, initial);
+            let text = s(&history[0]["content"]);
+            assert!(text.contains(".hidden.md\ncontent0") && text.contains("two words.txt\ncontent1"));
+            assert!(text.contains("三.txt\ncontent2") && text.contains("five\ncontent4"));
+            assert!(!text.contains("content5") && !text.contains("content6"));
+        }
+        let invalid = "mail@site @../outside @.git/config @.cloudborne-desktop/notes";
+        assert_eq!(expand_mentions(invalid, Some(&root)), invalid);
+    }
+
+    #[test]
+    fn quoted_mentions_preserve_the_entire_filename() {
+        let prompt = r#"@"docs/v2.md", @"a b.md" @"notes@2.md" @"draft (copy)" @"results[1]"。 @plain.md,"#;
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            ["docs/v2.md", "a b.md", "notes@2.md", "draft (copy)", "results[1]", "plain.md"]);
+    }
+
+    #[test]
+    fn mentions_expand_only_the_exact_quoted_or_unquoted_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cases = [
+            ("@plan!?", "plan"),
+            ("@plan；：", "plan"),
+            (r#"@"plan!""#, "plan!"),
+            (r#"@"plan；"。"#, "plan；"),
+            (r#"@"notes@2.md""#, "notes@2.md"),
+            (r#"@"draft (copy)""#, "draft (copy)"),
+            (r#"@"results[1]""#, "results[1]"),
+            ("@docs/v2.md", "docs/v2.md"),
+            ("@.hidden.md", ".hidden.md"),
+            #[cfg(unix)]
+            (r#"@"a\"b.txt""#, "a\"b.txt"),
+            #[cfg(unix)]
+            (r#"@"folder\\notes.txt""#, r"folder\notes.txt"),
+        ];
+        for (_, path) in cases {
+            crate::workbench::write(&root, path, &format!("contents of {path}")).unwrap();
+        }
+        for (token, path) in cases {
+            assert_eq!(expand_mentions(token, Some(&root)),
+                format!("{token}\n\n<mentioned_files>\n{path}\ncontents of {path}\n</mentioned_files>"));
+        }
+    }
+
+    #[test]
+    fn quoted_mention_escapes_are_decoded_once_and_only_outside_punctuation_is_removed() {
+        let prompt = r#"@"a\"b.txt" @"left\\\"right" @"a\q" @"end\\" @plan!?；：，。！？”’"#;
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            ["a\"b.txt", "left\\\"right", r"a\q", "end\\", "plan"]);
+        assert!(extract_mentions(r#"@"incomplete\""#).next().is_none());
+    }
+
+    #[test]
+    fn utf8_mention_limit_includes_paths_separators_and_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        crate::workbench::write(&root, "first", "first file").unwrap();
+        crate::workbench::write(&root, "大.txt", &"🚀".repeat(40000)).unwrap();
+        crate::workbench::write(&root, "next", "should not fit").unwrap();
+        for prompt in ["@first @大.txt @next", "@大.txt @next"] {
+            let expanded = expand_mentions(prompt, Some(&root));
+            let bytes = expanded.len() - prompt.len();
+            assert!((MENTION_BUDGET - 3..=MENTION_BUDGET).contains(&bytes));
+            assert!(expanded.ends_with("🚀\n</mentioned_files>"));
+            assert!(!expanded.contains("should not fit"));
+        }
+    }
+
+    #[test]
     fn steers_share_history_image_validation_and_close_unfinished_replies() {
         let session: store::Session = serde_json::from_value(json!({
             "id":"s","title":"test","updated_at":1,"turns":[{"prompt":"start","status":"running"}]
@@ -1046,7 +1330,7 @@ mod tests {
                 let initial = wire.history(&session, &opts);
                 for partial in ["", "partial"] {
                     let mut history = vec![json!({"role":"user","content":"start"})];
-                    let result = wire.steer(&mut history, Some(partial), std::slice::from_ref(&steer));
+                    let result = wire.steer(&mut history, Some(partial), std::slice::from_ref(&steer), None);
                     if !data.ends_with("SGk=") || data.contains("plain") {
                         assert!(initial.is_err() && result.is_err());
                         continue;
@@ -1078,7 +1362,7 @@ mod tests {
             {"session":"s","id":"first","prompt":"change"},
             {"session":"s","id":"second","prompt":"again","images":[{"data":"data:image/png;base64,SGk="}]}
         ])).unwrap();
-        Wire::Messages.steer(&mut history, None, &steers).unwrap();
+        Wire::Messages.steer(&mut history, None, &steers, None).unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[2]["content"], json!([
             {"type":"tool_result","tool_use_id":"0","content":"first"},
@@ -1086,12 +1370,66 @@ mod tests {
             {"type":"text","text":"change"},{"type":"text","text":"again"},
             {"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}
         ]));
-        Wire::Messages.steer(&mut history, Some("received"), &steers).unwrap();
+        Wire::Messages.steer(&mut history, Some("received"), &steers, None).unwrap();
         assert_eq!(history.len(), 5);
         for (index, item) in history.iter().enumerate() {
             assert_eq!(item["role"], if index % 2 == 0 { "user" } else { "assistant" });
         }
         assert_eq!(history[4]["content"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn replay_only_uses_immediately_previous_images_in_the_same_workspace() {
+        let mut session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,"turns":[
+                {"prompt":"old","status":"done","images":["old"],"model":"model-a"},
+                {"prompt":"last","status":"done","images":["recent"],"model":"model-a"},
+                {"prompt":"now","status":"running"}
+            ]
+        })).unwrap();
+        assert_eq!(replay_images(&session, "model-a"), ["recent"]);
+        assert!(replay_images(&session, "model-b").is_empty());
+        session.turns[1].items.push(json!({"type":"question","status":"answered","questions":[{"id":"workspace"}]}));
+        assert!(replay_images(&session, "model-a").is_empty());
+        session.turns[1].workspace_changed = Some(false);
+        assert_eq!(replay_images(&session, "model-a"), ["recent"]);
+        session.turns[1].items.clear();
+        session.turns[1].workspace_changed = Some(true);
+        assert!(replay_images(&session, "model-a").is_empty());
+        session.turns[1].workspace_changed = Some(false);
+        session.turns[1].images.clear();
+        assert!(replay_images(&session, "model-a").is_empty());
+    }
+
+    #[test]
+    fn history_replays_images_only_for_a_known_matching_turn_model() {
+        let mut session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,"model":"model-b","turns":[
+                {"prompt":"last","status":"done","images":["data:image/png;base64,SGk="],"workspace_changed":false},
+                {"prompt":"now","status":"running","model":"model-b"}
+            ]
+        })).unwrap();
+        assert!(serde_json::to_value(&session.turns[0]).unwrap().get("model").is_none());
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let mut opts: SendOptions = serde_json::from_value(json!({
+                "session":"s","prompt":"now","model":"model-b"
+            })).unwrap();
+            let content = |s: &store::Session, opts: &SendOptions| {
+                wire.history(s, opts).unwrap().pop().unwrap()["content"].take()
+            };
+            session.turns[0].model = None;
+            assert_eq!(content(&session, &opts), "now");
+            session.turns[0].model = Some("model-a".into());
+            assert_eq!(content(&session, &opts), "now");
+            opts.model = "model-a".into();
+            let replayed = content(&session, &opts);
+            assert_eq!(replayed.as_array().unwrap().len(), 2);
+            assert!(replayed[1].to_string().contains("SGk="));
+            opts.images.push(Attachment { data: "data:image/png;base64,YQ==".into() });
+            let explicit = content(&session, &opts);
+            assert!(explicit[1].to_string().contains("YQ=="));
+            assert!(!explicit.to_string().contains("SGk="));
+        }
     }
 
     #[test]
@@ -1112,12 +1450,20 @@ mod tests {
                 {"prompt":"Adjust sk-key1", "status":"done", "items":[
                     {"type":"agent_message","text":"Ready Bearer \t token.a-b== now"},
                     {"type":"reasoning","text":"internal"},
-                    {"type":"command_execution","aggregated_output":"private log"}
+                    {"type":"command_execution","status":"in_progress","aggregated_output":"private log"},
+                    {"type":"command_execution","status":"completed","command":"check sk-private","exit_code":0,
+                        "aggregated_output":"passed Bearer private-token"},
+                    {"type":"command_execution","status":"failed","command":"verify","exit_code":3,
+                        "aggregated_output":"rejected sk-private"}
                 ]},
                 {"prompt":"Choose style","status":"stopped","items":[question,
                     {"type":"question","status":"pending","answers":{"x":["unanswered"]}},
                     {"type":"question","status":"answered","questions":[{"id":"run","header":"Terminal"}],
-                        "answers":{"run":["Allow for this task"]}}
+                        "answers":{"run":["Allow for this task"]}},
+                    {"type":"question","status":"answered","questions":[{"id":"workspace","header":"工作区"}],
+                        "answers":{"workspace":["确认切换"]}},
+                    {"type":"question","status":"answered","questions":[{"id":"delete","header":"Delete file"}],
+                        "answers":{"delete":["Confirm delete"]}}
                 ]},
                 {"prompt":"Apply","status":"done","items":[
                     {"type":"steer_message","text":"Revise layout 字sk-secret Bearer opaque",
@@ -1140,13 +1486,15 @@ mod tests {
                 assert_eq!(message["role"], if i % 2 == 0 { "user" } else { "assistant" });
             }
             let text = json!(history).to_string();
+            assert!(text.contains("check [redacted]") && text.contains("exited 0: passed [redacted]"));
+            assert!(text.contains("verify") && text.contains("exited 3: rejected [redacted]"));
             assert!(text.contains("Revise layout 字[redacted] [redacted]"));
             assert!(!text.contains("SGk=") && !text.contains("opaque"));
             for expected in ["Adjust", "Ready", "How should it look?", "simple", "update", "view.rs", "add", "[redacted]"] {
                 assert!(text.contains(expected), "{expected}");
             }
             for forbidden in ["sk-", "Bearer", "token.a", "unused choice", "private", "hidden answer",
-                "unmasked", "internal", "unanswered", "Allow for this task", "failed.rs", "old current"] {
+                "unmasked", "internal", "unanswered", "Allow for this task", "确认切换", "Confirm delete", "failed.rs", "old current"] {
                 assert!(!text.contains(forbidden), "{forbidden}");
             }
         }
@@ -1273,5 +1621,233 @@ mod tests {
             assert_eq!(options["maxItems"], 4);
             assert_eq!(reference.get_or_insert_with(|| tools.clone()), &tools);
         }
+    }
+
+    #[test]
+    fn date_segments_are_not_claude_versions() {
+        assert_eq!(claude_version("claude-20261220"), None);
+        assert_eq!(claude_version("claude-sonnet-4-20251220"), Some((4, 0)));
+        assert!(!adaptive_claude("claude-sonnet-4-20251220"));
+        assert_eq!(claude_version("claude-2026-opus-4-6-20261220"), Some((4, 6)));
+    }
+
+    #[test]
+    fn history_keeps_the_latest_twelve_summaries_then_six_recent_pairs_in_place() {
+        let mut turns = (1..=24).map(|n| json!({
+            "prompt":format!("goal-{n:02}"), "status":"done",
+            "items":[{"type":"agent_message","text":format!("reply-{n:02}")}]
+        })).collect::<Vec<_>>();
+        turns[22]["items"][0]["text"] = format!("reply-23{}", "字".repeat(100000)).into();
+        turns.push(json!({"prompt":"now","status":"running"}));
+        let session = serde_json::from_value(json!({"id":"s","title":"t","updated_at":1,"turns":turns})).unwrap();
+        let opts = serde_json::from_value(json!({"session":"s","prompt":"now"})).unwrap();
+        let history = Wire::Messages.history(&session, &opts).unwrap();
+        assert_eq!(history.len(), 13);
+        let first = s(&history[0]["content"]);
+        let goals = first.lines().filter(|line| line.starts_with("Goal:")).collect::<Vec<_>>();
+        assert_eq!(goals, (7..=18).map(|i| format!("Goal: goal-{i:02}. Reply: reply-{i:02}")).collect::<Vec<_>>());
+        for i in 0..6 {
+            assert!(s(&history[2*i]["content"]).ends_with(&format!("goal-{}", 19 + i)));
+            assert!(s(&history[2*i+1]["content"]).starts_with(&format!("reply-{}", 19 + i)));
+        }
+        assert!(s(&history[9]["content"]).ends_with("[truncated]"));
+        assert_eq!(history[12]["content"], "now");
+    }
+
+    #[test]
+    fn retry_classification_never_uses_error_text() {
+        for status in [400, 401, 403, 404, 408, 429, 500, 502, 503, 504, 524, 529] {
+            let failure = StreamError::http(status, Error::Api("429 connection reset".into()));
+            assert_eq!(failure.retryable, [429, 502, 503, 504, 524].contains(&status));
+        }
+        assert!(!StreamError::from(Error::Api("503 connection reset".into())).retryable);
+        assert!(StreamError::from(Error::Network("offline".into())).retryable);
+    }
+
+    #[tokio::test]
+    async fn network_disconnect_after_visible_text_does_not_retry() {
+        use crate::api::test_relay::read_request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2048\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"shown\"}}]}\n\n").await.unwrap();
+            rx.await.unwrap();
+            drop(socket);
+        });
+        let prep = Prepared {
+            network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+        };
+        let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
+        let ch = Channel::new(|_| Ok(()));
+        let mut tx = Some(tx);
+        let mut activity = Activity::new(&ch);
+        let stream = Wire::Chat.stream(&prep, &opts, &[], "test", &mut activity, |_, text| {
+            assert_eq!(text, "shown");
+            tx.take().unwrap().send(()).unwrap();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), stream).await.unwrap();
+        assert!(matches!(result, Err(Error::Network(_))));
+        assert!(tx.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_retries_only_transient_http_before_visible_output() {
+        use crate::api::test_relay::serve;
+        let (origin, requests) = serve(vec![
+            ("503 Service Unavailable", "busy".into()),
+            ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n".into()),
+            ("400 Bad Request", "connection reset 429".into()),
+            ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"error\":{\"message\":\"connection reset 503\"}}\n\n".into()),
+        ]).await;
+        let prep = Prepared {
+            network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+        };
+        let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let mut shown = String::new();
+        for (i, expected) in ["ok", "", "partial"].into_iter().enumerate() {
+            shown.clear();
+            let result = Wire::Chat.stream(&prep, &opts, &[], "test", &mut activity, |_, text| shown.push_str(text)).await;
+            assert_eq!(result.is_ok(), i == 0);
+            assert_eq!(shown, expected);
+            if i == 1 { assert!(result.err().unwrap().to_string().contains("HTTP 400")); }
+        }
+        assert_eq!(requests.await.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn compacted_command_and_todo_results_stay_json() {
+        let mut history = vec![
+            json!({"role":"tool","content":json!({"exit_code":7,"output":"字".repeat(3000),"reminder":"wrap"}).to_string()}),
+            json!({"role":"tool","content":json!({"type":"todo_list","items":[
+                {"text":"keep","completed":true},{"text":"x".repeat(3000),"completed":false}
+            ]}).to_string()}),
+        ];
+        history.extend((0..6).map(|_| json!({"role":"tool","content":"recent"})));
+        Wire::Chat.compact_turn(&mut history);
+        let parsed = |i: usize| serde_json::from_str::<Value>(history[i]["content"].as_str().unwrap()).unwrap();
+        let command = parsed(0);
+        assert_eq!(command["exit_code"], 7);
+        assert_eq!(command["reminder"], "wrap");
+        assert!(command["output"].as_str().unwrap().contains("compacted earlier tool output"));
+        let todo = parsed(1);
+        assert_eq!(todo["items"], json!([{"text":"keep","completed":true}]));
+        assert_eq!(todo["truncated"], true);
+    }
+
+    #[test]
+    fn adaptive_claude_handles_hyphenated_versions_and_compaction_keeps_role_alternation() {
+        assert!(adaptive_claude("claude-opus-4-6"));
+        assert!(adaptive_claude("claude-sonnet-4-6"));
+        assert!(adaptive_claude("claude-opus-5-6"));
+        assert!(adaptive_claude("claude-fable-5-2"));
+        assert!(adaptive_claude("claude-mythos-preview"));
+        assert!(!adaptive_claude("claude-opus-4-5"));
+        assert!(!adaptive_claude("claude-sonnet-4-5"));
+
+        // History compaction keeps the newest 6 turns and starts with "user" on Messages wire
+        let mut turns = Vec::new();
+        for i in 1..=9 {
+            turns.push(json!({
+                "prompt": format!("turn-{i}"),
+                "status": "done",
+                "items": [{"type":"agent_message","text":format!("reply-{i}")}]
+            }));
+        }
+        turns.push(json!({"prompt":"current-10","status":"running"}));
+        let session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,"turns":turns
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"current-10"})).unwrap();
+        let history = Wire::Messages.history(&session, &opts).unwrap();
+        assert_eq!(history[0]["role"], "user");
+        for (i, msg) in history.iter().enumerate() {
+            assert_eq!(msg["role"], if i % 2 == 0 { "user" } else { "assistant" });
+        }
+        let first_user = history[0]["content"].as_str().unwrap();
+        assert!(first_user.contains("<earlier_conversation_summary>"));
+        assert!(first_user.contains("turn-1") && first_user.contains("turn-4"));
+        assert_eq!(history[history.len() - 2]["content"], "reply-9");
+
+        // Within-turn compaction shrinks old >2KiB tool outputs while keeping recent 6 untouched
+        let big = "x".repeat(3000);
+        let mut msgs = Vec::new();
+        for i in 0..8 {
+            msgs.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("t{i}"),"content":big}]}));
+        }
+        Wire::Messages.compact_turn(&mut msgs);
+        assert!(msgs[0]["content"][0]["content"].as_str().unwrap().contains("compacted earlier tool output"));
+        assert_eq!(msgs[0]["content"][0]["tool_use_id"], "t0");
+        assert_eq!(msgs[7]["content"][0]["content"].as_str().unwrap().len(), 3000);
+
+        // Max-tokens & error details redact api_key
+        let err = stream_failure(&json!({"delta":{"stop_reason":"max_tokens"}}), "secret-k");
+        assert!(err.to_string().contains("max_tokens"));
+        let err2 = stream_failure(&json!({"error":{"message":"bad secret-k"}}), "secret-k");
+        assert!(err2.to_string().contains("[redacted]") && !err2.to_string().contains("secret-k"));
+    }
+
+    #[tokio::test]
+    async fn vendor_wire_payloads_attach_effort_thinking_and_prompt_cache() {
+        use crate::api::test_relay::serve;
+        let sse_messages = (
+            "200 OK",
+            [
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"message_stop"}),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
+        );
+        let sse_chat = (
+            "200 OK",
+            format!("data: {}\r\n\r\n", json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})),
+        );
+        let (origin, seen) = serve(vec![sse_messages.clone(), sse_messages.clone(), sse_messages, sse_chat]).await;
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let hist = vec![json!({"role":"user","content":"hi"})];
+
+        for (vendor, model, effort_val) in [
+            ("anthropic", "claude-opus-4-6", "xhigh"),
+            ("anthropic", "claude-opus-5-6", "xhigh"),
+            ("gemini", "gemini-helium", "high"),
+            ("deepseek", "deepseek-v4.1-flash", "xhigh"),
+        ] {
+            let wire = Wire::for_vendor(vendor);
+            let prep = Prepared {
+                owner: store::Owner { account_id: 1, origin: origin.clone() },
+                api_key: "dummy".into(), agent_pat: None, vendor: vendor.into(),
+                network: Default::default(), http: reqwest::Client::new(),
+            };
+            let opts: SendOptions = serde_json::from_value(json!({
+                "session":"s1","prompt":"hi","model":model,"effort":effort_val
+            })).unwrap();
+            wire.stream(&prep, &opts, &hist, "sys", &mut activity, |_, _| {}).await.unwrap();
+        }
+        let reqs = seen.await.unwrap();
+        let b = |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let claude46 = b(&reqs[0]);
+        assert_eq!(claude46["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(claude46["output_config"]["effort"], "max");
+        assert_eq!(claude46["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(claude46["max_tokens"], 32768);
+
+        let claude56 = b(&reqs[1]);
+        assert_eq!(claude56["output_config"]["effort"], "xhigh");
+
+        let gemini = b(&reqs[2]);
+        assert_eq!(gemini["thinking_config"], json!({"include_thoughts":true,"thinking_level":"high"}));
+        assert_eq!(gemini["reasoning_effort"], "high");
+
+        let deepseek = b(&reqs[3]);
+        assert_eq!(deepseek["thinking"], json!({"type":"enabled"}));
+        assert_eq!(deepseek["reasoning_effort"], "max");
     }
 }

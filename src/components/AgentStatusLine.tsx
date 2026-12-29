@@ -256,8 +256,17 @@ export function AgentStatusLine({
       case 'asking':
         return t('status.subAsking');
       case 'editing':
+        if (tool === 'delete_file') {
+          return short ? t('status.subDeleting', { target: short }) : t('status.subEditingGeneric');
+        }
+        if (tool === 'move_file') {
+          return short ? t('status.subMoving', { target: short }) : t('status.subEditingGeneric');
+        }
         return short ? t('status.subEditing', { target: short }) : t('status.subEditingGeneric');
       case 'exploring':
+        if (tool === 'web_fetch') {
+          return short ? t('status.subFetching', { target: short }) : t('status.subExploring');
+        }
         if (tool === 'read_file' || tool === 'read') {
           return short ? t('status.subReading', { target: short }) : t('status.subExploring');
         }
@@ -274,6 +283,9 @@ export function AgentStatusLine({
         return t('status.subResponding');
       case 'thinking':
       default:
+        if (tool === 'todo_write') {
+          return t('status.subPlanning');
+        }
         return elapsedSec >= 25 ? t('status.subDeepThinking') : t('status.subThinking');
     }
   }, [phase, tool, target, elapsedSec, t]);

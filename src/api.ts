@@ -1258,6 +1258,8 @@ export const api = {
     invoke<void>('workbench_write_file', { workdir, relPath, content }),
   workbenchExec: (workdir: string, command: string) =>
     invoke<WorkbenchExecResult>('workbench_exec', { workdir, command }),
+  workbenchSearchFiles: (workdir: string, query: string, limit = 20) =>
+    invoke<string[]>('workbench_search_files', { workdir, query, limit }),
   rates: () => invoke<Rates>('rates'),
   usageStats: (q: UsageQuery) => usage<UsageStats>('stats', q),
   usageSnapshot: (q: UsageQuery) => usage<UsageSnapshot>('snapshot', q),

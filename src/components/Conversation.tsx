@@ -298,8 +298,15 @@ function SteerBubble({ item }: { item: SteerMsg }) {
 function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((c) => c.status === 'in_progress');
-  const failed = !running && items.some((c) => c.status === 'failed' || (c.exit_code ?? 0) !== 0);
-  const label = running ? t('agent.cmdRunning') : items.length === 1 && failed ? t('agent.cmdFailed') : t('agent.cmdsDone', { n: items.length });
+  const stopped = !running && items.some((c) => c.status === 'stopped');
+  const failed = !running && items.some((c) => c.status === 'failed' || (c.status !== 'stopped' && (c.exit_code ?? 0) !== 0));
+  const label = running
+    ? t('agent.cmdRunning')
+    : items.length === 1 && failed
+      ? t('agent.cmdFailed')
+      : items.length === 1 && stopped
+        ? t('wb.cmdStopped')
+        : t('agent.cmdsDone', { n: items.length });
   return (
     <Fold icon="terminal" label={label} running={running} failed={failed} foldSignal={foldSignal}>
       {items.map((c) => (
@@ -315,12 +322,20 @@ function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal
 function Explores({ items, foldSignal }: { items: ExploreItem[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((x) => x.status === 'in_progress');
+  const failedCount = items.filter((x) => x.status === 'failed').length;
+  const okCount = items.length - failedCount;
+  const label =
+    failedCount === 0
+      ? t('wb.explored', { n: items.length })
+      : okCount === 0
+        ? t('wb.exploredFailed', { n: failedCount })
+        : t('wb.exploredPartial', { ok: okCount, failed: failedCount });
   return (
-    <Fold icon="search" label={t('wb.explored', { n: items.length })} running={running} foldSignal={foldSignal}>
+    <Fold icon="search" label={label} running={running} failed={!running && failedCount > 0} foldSignal={foldSignal}>
       <ul className="file-list">
         {items.map((x) => (
           <li key={x.id}>
-            <span className="change-kind">{x.kind}</span>
+            <span className="change-kind">{x.status === 'failed' ? `${x.kind}!` : x.kind}</span>
             <code>{x.target || '.'}</code>
           </li>
         ))}

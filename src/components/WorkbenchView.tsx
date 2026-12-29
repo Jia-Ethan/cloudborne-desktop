@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { api } from '../api';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { isScratchWorkdir } from '../agent';
+import { api, errorText } from '../api';
 import { useI18n, type MessageKey } from '../i18n';
+import { formatMentionToken } from '../mention';
 import type { Updater } from '../update';
 import type { Agent } from '../useAgent';
 import { Composer } from './Composer';
@@ -50,8 +52,25 @@ export function WorkbenchView({
   const folderBtnRef = useRef<HTMLButtonElement>(null);
 
   // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
-  const effectiveWorkdir = session ? (session.workdir ?? null) : agent.workdir;
+  // For new tasks, toolbar, Inspector, @mentions, and send all share the same effective draft workdir (H01).
+  const globalRealWorkdir = agent.workdir ?? null;
+  const primaryNewWorkdir =
+    !session && agent.draft.workdir !== undefined ? agent.draft.workdir : globalRealWorkdir;
+  const splitNewDraft = agent.getDraftFor(null);
+  const effectiveWorkdir = session ? (session.workdir ?? null) : primaryNewWorkdir;
+  const sessionIsScratch = session ? isScratchWorkdir(session) : false;
+  const isLegacyHome = Boolean(session && !session.workdir && !sessionIsScratch);
+  const realWorkdir = session
+    ? (effectiveWorkdir && !sessionIsScratch ? effectiveWorkdir : null)
+    : primaryNewWorkdir;
+  const splitWorkdir = splitSession
+    ? (splitSession.workdir && !isScratchWorkdir(splitSession) ? splitSession.workdir : null)
+    : splitNewDraft.workdir !== undefined
+      ? splitNewDraft.workdir
+      : globalRealWorkdir;
   const primaryRunning = agent.isRunning(agent.currentId);
+  const primaryBinding = agent.isBindingWorkdir(agent.currentId);
+  const primaryBusy = primaryRunning || primaryBinding;
   const primaryAwaiting = agent.isAwaitingInput(agent.currentId);
   const splitAwaiting = agent.isAwaitingInput(agent.splitId);
   const worktreePending = agent.isWorktreePending(agent.currentId);
@@ -63,7 +82,7 @@ export function WorkbenchView({
     const list: string[] = [];
     for (const dir of [
       ...agent.recentWorkdirs,
-      ...agent.summaries.map((s) => s.base_workdir || s.workdir || ''),
+      ...agent.summaries.map((s) => (isScratchWorkdir(s) ? '' : s.base_workdir || (s.worktree_branch ? '' : s.workdir || ''))),
     ]) {
       if (dir && !seen.has(dir)) {
         seen.add(dir);
@@ -114,24 +133,46 @@ export function WorkbenchView({
     setInspectorOpen(true);
   }
 
-  function applyChosenFolder(chosen: string) {
-    setFolderMenuOpen(false);
-    agent.setWorkdir(chosen);
-    if (session) {
+  const applyChosenFolder = useCallback(
+    async (chosen: string, opts?: { trustNonScratch?: boolean }) => {
+      setFolderMenuOpen(false);
+      if (!session) {
+        agent.setWorkdir(chosen, opts);
+        agent.clearPinnedPrimaryNewDraft(chosen);
+        return;
+      }
+      if (agent.isRunning(session.id) || agent.isBindingWorkdir(session.id)) return;
       if (session.turns.length === 0) {
+        agent.setWorkdir(chosen, opts);
         agent.setSessionWorkdir(session.id, chosen);
-      } else if (session.workdir !== chosen) {
+        return;
+      }
+      if (isScratchWorkdir(session)) {
+        try {
+          const bound = await agent.bindSessionWorkdir(session.id, chosen);
+          if (bound?.workdir) {
+            onToast(t('wb.boundToast', { name: basenameOf(bound.workdir) }));
+          }
+        } catch (e) {
+          onToast(errorText(e, t('common.genericError')));
+        }
+        return;
+      }
+      agent.setWorkdir(chosen, opts);
+      if (session.workdir !== chosen) {
+        agent.clearPinnedPrimaryNewDraft(chosen);
         void agent.select(null);
       }
-    }
-  }
+    },
+    [agent, session, onToast, t],
+  );
 
   async function pickFolder() {
-    if (primaryRunning) return;
+    if (primaryBusy) return;
     setFolderMenuOpen(false);
     const chosen = await api.workbenchPickFolder().catch(() => null);
     if (!chosen) return;
-    applyChosenFolder(chosen);
+    await applyChosenFolder(chosen);
   }
 
   function openInspector(tab: InspectorTab) {
@@ -156,9 +197,15 @@ export function WorkbenchView({
             <button
               ref={folderBtnRef}
               type="button"
-              className="cb-wb-folder-btn min-w-0"
-              disabled={primaryRunning}
-              title={effectiveWorkdir ?? t('wb.noFolder')}
+              className={`cb-wb-folder-btn min-w-0 ${sessionIsScratch ? 'is-scratch' : ''}`}
+              disabled={primaryBusy}
+              title={
+                sessionIsScratch
+                  ? t('wb.scratchPickHint')
+                  : isLegacyHome
+                    ? t('wb.legacyHomeFolder')
+                    : (realWorkdir ?? t('wb.noFolder'))
+              }
               onClick={() => {
                 if (recentFolders.length > 0) setFolderMenuOpen((o) => !o);
                 else void pickFolder();
@@ -166,7 +213,13 @@ export function WorkbenchView({
             >
               <Icon name="folder" className="size-3.5 shrink-0 text-ink-2" />
               <span className="max-w-[180px] truncate font-medium">
-                {effectiveWorkdir ? basenameOf(effectiveWorkdir) : t('wb.pickFolder')}
+                {sessionIsScratch
+                  ? t('wb.scratchWorkspace')
+                  : isLegacyHome
+                    ? t('wb.legacyHomeFolder')
+                    : realWorkdir
+                      ? basenameOf(realWorkdir)
+                      : t('wb.pickFolder')}
               </span>
               {recentFolders.length > 0 && <Icon name="chevronDown" className="size-3 shrink-0 text-ink-3" />}
             </button>
@@ -191,11 +244,11 @@ export function WorkbenchView({
                   type="button"
                   className="menu-item"
                   title={dir}
-                  onClick={() => applyChosenFolder(dir)}
+                  onClick={() => void applyChosenFolder(dir, { trustNonScratch: true })}
                 >
                   <Icon name="folder" className="size-3.5 shrink-0" />
                   <span className="min-w-0 flex-1 truncate">{basenameOf(dir)}</span>
-                  {dir === effectiveWorkdir && <Icon name="check" className="size-3.5 shrink-0" />}
+                  {dir === realWorkdir && <Icon name="check" className="size-3.5 shrink-0" />}
                 </button>
               ))}
               <div className="menu-sep" />
@@ -218,7 +271,7 @@ export function WorkbenchView({
               <span className="max-w-[140px] truncate">{t('wb.worktreeActive', { branch: session.worktree_branch })}</span>
             </span>
           ) : (
-            effectiveWorkdir &&
+            realWorkdir &&
             (!session || session.turns.length === 0) && (
               <button
                 type="button"
@@ -300,6 +353,16 @@ export function WorkbenchView({
                     <Logo id="cloudborne" className="size-6" />
                   </span>
                   <h1>{t('wb.heroTitle')}</h1>
+                  <button
+                    type="button"
+                    className={`cb-wb-hero-folder ${realWorkdir ? 'is-bound' : ''}`}
+                    onClick={() => void pickFolder()}
+                  >
+                    <Icon name="folder" className="size-3.5 shrink-0" />
+                    <span className="max-w-[220px] truncate">
+                      {realWorkdir ? basenameOf(realWorkdir) : t('wb.pickFolder')}
+                    </span>
+                  </button>
                 </div>
 
                 <div className="rise mt-5 min-w-0" style={{ '--i': 1 } as CSSProperties}>
@@ -316,7 +379,7 @@ export function WorkbenchView({
                       </button>
                     </div>
                   ) : (
-                    <Composer agent={agent} continuing={false} slot="primary" />
+                    <Composer agent={agent} continuing={false} slot="primary" workdir={realWorkdir} />
                   )}
                 </div>
 
@@ -353,7 +416,7 @@ export function WorkbenchView({
                 isPrimary
               />
               <div className="composer-dock">
-                <Composer agent={agent} continuing slot="primary" />
+                <Composer agent={agent} continuing slot="primary" workdir={realWorkdir} />
               </div>
             </div>
           )}
@@ -371,7 +434,7 @@ export function WorkbenchView({
                     </span>
                     <p>{t('wb.splitEmpty')}</p>
                   </div>
-                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} />
+                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} workdir={splitWorkdir} />
                   {agent.summaries.filter((s) => !s.archived && s.id !== agent.currentId).length > 0 && (
                     <div className="mt-3.5 flex flex-wrap justify-center gap-1.5">
                       {agent.summaries
@@ -417,7 +480,7 @@ export function WorkbenchView({
                   isPrimary={false}
                 />
                 <div className="composer-dock">
-                  <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} />
+                  <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} workdir={splitWorkdir} />
                 </div>
               </div>
             )}
@@ -434,13 +497,20 @@ export function WorkbenchView({
             focusDiffFile={focusDiffFile}
             onTabChange={setInspectorTab}
             onClose={() => setInspectorOpen(false)}
-            onSendReviewToAgent={(reviewPrompt) => agent.send(reviewPrompt, [], { slot: 'primary' })}
+            onSendReviewToAgent={(reviewPrompt) =>
+              agent.send(reviewPrompt, [], {
+                slot: 'primary',
+                ...(!session ? { workdir: effectiveWorkdir } : {}),
+              })
+            }
             onMentionFile={(relPath) => {
+              const token = formatMentionToken(relPath);
               agent.setDraft((d) => ({
                 ...d,
-                text: d.text ? `${d.text} @${relPath} ` : `@${relPath} `,
+                text: d.text ? `${d.text} ${token} ` : `${token} `,
+                ...(!session ? { workdir: effectiveWorkdir } : {}),
               }));
-              onToast(`@${relPath}`);
+              onToast(token);
             }}
             onGitCountChange={(forDir, count) => {
               if (forDir === effectiveWorkdir) setGitChangedCount(count);

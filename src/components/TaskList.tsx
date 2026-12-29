@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { SessionSummary } from '../agent';
+import { isScratchWorkdir, type SessionSummary } from '../agent';
 import { errorText } from '../api';
 import { vendorOf } from '../brands';
 import { useI18n } from '../i18n';
@@ -75,7 +75,7 @@ export function TaskList({
 
   const row = (s: SessionSummary) => {
     const logo = sessionLogo(s);
-    const repo = folderLabel(s.base_workdir ?? s.workdir);
+    const repo = isScratchWorkdir(s) ? null : folderLabel(s.base_workdir ?? s.workdir);
     return (
       <div
         key={s.id}

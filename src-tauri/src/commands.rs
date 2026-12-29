@@ -490,9 +490,7 @@ pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -
 #[tauri::command]
 pub async fn me(s: State<'_, Session>) -> Result<Option<User>> {
     let s = &*s.current().await;
-    let result = current_user(s).await;
-    if result.is_ok() { agent::catalog::invalidate(); }
-    result
+    current_user(s).await
 }
 
 async fn current_user(s: &StationSession) -> Result<Option<User>> {
@@ -789,7 +787,9 @@ async fn connection(s: &StationSession, uid: i64, tool: ToolId, group_id: Option
                 Some(k) => k,
                 None => {
                     let name = &name;
-                    s.authed_as(uid, |a| async move { c.create_key(&a, name, group).await }).await?
+                    let key = s.authed_as(uid, |a| async move { c.create_key(&a, name, group).await }).await?;
+                    agent::catalog::invalidate_for(c.origin(), uid);
+                    key
                 }
             }
         }
@@ -914,6 +914,7 @@ async fn disconnect_at(s: &StationSession, home: &std::path::Path, tool: ToolId,
         let c = &s.client;
         for k in removed.into_iter().filter(|k| k.origin==c.origin() && k.user_id==uid) {
             s.authed_as(uid, |a| async move { c.delete_key(&a, k.id).await }).await?;
+            agent::catalog::invalidate_for(c.origin(), uid);
             key_deleted = true;
         }
     }
@@ -1042,44 +1043,48 @@ pub async fn key_groups(s: State<'_, Session>) -> Result<Vec<Group>> {
 
 #[tauri::command]
 pub async fn omni_key_create(s: State<'_, Session>, name: Option<String>) -> Result<Value> {
-    agent::catalog::invalidate();
     let s = &*s.current().await;
+    let uid = s.active_identified().await?;
     let c = &s.client;
+    agent::catalog::invalidate_for(c.origin(), uid);
     let name = name.as_deref();
-    let result = s.authed(|a| async move { c.omni_key_create(&a, name).await }).await;
-    if result.is_ok() { agent::catalog::invalidate(); }
+    let result = s.authed_as(uid, |a| async move { c.omni_key_create(&a, name).await }).await;
+    if result.is_ok() { agent::catalog::invalidate_for(c.origin(), uid); }
     result
 }
 
 #[tauri::command]
 pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Result<serde_json::Value> {
-    agent::catalog::invalidate();
     let s = &*s.current().await;
+    let uid = s.active_identified().await?;
     let c = &s.client;
+    agent::catalog::invalidate_for(c.origin(), uid);
     let body = &body;
-    let result = s.authed(|a| async move { c.create_key_with(&a, body).await }).await;
-    if result.is_ok() { agent::catalog::invalidate(); }
+    let result = s.authed_as(uid, |a| async move { c.create_key_with(&a, body).await }).await;
+    if result.is_ok() { agent::catalog::invalidate_for(c.origin(), uid); }
     result
 }
 
 #[tauri::command]
 pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value) -> Result<serde_json::Value> {
-    agent::catalog::invalidate();
     let s = &*s.current().await;
+    let uid = s.active_identified().await?;
     let c = &s.client;
+    agent::catalog::invalidate_for(c.origin(), uid);
     let body = &body;
-    let result = s.authed(|a| async move { c.update_key(&a, id, body).await }).await;
-    if result.is_ok() { agent::catalog::invalidate(); }
+    let result = s.authed_as(uid, |a| async move { c.update_key(&a, id, body).await }).await;
+    if result.is_ok() { agent::catalog::invalidate_for(c.origin(), uid); }
     result
 }
 
 #[tauri::command]
 pub async fn key_delete(s: State<'_, Session>, id: i64) -> Result<()> {
-    agent::catalog::invalidate();
     let s = &*s.current().await;
+    let uid = s.active_identified().await?;
     let c = &s.client;
-    let result = s.authed(|a| async move { c.delete_key(&a, id).await }).await;
-    if result.is_ok() { agent::catalog::invalidate(); }
+    agent::catalog::invalidate_for(c.origin(), uid);
+    let result = s.authed_as(uid, |a| async move { c.delete_key(&a, id).await }).await;
+    if result.is_ok() { agent::catalog::invalidate_for(c.origin(), uid); }
     result
 }
 
@@ -1452,10 +1457,11 @@ pub fn agent_harnesses() -> Vec<agent::HarnessInfo> {
 
 #[tauri::command]
 pub async fn agent_models(s: State<'_, Session>, harness: Option<String>) -> Result<AgentModels> {
-    agent::catalog::invalidate();
     let s = &*s.current().await;
     let uid = s.active_identified().await?;
-    let catalog = agent::catalog::load(s,uid,harness.as_deref().unwrap_or("builtin")).await?;
+    let harness = harness.as_deref().unwrap_or("builtin");
+    agent::catalog::invalidate_entry(s.client.origin(), uid, harness);
+    let catalog = agent::catalog::load(s, uid, harness).await?;
     if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
     Ok(catalog.models)
 }
@@ -1525,7 +1531,7 @@ pub async fn agent_set_workdir(
 ) -> Result<agent::Summary> {
     let s = &*s.current().await;
     let owner = agent_owner(s).await?;
-    if agent::is_running(&runs, &owner, &session).await { return Err(Error::Other("该任务仍在运行 / Task is still running".into())); }
+    let _change = runs.try_begin_workdir_change(&owner, &session)?;
     let dir = crate::workbench::directory(&workdir)?;
     agent::store::set_workdir(&agent::root(), &session, &owner, dir.to_string_lossy().into_owned())
 }
@@ -1698,9 +1704,11 @@ mod auth_tests {
             "[model_providers.cloudborne]\nwire_api = 'responses'\nbase_url = 'https://relay.example/v1'\nexperimental_bearer_token = 'dummy'").unwrap();
         crate::fsx::write_atomic(&tools::codex::config_path(home), &old).unwrap();
         let models = ("200 OK", json!({"data":[{"id":"gpt-5.4"}]}).to_string());
+        let rows = ok(json!({"items":[{"id":6,"name":"omni","group_id":null,"is_omni":true,"key":"dummy","status":"active"}]}));
         let (origin, seen) = serve(vec![
             ok(json!({"items":[{"id":6,"name":key_name(tool),"group_id":4,"key":"dummy","status":"active"}]})),
-            models.clone(), models, ok(json!({})),
+            models.clone(), models.clone(), rows.clone(), models, ok(json!({})),
+            rows, ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
         ]).await;
         let s = session(home, &origin);
         sign_in(&s, 3).await;
@@ -1712,15 +1720,19 @@ mod auth_tests {
         // Reproduce an older desktop-only tracking record.
         st.tool_keys.remove("Codex.cli");
         state::save(home, &st).unwrap();
+        let load = || agent::catalog::load(&s, 3, "builtin");
+        assert_eq!(load().await.unwrap().models.models, ["gpt-5.4"]);
         let result = disconnect_at(&s, home, tool, true, ConnectScope::Desktop).await.unwrap();
         assert!(!result.key_deleted);
+        assert_eq!(load().await.unwrap().models.models, ["gpt-5.4"]);
         assert_eq!(tools::surfaces(tool, home).unwrap(), (true, false));
         assert_eq!(state::load(home).unwrap().tool_keys["Codex.cli"].id, 6);
         let result = disconnect_at(&s, home, tool, true, ConnectScope::Cli).await.unwrap();
         assert!(result.key_deleted);
         assert_eq!(serde_json::to_value(&result).unwrap(), json!({"backups":result.backups,"key_deleted":true}));
         assert!(state::load(home).unwrap().tool_keys.is_empty());
-        assert!(seen.await.unwrap()[3].starts_with("DELETE /api/v1/keys/6 "));
+        assert_eq!(load().await.unwrap().models.models, ["gpt-6.2-sol"]);
+        assert!(seen.await.unwrap()[5].starts_with("DELETE /api/v1/keys/6 "));
     }
 
     #[tokio::test]
@@ -2052,9 +2064,4 @@ pub async fn workbench_search_files(workdir: String, query: String, limit: Optio
     let query = query.trim().to_owned();
     tauri::async_runtime::spawn_blocking(move || workbench::search_files(&root, &query, limit.unwrap_or(20).clamp(1, 50)))
         .await.map_err(|e| Error::Other(e.to_string()))?
-}
-
-#[tauri::command]
-pub async fn workbench_is_directory(path: String) -> Result<bool> {
-    workbench::is_directory(&path)
 }

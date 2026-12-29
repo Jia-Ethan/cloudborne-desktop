@@ -1,6 +1,6 @@
 use super::{
     appserver::{self, emit, Answer},
-    protocol::{Activity, Call, Wire},
+    protocol::{todo_result, Activity, Call, Wire},
     instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
 };
 use crate::{
@@ -20,13 +20,47 @@ fn uid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 const TOOL_LIMIT: usize = 64 * 1024;
+const SUFFIX: &str = "\n[truncated]";
+const WRAP_UP: &str = "Please begin wrapping up the task and run final verification soon.";
+// Leave space for the JSON reminder and, for arrays, a result key.
+const JSON_LIMIT: usize = TOOL_LIMIT - WRAP_UP.len() - 32;
 
 fn bounded(mut s: String) -> String {
     if s.len() > TOOL_LIMIT {
-        s.truncate(s.floor_char_boundary(TOOL_LIMIT));
-        s.push_str("\n[truncated]");
+        s.truncate(s.floor_char_boundary(TOOL_LIMIT - SUFFIX.len()));
+        s.push_str(SUFFIX);
     }
     s
+}
+
+fn with_reminder(result: &str) -> String {
+    let mut payload = match serde_json::from_str::<Value>(result) {
+        Ok(object @ Value::Object(_)) => object,
+        Ok(other) => json!({"result":other}),
+        Err(_) => json!({"result":result}),
+    };
+    payload["reminder"] = WRAP_UP.into();
+    let encoded = payload.to_string();
+    if encoded.len() <= TOOL_LIMIT {
+        return encoded;
+    }
+    // Plain text may expand up to sixfold when escaped.
+    let cut = result.floor_char_boundary((JSON_LIMIT - SUFFIX.len()) / 6);
+    json!({"result":format!("{}{SUFFIX}", &result[..cut]), "reminder":WRAP_UP}).to_string()
+}
+
+fn command_result(code: i32, output: &str) -> String {
+    let mut encoded = json!({"exit_code":code,"output":output}).to_string();
+    // Keep the last diagnostic even if JSON escaping pushes us over budget.
+    let mut half = output.len() / 2;
+    while encoded.len() > JSON_LIMIT {
+        half /= 2;
+        let head = &output[..output.floor_char_boundary(half)];
+        let tail = &output[output.ceil_char_boundary(output.len() - half)..];
+        let separator = if tail.contains(SUFFIX) { "\n" } else { "\n[truncated]\n" };
+        encoded = json!({"exit_code":code,"output":format!("{head}{separator}{tail}")}).to_string();
+    }
+    encoded
 }
 
 // Keep tool results valid JSON even when quotes or Unicode make them
@@ -35,7 +69,7 @@ fn records(entries: impl IntoIterator<Item = impl serde::Serialize>) -> String {
     let mut out = String::from("[");
     for entry in entries {
         let encoded = json!(entry).to_string();
-        if out.len() + encoded.len() + 2 > TOOL_LIMIT {
+        if out.len() + encoded.len() + 2 > JSON_LIMIT {
             break;
         }
         if out.len() > 1 {
@@ -55,7 +89,7 @@ fn window_json(mut window: workbench::LineWindow) -> String {
     }
     loop {
         let json = json!(window).to_string();
-        if json.len() <= TOOL_LIMIT || window.content.is_empty() {
+        if json.len() <= JSON_LIMIT || window.content.is_empty() {
             return json;
         }
         let cut = window.content.floor_char_boundary(window.content.len() / 2);
@@ -86,23 +120,26 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
     if let Ok(rel) = p.strip_prefix(root) {
         return Ok((root.into(), rel.to_string_lossy().into()));
     }
-    let explicit = user.split_whitespace()
-        .map(|word| word.trim_matches(['"', '\'', '\u{60}', ',', ')', ']']))
-        .filter(|word| Path::new(word).is_absolute())
-        .filter_map(|word| workbench::directory(word).ok())
-        .find(|dir| p.starts_with(dir));
-    let exact = explicit.is_some()
-        || user.split_whitespace().any(|word| word.trim_matches(['"', '\'', '\u{60}', ',', ')', ']']) == path)
-        || ['"', '\'', '\u{60}'].iter().any(|quote| user.contains(&format!("{quote}{path}{quote}")));
-    if !exact || p.is_symlink() {
+    // Keep a quoted path together. Its first whitespace-delimited fragment
+    // must never authorize a different file with a shorter name.
+    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|\s)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|\x60([^\x60\r\n]+)\x60|([^\s"'\x60]+))"#)
+            .expect("file reference regex")
+    });
+    let exact = REFERENCE.captures_iter(user).any(|caps| {
+        let tail = &user[caps.get(0).unwrap().end()..];
+        let quoted = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3));
+        let (candidate, tail) = if let Some(name) = quoted {
+            (name.as_str(), tail.trim_start_matches([',', ')', ']']))
+        } else {
+            // Brackets can be part of the filename. Interpret a bare trailing
+            // comma as prose; quote the name to include a literal final comma.
+            (caps.get(4).unwrap().as_str().trim_end_matches(','), tail)
+        };
+        candidate == path && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+    });
+    if !exact || p.is_symlink() || p.is_dir() {
         return Err(fail("Path outside project"));
-    }
-    if let Some(dir) = explicit {
-        let canonical_path = if p.exists() { workbench::strip_windows_verbatim(p.canonicalize().map_err(|e| Error::io(p, e))?) } else { return Err(fail("Path outside project")); };
-        if canonical_path != p && p.is_symlink() { return Err(fail("Linked path outside project")); }
-        if sensitive(&dir) { return Err(fail("Restricted path")); }
-        let rel = canonical_path.strip_prefix(&dir).map_err(|_| fail("Path outside project"))?;
-        return Ok((dir, rel.to_string_lossy().into_owned()));
     }
     let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
     let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
@@ -131,32 +168,68 @@ impl Turn<'_> {
         matches!(name, "list_files" | "glob" | "grep" | "read_file" | "web_fetch")
     }
 
-    async fn readonly_tool_at(work: &Path, prompt: &str, network: &crate::station::NetworkConfig, name: &str, args_text: &str) -> Result<String> {
-    let args: Value = serde_json::from_str(args_text).map_err(|_| fail("Invalid tool arguments"))?;
-    if name == "web_fetch" {
-        let url = args.get("url").and_then(Value::as_str).ok_or_else(|| fail("Missing URL"))?;
-        return workbench::web_fetch(url, network).await;
-    }
-    let required = |name: &str| args[name].as_str().ok_or_else(|| Error::Other(format!("Missing string {name}")));
-    let path = match (name, args.get("path")) {
-            ("list_files" | "glob" | "grep", None) => "",
-            _ => required("path")?,
-        };
-    let (base, rel) = target(work, prompt, path)?;
-    match name {
-            "list_files" => Ok(records(workbench::list(&base, &rel)?.into_iter().filter(|e| !sensitive(Path::new(&e.rel_path))).take(500))),
-            "glob" => Ok(records(workbench::glob(&base, &rel, required("pattern")?)?)),
-            "grep" => {
-                let flag = |name: &str| args.get(name).and_then(Value::as_bool).unwrap_or(false);
-                let hits = workbench::grep_ex(&base, &rel, required("query")?, &workbench::GrepOptions {
-                    case_sensitive: flag("case_sensitive"), regex: flag("regex"), fixed_strings: flag("fixed_strings"),
-                    glob: args.get("glob").and_then(Value::as_str).map(str::to_owned), context_lines: args.get("context_lines").and_then(Value::as_u64).unwrap_or(0) as usize,
-                })?;
-                Ok(records(hits))
-            }
-            "read_file" => Ok(window_json(workbench::read_lines(&base, &rel, optional_line(&args, "start_line")?, optional_line(&args, "end_line")?)?)),
-            _ => Err(fail("Unknown tool")),
+    async fn readonly_tool_at(
+        work: PathBuf, prompt: String, network: crate::station::NetworkConfig, name: String, args_text: String,
+    ) -> Result<String> {
+        let args: Value = serde_json::from_str(&args_text).map_err(|_| fail("Invalid tool arguments"))?;
+        if name == "web_fetch" {
+            let url = args["url"].as_str().ok_or_else(|| fail("Missing URL"))?;
+            return workbench::web_fetch(url, &network).await;
         }
+        // Dropping this future on stop/steer closes the receiver even if the
+        // blocking worker is already running and cannot be aborted by Tokio.
+        let (tx, _cancel_on_drop) = oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let cancelled = || tx.is_closed();
+            if cancelled() { return Err(fail("Tool cancelled")); }
+            let required = |name: &str| args[name].as_str().ok_or_else(|| Error::Other(format!("Missing string {name}")));
+            let path = match (name.as_str(), args.get("path")) {
+                ("list_files" | "glob" | "grep", None) => "",
+                _ => required("path")?,
+            };
+            let (base, rel) = target(&work, &prompt, path)?;
+            match name.as_str() {
+                "list_files" => Ok(records(workbench::list_cancellable(&base, &rel, &cancelled)?.into_iter().take(500))),
+                "glob" => Ok(records(workbench::glob_cancellable(&base, &rel, required("pattern")?, &cancelled)?)),
+                "grep" => {
+                    let flag = |name: &str| args.get(name).map(|v|
+                        v.as_bool().ok_or_else(|| fail("Expected a boolean"))
+                    ).transpose();
+                    let options = workbench::GrepOptions {
+                        case_sensitive: flag("case_sensitive")?.unwrap_or(false),
+                        regex: flag("regex")?,
+                        fixed_strings: flag("fixed_strings")?.unwrap_or(false),
+                        glob: args.get("glob").and_then(Value::as_str).map(str::to_owned),
+                        context_lines: args.get("context_lines").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    };
+                    Ok(records(workbench::grep_cancellable(&base, &rel, required("query")?, &options, &cancelled)?))
+                }
+                "read_file" => Ok(window_json(workbench::read_lines_cancellable(
+                    &base, &rel, optional_line(&args, "start_line")?, optional_line(&args, "end_line")?, &cancelled,
+                )?)),
+                _ => Err(fail("Unknown tool")),
+            }
+        }).await.map_err(|e| Error::Other(e.to_string()))?
+    }
+
+    fn record_readonly(&mut self, call: &Call, success: bool) {
+        let args: Value = serde_json::from_str(&call.args).unwrap_or_default();
+        let id = uid();
+        if call.name == "web_fetch" {
+            if success {
+                emit(self.session, self.ch, json!({"id":id,"type":"web_search","query":args["url"]}));
+            }
+            return;
+        }
+        let (kind, field) = match call.name.as_str() {
+            "list_files" => ("list", "path"),
+            "read_file" => ("read", "path"),
+            "glob" => ("glob", "pattern"),
+            _ => ("grep", "query"),
+        };
+        let target = args[field].as_str().unwrap_or(".");
+        let status = if success { "completed" } else { "failed" };
+        emit(self.session, self.ch, json!({"id":id,"type":"explore","kind":kind,"target":target,"status":status}));
     }
 
     async fn ask(&mut self, params: Value, command: bool) -> Result<Value> {
@@ -180,7 +253,7 @@ impl Turn<'_> {
             if id == request {
                 appserver::mark_answered(&mut item, &answers);
                 let shown = item["answers"].clone();
-                // Display the selection live, but never persist or replay terminal consent.
+                // Display the selection live, but never persist or replay consent.
                 if command {
                     let _ = self.ch.send(Event::Item { item: item.clone() });
                     item.as_object_mut().unwrap().remove("answers");
@@ -189,15 +262,46 @@ impl Turn<'_> {
                     emit(self.session, self.ch, item);
                 }
                 return Ok(shown);
+            }
+        }
     }
+
+    fn check_running(&self) -> Result<()> {
+        if self.reservation.is_stopped() { return Err(fail("Task stopped")); }
+        Ok(())
     }
+
+    // Match exactly one answer to a label displayed in this prompt. The final
+    // option is always Cancel, and free text grants no additional permissions.
+    async fn approval(&mut self, id: &str, header: &str, question: String, options: Value) -> Result<Option<usize>> {
+        let answers = self.ask(json!({"questions":[{
+            "id":id,"header":header,"question":question,"options":options
+        }]}), true).await?;
+        self.check_running()?;
+        let Some([answer]) = answers[id].as_array().map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        if answers.as_object().is_none_or(|a| a.len() != 1) {
+            return Ok(None);
+        }
+        let choices = options.as_array().expect("built-in options");
+        Ok(choices[..choices.len() - 1].iter().position(|option| option["label"] == *answer))
     }
-    async fn confirm_exec(&mut self, cmd: &str) -> Result<bool> {
-        if workbench::is_safe_readonly_command(cmd) { return Ok(true); }
+
+    async fn confirm_delete(&mut self, path: &Path) -> Result<bool> {
+        let (header, question, yes, no) = if self.opts.lang.starts_with("zh") {
+            ("删除文件", format!("确认删除 {} 吗？", path.display()), "确认删除", "取消")
+        } else {
+            ("Delete file", format!("Delete {}?", path.display()), "Confirm delete", "Cancel")
+        };
+        Ok(self.approval("delete", header, question, json!([{"label":yes}, {"label":no}])).await? == Some(0))
+    }
+
+    async fn confirm_exec(&mut self, cmd: &str, dir: &Path) -> Result<bool> {
         if self.reservation.exec_allowed() {
             return Ok(true);
         }
-        let work = self.work.display();
+        let work = dir.display();
         let (header, question, options) = if self.opts.lang.starts_with("zh") {
             ("终端命令", format!("允许在 {work} 中以你的账户权限运行这条命令吗？\n{cmd}"), json!([
                 {"label":"运行本次","description":"仅允许执行这一条命令"},
@@ -211,20 +315,21 @@ impl Turn<'_> {
                 {"label":"Cancel","description":"Do not run"}
             ]))
         };
-        let answers = self.ask(json!({"questions":[{
-            "id":"run","header":header,"question":question,"options":options
-        }]}), true).await?;
-        let Some([answer]) = answers["run"].as_array().map(Vec::as_slice) else {
-            return Ok(false);
-        };
-        Ok(match answer.as_str().unwrap_or_default() {
-            "Run" | "Run once" | "运行本次" => true,
-            "Allow for this task" | "本任务始终允许" => self.reservation.allow_task_exec(),
+        Ok(match self.approval("run", header, question, options).await? {
+            Some(0) => true,
+            Some(1) => self.reservation.allow_task_exec(),
             _ => false,
         })
     }
 
     async fn tool(&mut self, call: &Call) -> Result<String> {
+        self.check_running()?;
+        if Self::readonly(&call.name) {
+            let output = Self::readonly_tool_at(self.work.clone(), self.opts.prompt.clone(),
+                self.prep.network.clone(), call.name.clone(), call.args.clone()).await;
+            self.record_readonly(call, output.is_ok());
+            return output;
+        }
         if self.opts.clarify == Some(false) && call.name == "request_user_input" {
             return Ok("Direct execution mode is active: choose the most reasonable default and proceed without asking the user".into());
         }
@@ -238,53 +343,50 @@ impl Turn<'_> {
                     .as_str()
                     .or_else(|| args["cmd"].as_str())
                     .ok_or_else(|| fail("Missing command"))?;
+                let cwd = args.get("cwd").map(|v| v.as_str().ok_or_else(|| fail("Expected a relative cwd"))).transpose()?;
+                let dir = workbench::exec_directory(&self.work, cwd)?;
                 // Only answers to our own command prompt can grant shell access.
-                if !self.confirm_exec(cmd).await? {
+                if !self.confirm_exec(cmd, &dir).await? {
                     return Ok("User declined command".into());
                 }
                 self.activity.tool(&call.name, Some(cmd));
                 let mut item = json!({"id":id,"type":"command_execution","command":cmd,"status":"in_progress","aggregated_output":""});
                 emit(self.session, self.ch, item.clone());
-                let cwd = args.get("cwd").and_then(Value::as_str);
                 let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).map(|n| n.clamp(5, 600));
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                let work = self.work.clone();
-                let command = cmd.to_owned();
-                let cwd = cwd.map(str::to_owned);
-                let exec = workbench::exec_streaming(&work, &command, timeout_secs, cwd.as_deref(), move |chunk| {
-                    let _ = tx.send(chunk);
-                });
-                tokio::pin!(exec);
-                let mut streamed = String::new();
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        steers = self.reservation.interrupted() => {
-                            self.interrupted = steers;
-                            break Err(fail("Command interrupted by updated user instructions"));
-                        }
-                        chunk = rx.recv() => {
-                            if let Some(chunk) = chunk {
-                                streamed.push_str(&chunk);
-                                appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk);
-                            }
-                        }
-                        joined = &mut exec => {
-                            break joined;
-                        }
+                self.check_running()?;
+                let result = tokio::select! {
+                    biased;
+                    steers = self.reservation.interrupted() => {
+                        self.interrupted = steers;
+                        Err(fail("Command interrupted by updated user instructions"))
                     }
+                    result = workbench::exec_streaming_in_dir(&dir, cmd, timeout_secs, |chunk| {
+                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk);
+                    }) => result,
                 };
-                let (code, out) = match result {
-                    Ok(r) => (r.exit_code, bounded(format!("{}{}", streamed, r.stderr))),
-                    Err(e) => (-1, e.to_string()),
+                // Preserve exactly what was streamed, including when select!
+                // drops the command future before it can return a result.
+                let mut out = self.session.turns.last().unwrap().items.iter()
+                    .find(|event| event["id"] == id)
+                    .and_then(|event| event["aggregated_output"].as_str()).unwrap_or_default().to_owned();
+                let code = match result {
+                    Ok(r) => r.exit_code,
+                    Err(e) => {
+                        if !out.is_empty() && out.len() < workbench::OUTPUT_LIMIT { out.push('\n'); }
+                        let message = e.to_string();
+                        let available = workbench::OUTPUT_LIMIT.saturating_sub(out.len());
+                        out.push_str(&message[..message.floor_char_boundary(available)]);
+                        -1
+                    }
                 };
                 item["aggregated_output"] = json!(out);
                 item["exit_code"] = json!(code);
                 item["status"] = json!(if code == 0 { "completed" } else { "failed" });
                 emit(self.session, self.ch, item);
-                return Ok(json!({"exit_code":code,"output":out}).to_string());
+                return Ok(command_result(code, &out));
             }
             "todo_write" => {
+                self.activity.tool("todo_write", None);
                 let raw = args.get("items").or_else(|| args.get("todos")).cloned().unwrap_or_else(|| json!([]));
                 let items = raw.as_array().ok_or_else(|| fail("items must be an array"))?.iter().map(|item| {
                     let text = item.get("text").and_then(Value::as_str).ok_or_else(|| fail("todo text must be a string"))?;
@@ -293,16 +395,12 @@ impl Turn<'_> {
                 }).collect::<Result<Vec<_>>>()?;
                 let output = json!({"id":format!("plan-{}", self.session.turns.len()),"type":"todo_list","items":items});
                 emit(self.session, self.ch, output.clone());
-                return Ok(output.to_string());
-            }
-            "web_fetch" => {
-                let url = args.get("url").and_then(Value::as_str).ok_or_else(|| fail("Missing URL"))?;
-                let output = workbench::web_fetch(url, &self.prep.network).await?;
-                emit(self.session, self.ch, json!({"id":id,"type":"web_search","query":url}));
-                return Ok(output);
+                return Ok(todo_result(output, JSON_LIMIT));
             }
             "set_workspace" => {
+                store::ensure_switchable(self.session)?;
                 let requested = args.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+                self.activity.tool("set_workspace", requested);
                 let (header, question, options) = if self.opts.lang.starts_with("zh") {
                     let question = requested.map_or_else(
                         || "要为这个会话打开项目目录吗？".to_owned(),
@@ -322,9 +420,9 @@ impl Turn<'_> {
                         {"label":"Cancel", "description":"Keep the current workspace"}
                     ]))
                 };
-                let answers = self.ask(json!({"questions":[{"id":"workspace","header":header,"question":question,"options":options}]}), false).await?;
-                let approved = answers["workspace"].as_array().and_then(|a| a.first()).and_then(Value::as_str).is_some_and(|s| s != "取消" && s != "Cancel");
-                if !approved { return Ok("User cancelled workspace switch".into()); }
+                if self.approval("workspace", &header, question, options).await? != Some(0) {
+                    return Ok("User cancelled workspace switch".into());
+                }
                 let selected = match requested {
                     Some(path) => workbench::directory(path)?,
                     None => match workbench::pick().await? {
@@ -333,17 +431,21 @@ impl Turn<'_> {
                     },
                 };
                 if sensitive(&selected) { return Err(fail("Restricted workspace path")); }
-                self.session.workdir = Some(selected.to_string_lossy().into_owned());
-                self.session.thread_id = None;
-                self.session.worktree_branch = None;
-                self.session.base_workdir = None;
-                store::refresh_scratch(self.root, self.session);
-                store::save_if_present(self.root, self.session)?;
+                self.check_running()?;
+                let mut next = self.session.clone();
+                store::apply_workdir(self.root, &mut next, selected.to_string_lossy().into_owned());
+                if !store::save_if_present(self.root, &next)? {
+                    return Err(fail("Session no longer available"));
+                }
+                *self.session = next;
                 self.work = selected.clone();
                 let _ = self.ch.send(Event::session_at(self.root, self.session));
-                let entries = workbench::list(&selected, "").unwrap_or_default().into_iter().take(40).map(|e| e.name).collect::<Vec<_>>();
-                let git = workbench::status(&selected).await.unwrap_or_default();
-                return Ok(json!({"workdir":selected,"entries":entries,"git":git,"project_notes":instructions::for_builtin(&self.opts.lang, &selected, self.opts.clarify)}).to_string());
+                return tokio::task::spawn_blocking(move || {
+                    let entries = workbench::list(&selected, "").unwrap_or_default().into_iter()
+                        .take(40).map(|entry| entry.name).collect::<Vec<_>>();
+                    let git = instructions::fast_git_snapshot(&selected);
+                    json!({"workdir":selected,"entries":entries,"git":git}).to_string()
+                }).await.map_err(|e| Error::Other(e.to_string()));
             }
             _ => (),
         }
@@ -354,53 +456,28 @@ impl Turn<'_> {
             None => Ok(false),
             Some(v) => v.as_bool().ok_or_else(|| fail("Expected a boolean")),
         };
-        let path = match (call.name.as_str(), args.get("path")) {
-            ("list_files" | "glob" | "grep", None) => "",
-            _ => required("path")?,
-        };
-        let preview = match call.name.as_str() {
-            "glob" => required("pattern")?,
-            "grep" => required("query")?,
-            "list_files" if path.is_empty() => ".",
-            _ => path,
-        };
-        self.activity.tool(&call.name, Some(preview));
+        let path = required("path")?;
+        self.activity.tool(&call.name, Some(path));
         let (base, rel) = target(&self.work, &self.opts.prompt, path)?;
-        let (kind, target, output) = match call.name.as_str() {
-            "list_files" => {
-                let entries = workbench::list(&base, &rel)?.into_iter()
-                    .filter(|e| !sensitive(Path::new(&e.rel_path))).take(500);
-                ("list", if path.is_empty() { "." } else { path }, records(entries))
-            }
-            "glob" => {
-                let pattern = required("pattern")?;
-                ("glob", pattern, records(workbench::glob(&base, &rel, pattern)?))
-            }
-            "grep" => {
-                let query = required("query")?;
-                let hits = workbench::grep_ex(&base, &rel, query, &workbench::GrepOptions {
-                    case_sensitive: flag("case_sensitive")?, regex: flag("regex")?, fixed_strings: flag("fixed_strings")?,
-                    glob: args.get("glob").and_then(Value::as_str).map(str::to_owned), context_lines: args.get("context_lines").and_then(Value::as_u64).unwrap_or(0) as usize,
-                })?;
-                ("grep", query, records(hits))
-            }
-            "read_file" => {
-                let window = workbench::read_lines(
-                    &base, &rel, optional_line(&args, "start_line")?, optional_line(&args, "end_line")?,
-                )?;
-                ("read", path, window_json(window))
-            }
+        self.check_running()?;
+        let reservation = self.reservation;
+        let cancelled = || reservation.is_stopped();
+        match call.name.as_str() {
             "edit_file" | "write_file" => {
                 let kind = if call.name == "edit_file" {
-                    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
-                        let edits: Vec<workbench::EditSpec> = serde_json::from_value(Value::Array(edits.clone())).map_err(|_| fail("Invalid edits"))?;
-                        workbench::edit_ex(&base, &rel, &edits)?;
+                    let edits: Vec<workbench::EditSpec> = if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                        serde_json::from_value(Value::Array(edits.clone())).map_err(|_| fail("Invalid edits"))?
                     } else {
-                        workbench::edit(&base, &rel, required("old_string")?, required("new_string")?, flag("replace_all")?)?;
-                    }
+                        vec![workbench::EditSpec {
+                            old_string: required("old_string")?.into(),
+                            new_string: required("new_string")?.into(),
+                            replace_all: flag("replace_all")?,
+                        }]
+                    };
+                    workbench::edit_ex_cancellable(&base, &rel, &edits, &cancelled)?;
                     "update"
                 } else {
-                    workbench::write_with_kind(&base, &rel, required("content")?)?
+                    workbench::write_with_kind(&base, &rel, required("content")?, &cancelled)?
                 };
                 emit(
                     self.session,
@@ -410,7 +487,11 @@ impl Turn<'_> {
                 return Ok("Saved".into());
             }
             "delete_file" => {
-                workbench::delete_file(&base, &rel)?;
+                if !self.confirm_delete(&base.join(&rel)).await? {
+                    return Ok("User declined deletion".into());
+                }
+                self.check_running()?;
+                workbench::delete_file(&base, &rel, &cancelled)?;
                 emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path}]}));
                 return Ok("Deleted".into());
             }
@@ -418,23 +499,20 @@ impl Turn<'_> {
                 let destination = required("destination")?;
                 let (dst_base, dst_rel) = target(&self.work, &self.opts.prompt, destination)?;
                 if dst_base != base { return Err(fail("Move destination must stay in the same project")); }
-                workbench::move_file(&base, &rel, &dst_rel)?;
+                self.check_running()?;
+                workbench::move_file(&base, &rel, &dst_rel, &cancelled)?;
                 emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path},{"kind":"add","path":destination}]}));
                 return Ok("Moved".into());
             }
-            _ => return Err(fail("Unknown tool")),
-        };
-        emit(
-            self.session, self.ch,
-            json!({"id":id,"type":"explore","kind":kind,"target":target,"status":"completed"}),
-        );
-        Ok(output)
+            _ => Err(fail("Unknown tool")),
+        }
     }
+
     fn consume(&mut self, wire: Wire, history: &mut Vec<Value>, assistant: Option<&str>, steers: Vec<SteerOptions>) -> Result<()> {
         if steers.is_empty() {
             return Ok(());
         }
-        wire.steer(history, assistant, &steers)?;
+        wire.steer(history, assistant, &steers, Some(&self.work))?;
         let ids = steers.iter().map(|s| s.id.clone()).collect();
         let _ = self.ch.send(Event::SteerConsumed { ids });
         for steer in steers {
@@ -447,13 +525,24 @@ impl Turn<'_> {
         Ok(())
     }
 
+    async fn system_prompt(&self) -> Result<String> {
+        let (lang, work, clarify) = (self.opts.lang.clone(), self.work.clone(), self.opts.clarify);
+        tokio::task::spawn_blocking(move || instructions::for_builtin(&lang, &work, clarify))
+            .await.map_err(|e| Error::Other(e.to_string()))
+    }
+
     async fn run(&mut self, prep: &Prepared) -> Result<Outcome> {
         let opts = self.opts;
         let wire = Wire::for_vendor(&prep.vendor);
-        let system = instructions::for_builtin(&opts.lang, &self.work, opts.clarify);
+        let mut system = self.system_prompt().await?;
+        let mut system_work = self.work.clone();
         let mut history = wire.history(self.session, opts)?;
         let mut tool_rounds = 0;
         while tool_rounds < 64 {
+            if self.work != system_work {
+                system = self.system_prompt().await?;
+                system_work = self.work.clone();
+            }
             let reasoning = uid();
             let message = uid();
             let reply = tokio::select! {
@@ -510,6 +599,16 @@ impl Turn<'_> {
             let calls: Vec<&Call> = reply.calls.values().collect();
             let mut index = 0;
             while index < calls.len() {
+                if self.interrupted.is_empty() {
+                    self.interrupted = self.reservation.drain(Drain::Interrupt);
+                }
+                if !self.interrupted.is_empty() {
+                    // Every tool_use still requires a matching result, even for
+                    // calls superseded before they could run.
+                    results.push("Skipped due to updated user instructions".into());
+                    index += 1;
+                    continue;
+                }
                 if Self::readonly(&calls[index].name) {
                     let start = index;
                     while index < calls.len() && Self::readonly(&calls[index].name) { index += 1; }
@@ -518,50 +617,50 @@ impl Turn<'_> {
                     let prompt = self.opts.prompt.clone();
                     let network = self.prep.network.clone();
                     let batch_args: Vec<(String, String)> = batch.iter().map(|call| (call.name.clone(), call.args.clone())).collect();
-                    let outputs = stream::iter(batch_args.into_iter().map(move |(name, args)| {
+                    let batch_fut = stream::iter(batch_args.into_iter().map(move |(name, args)| {
                         let work = work.clone();
                         let prompt = prompt.clone();
                         let network = network.clone();
-                        async move { Self::readonly_tool_at(&work, &prompt, &network, &name, &args).await }
+                        Self::readonly_tool_at(work, prompt, network, name, args)
                     }))
-                        .buffered(6).collect::<Vec<_>>().await;
+                    .buffered(6)
+                    .collect::<Vec<_>>();
+                    let outputs = tokio::select! {
+                        biased;
+                        steers = self.reservation.interrupted() => {
+                            self.interrupted = steers;
+                            for _ in batch {
+                                results.push("Skipped due to updated user instructions".into());
+                            }
+                            continue;
+                        }
+                        outputs = batch_fut => outputs,
+                    };
                     for (call, output) in batch.iter().zip(outputs) {
+                        self.record_readonly(call, output.is_ok());
                         let output = output.unwrap_or_else(|e| format!("Tool error: {e}"));
-                        let id = uid();
-                        let kind = match call.name.as_str() { "list_files" => "list", "read_file" => "read", other => other };
-                        let parsed: Value = serde_json::from_str(&call.args).unwrap_or_default();
-                        let target = match call.name.as_str() {
-                            "glob" => parsed.get("pattern").and_then(Value::as_str).unwrap_or(""),
-                            "grep" => parsed.get("query").and_then(Value::as_str).unwrap_or(""),
-                            _ => parsed.get("path").and_then(Value::as_str).unwrap_or("."),
-                        };
-                        emit(self.session, self.ch, json!({"id":id,"type":"explore","kind":kind,"target":target,"status":"completed"}));
                         results.push(bounded(output));
                     }
                     continue;
                 }
+                if self.reservation.is_stopped() { return Ok(Outcome::Stopped); }
                 let call = calls[index];
                 index += 1;
-                if self.interrupted.is_empty() {
-                    self.interrupted = self.reservation.drain(Drain::Interrupt);
-                }
-                if !self.interrupted.is_empty() {
-                    // Every tool_use still requires a matching result, even for
-                    // calls superseded before they could run.
-                    results.push("Skipped due to updated user instructions".into());
-                    continue;
-                }
                 let output = self
                     .tool(call)
                     .await
                     .unwrap_or_else(|e| format!("Tool error: {e}"));
                 results.push(bounded(output));
             }
-            if tool_rounds == 56 && !results.is_empty() {
-                let last = results.len() - 1;
-                results[last].push_str("\nPlease begin wrapping up the task and run final verification soon.");
+            if tool_rounds == 56 {
+                if let Some(last) = results.last_mut() {
+                    *last = with_reminder(last);
+                }
             }
             wire.follow(&mut history, &reply, &results)?;
+            if tool_rounds >= 6 {
+                wire.compact_turn(&mut history);
+            }
             let mut steers = std::mem::take(&mut self.interrupted);
             steers.extend(self.reservation.drain(Drain::AfterTools));
             self.consume(wire, &mut history, None, steers)?;
@@ -882,6 +981,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_readonly_batch_reports_errors_without_false_search_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        workbench::write(&root, "test.txt", "a.b\naxb").unwrap();
+        let (origin, seen) = serve(vec![
+            stream(vec![
+                json!({"type":"response.output_item.done","output_index":0,
+                    "item":{"type":"function_call","call_id":"bad","name":"grep","arguments":json!({"query":"["}).to_string()}}),
+                json!({"type":"response.output_item.done","output_index":1,
+                    "item":{"type":"function_call","call_id":"web","name":"web_fetch","arguments":json!({"url":"file:///invalid"}).to_string()}}),
+                json!({"type":"response.output_item.done","output_index":2,
+                    "item":{"type":"function_call","call_id":"good","name":"grep","arguments":json!({"query":"a.b","regex":false}).to_string()}}),
+                json!({"type":"response.completed"}),
+            ]),
+            stream(vec![
+                json!({"type":"response.output_text.delta","delta":"done"}),
+                json!({"type":"response.completed"}),
+            ]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(&root, origin, "openai");
+        run_with_updates(&mut session, &opts, &prep, |_, _, _, _| {}).await;
+        let items = &session.turns[0].items;
+        assert_eq!(items[0]["type"], "explore");
+        assert_eq!(items[0]["status"], "failed");
+        assert!(items.iter().all(|i| i["type"] != "web_search"));
+        assert_eq!(items[1]["status"], "completed");
+        let req = body(&seen.await.unwrap()[1]);
+        let outputs: Vec<_> = req["input"].as_array().unwrap().iter()
+            .filter(|v| v["type"] == "function_call_output").collect();
+        assert!(outputs[0]["output"].as_str().unwrap().contains("Invalid regular expression"));
+        assert!(outputs[1]["output"].as_str().unwrap().starts_with("Tool error:"));
+        let hits: Value = serde_json::from_str(outputs[2]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tool_budget_includes_utf8_suffix_and_round_56_reminder() {
+        let exact = "a".repeat(TOOL_LIMIT);
+        assert_eq!(bounded(exact.clone()), exact);
+        let clipped = bounded("字".repeat(TOOL_LIMIT));
+        assert!(clipped.ends_with(SUFFIX) && clipped.len() <= TOOL_LIMIT);
+        let command = command_result(7, &format!("{}{SUFFIX}", "字\"\n".repeat(30000)));
+        let todo = todo_result(json!({"id":"plan-1","type":"todo_list","items":[
+            {"text":"keep","completed":true},{"text":"\"字\n".repeat(20000),"completed":false}
+        ]}), JSON_LIMIT);
+        assert!(todo.len() <= TOOL_LIMIT);
+        let plan: Value = serde_json::from_str(&todo).unwrap();
+        assert_eq!(plan["items"], json!([{"text":"keep","completed":true}]));
+        assert_eq!(plan["truncated"], true);
+        for result in [&exact, &clipped, &command, &todo, &"\0".repeat(TOOL_LIMIT)] {
+            let wrapped = with_reminder(result);
+            assert!(wrapped.len() <= TOOL_LIMIT);
+            let value: Value = serde_json::from_str(&wrapped).unwrap();
+            assert_eq!(value["reminder"], WRAP_UP);
+            if result == &command {
+                assert_eq!(value["exit_code"], 7);
+                assert_eq!(value["output"].as_str().unwrap().matches(SUFFIX).count(), 1);
+            }
+            if result == &todo { assert_eq!(value["items"], plan["items"]); }
+        }
+    }
+
+    #[test]
+    fn oversized_command_output_remains_json_after_tool_limit() {
+        let payload = command_result(-1, &format!("{}Command timed out", "一\"\n".repeat(40000)));
+        assert!(payload.len() <= TOOL_LIMIT);
+        let value: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["exit_code"], -1);
+        let text = value["output"].as_str().unwrap();
+        assert!(text.starts_with('一') && text.contains("[truncated]"));
+        assert!(text.ends_with("Command timed out"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_interrupt_keeps_live_output_in_transcript_and_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let active = reservation(&opts, &prep);
+        active.begin_builtin();
+        assert!(active.allow_task_exec());
+        let runs = active.runs.clone();
+        let owner = prep.owner.clone();
+        let id = opts.session.clone();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            if event["type"] == "delta" && event["text"] == "ready" {
+                assert!(steer(&runs, owner.clone(), update(&id, "now", true)).unwrap().accepted);
+            }
+            Ok(())
+        });
+        let (_, answers) = mpsc::unbounded_channel();
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+            ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
+        let exec = call("exec", json!({"command":"printf ready >&2; sleep 10"}));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn.tool(&exec)).await.unwrap().unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["exit_code"], -1);
+        assert!(result["output"].as_str().unwrap().starts_with("ready\nCommand interrupted"));
+        let item = &turn.session.turns[0].items[0];
+        assert_eq!(item["status"], "failed");
+        assert_eq!(item["aggregated_output"], result["output"]);
+        assert_eq!(turn.interrupted[0].id, "now");
+    }
+
+    #[tokio::test]
     async fn tools_explore_edit_and_keep_json_intact_across_wire_limits() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -951,7 +1158,10 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_to_string(outside).unwrap(), "private");
-        assert_eq!(turn.session.turns[1].items.len(), 1);
+        let items = &turn.session.turns[1].items;
+        assert_eq!(items.iter().filter(|item| item["status"] == "completed").count(), 1);
+        assert_eq!(items.len(), 1 + 4 * 5);
+        assert!(items[1..].iter().all(|item| item["type"] == "explore" && item["status"] == "failed"));
     }
 
     #[tokio::test]
@@ -978,6 +1188,181 @@ mod tests {
         assert!(turn.session.turns[0].items.is_empty());
         let result = turn.tool(&call("request_user_input", json!({"questions":[valid]}))).await.unwrap();
         assert_eq!(result, json!({"layout":["单栏"]}).to_string());
+    }
+
+    #[tokio::test]
+    async fn exec_validates_cwd_before_prompt_and_runs_in_the_displayed_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(tmp.path().to_str().unwrap()).unwrap();
+        let child = root.join("sub folder");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("marker.txt"), "inside").unwrap();
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                assert!(item["questions"][0]["question"].as_str().unwrap()
+                    .contains(&format!("in {}?", child.display())));
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec!["Run once".into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+            ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
+            reservation: &reservation(&opts, &prep), prep: &prep };
+        for cwd in [json!("missing"), json!("sub folder/marker.txt"), json!(".."), json!(1)] {
+            assert!(turn.tool(&call("exec", json!({"command":"echo test","cwd":cwd}))).await.is_err());
+            assert!(turn.session.turns[0].items.is_empty());
+        }
+        let command = if cfg!(windows) { "Get-Content marker.txt" } else { "cat marker.txt" };
+        let result = turn.tool(&call("exec", json!({"command":command,"cwd":"./sub folder/."}))).await.unwrap();
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["exit_code"], 0);
+        assert_eq!(value["output"].as_str().unwrap().trim(), "inside");
+    }
+
+    #[tokio::test]
+    async fn failed_workspace_save_preserves_live_state_and_emits_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let selected = root.join("next");
+        std::fs::create_dir(&selected).unwrap();
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        session.workdir = Some(root.display().to_string());
+        session.thread_id = Some("original-thread".into());
+        session.base_workdir = Some("original-base".into());
+        session.workdir_is_scratch = true;
+        let before = json!(session);
+        // Force save_if_present to fail on load even under privileged test users.
+        std::fs::create_dir(root.join("sessions")).unwrap();
+        let file = root.join("sessions").join(format!("{}.json", session.id));
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            assert_ne!(event["type"], "session");
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("workspace".into(), vec!["Confirm switch".into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+            ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
+            reservation: &reservation(&opts, &prep), prep: &prep };
+        let switch = call("set_workspace", json!({"path":selected}));
+        assert!(turn.tool(&switch).await.unwrap_err().to_string().contains("Session no longer available"));
+        assert!(!file.exists());
+        assert_eq!(turn.work, root);
+        std::fs::write(file, "{").unwrap();
+        let err = turn.tool(&switch).await.unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert_eq!(turn.work, root);
+        let mut after = json!(turn.session);
+        assert_eq!(after["turns"][0]["items"][0]["status"], "answered");
+        after["turns"][0]["items"] = json!([]);
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn every_shell_string_prompts_and_other_or_old_labels_never_approve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                let label = if item["questions"][0]["question"].as_str().unwrap().ends_with("pwd") { "Run" } else { "Other" };
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec![label.into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+            ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
+            reservation: &reservation(&opts, &prep), prep: &prep };
+        for command in ["git status", "git diff --stat", "git branch --show-current", "git branch -a", "rg TODO", "find . -name '*.rs' -print", "pwd",
+            "/bin/sh", "powershell.exe",
+            "git status; rm -rf .",
+            "git -c core.hooksPath=x status",
+            "git branch new-branch",
+            "git diff --output=pwn.txt",
+            "git --git-dir=/tmp/x status",
+            "rg --pre=sh TODO",
+            "find -L . -name '*.rs'",
+            "find . -exec cat {} ;",
+            "cat .env",
+            "cat ../secret",
+            "cat /etc/passwd",
+            "echo $HOME",
+            "cat x > y",
+            "git branch -D main",
+            "unknown --version",
+        ] {
+            let before = turn.session.turns[0].items.len();
+            assert!(!turn.confirm_exec(command, &root).await.unwrap(), "{command}");
+            let items = &turn.session.turns[0].items;
+            assert_eq!(items.len(), before + 1);
+            assert_eq!(items[before]["type"], "question");
+            assert!(items[before].get("answers").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_and_delete_fail_closed_and_stopped_tasks_cannot_modify_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("next")).unwrap();
+        workbench::write(&root, "retain.txt", "initial").unwrap();
+        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let active = reservation(&opts, &prep);
+        assert!(active.allow_task_exec());
+        let (tx, answers) = mpsc::unbounded_channel();
+        let responses = Mutex::new([
+            vec!["Other"], vec!["Confirm delete", "Cancel"], vec!["确认删除"],
+            vec!["Other"], vec!["Choose project folder"], vec!["Confirm switch", "Cancel"],
+            vec!["Confirm switch"],
+        ].into_iter());
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                let id = item["questions"][0]["id"].as_str().unwrap();
+                let labels = responses.lock().unwrap().next().expect("unexpected approval");
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([(id.into(), labels.into_iter().map(String::from).collect())]))).unwrap();
+            }
+            Ok(())
+        });
+        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+            ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
+        for _ in 0..3 {
+            assert_eq!(turn.tool(&call("delete_file", json!({"path":"retain.txt"}))).await.unwrap(), "User declined deletion");
+            assert!(root.join("retain.txt").exists());
+        }
+        let switch = call("set_workspace", json!({"path":root.join("next")}));
+        for _ in 0..3 {
+            assert_eq!(turn.tool(&switch).await.unwrap(), "User cancelled workspace switch");
+        }
+        assert_eq!(turn.tool(&call("set_workspace", json!({}))).await.unwrap(), "User cancelled workspace switch");
+        assert_eq!(turn.work, root);
+        assert!(turn.session.turns[0].items.iter().all(|item| item.get("answers").is_none()));
+        turn.session.worktree_branch = Some("protected".into());
+        assert!(turn.tool(&switch).await.is_err());
+        assert_eq!(turn.session.worktree_branch.as_deref(), Some("protected"));
+        super::super::stop(&active.runs, prep.owner.clone(), opts.session.clone()).await;
+        assert!(active.is_stopped());
+        assert!(turn.tool(&call("write_file", json!({"path":"retain.txt","content":"late"}))).await.is_err());
+        assert_eq!(workbench::read(&root, "retain.txt").unwrap().content, "initial");
     }
 
     #[tokio::test]
@@ -1151,7 +1536,7 @@ mod tests {
                 let v: Value = serde_json::from_str(&raw).unwrap();
                 if v["item"]["status"] == "pending" {
                     let id = v["item"]["questions"][0]["id"].as_str().unwrap();
-                    let answer = if id == "run" { "Run" } else { "yes" };
+                    let answer = if id == "run" { "Run once" } else { "yes" };
                     tx.send((
                         v["item"]["request"].as_str().unwrap().into(),
                         BTreeMap::from([(id.to_owned(), vec![answer.into()])]),
@@ -1337,9 +1722,174 @@ mod tests {
         let h = dir.path().canonicalize().unwrap();
         let outside = h.join("external.txt").display().to_string();
         let work = h.join("project");
+        let report = h.join("report[1]").display().to_string();
+        for prompt in [report.clone(), format!("read '{report}'"), format!("{report},")] {
+            assert!(target(&work, &prompt, &report).is_ok());
+            assert!(target(&work, &prompt, report.trim_end_matches(']')).is_err());
+            assert!(target(&work, &prompt, &format!("{report},")).is_err());
+        }
         assert!(target(&work, "test", "../external.txt").is_err());
         assert!(target(&work, &outside, &outside).is_ok());
+        std::fs::write(&outside, "outside").unwrap();
+        assert!(target(&work, h.to_str().unwrap(), &outside).is_err());
+        assert!(target(&work, h.to_str().unwrap(), h.to_str().unwrap()).is_err());
+        assert!(target(&work, &format!("read \"{outside}\""), &outside).is_ok());
+        let longer = format!("{outside} with spaces.txt");
+        let prompt = format!("read \"{longer}\"");
+        assert!(target(&work, &prompt, &longer).is_ok());
+        assert!(target(&work, &prompt, &outside).is_err());
+        assert!(target(&work, &format!("\"{outside}\".other"), &outside).is_err());
         assert!(target(&work, &outside, &format!("{outside}.other")).is_err());
         assert!(target(&work, "test", "nested/.env").is_err());
+    }
+
+    #[tokio::test]
+    async fn todo_write_move_delete_and_set_workspace_emit_frontend_compatible_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_store = dir.path().join("agent-root");
+        let work_a = dir.path().join("proj-a");
+        let work_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&work_a).unwrap();
+        std::fs::create_dir_all(&work_b).unwrap();
+        let work_a = work_a.canonicalize().unwrap();
+        let work_b = work_b.canonicalize().unwrap();
+        workbench::write(&work_a, "src/old.txt", "hello").unwrap();
+        workbench::write(&work_b, "marker.txt", "in-b").unwrap();
+        workbench::write(&work_b, "AGENTS.md", "private project notes").unwrap();
+        std::fs::create_dir(work_b.join(".cloudborne-desktop")).unwrap();
+
+        let (mut session, mut opts, prep) = test_session(&work_a, String::new(), "openai");
+        opts.lang = "zh-CN".into();
+        session.account_id = Some(prep.owner.account_id);
+        session.origin = Some(prep.owner.origin.clone());
+        store::save(&root_store, &session).unwrap();
+
+        let (tx, answers) = mpsc::unbounded_channel();
+        let events = Arc::new(Mutex::new(vec![]));
+        let seen_events = events.clone();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            if event["type"] == "item" && event["item"]["type"] == "question" && event["item"]["status"] == "pending" {
+                let req = event["item"]["request"].as_str().unwrap().to_owned();
+                let q = &event["item"]["questions"][0];
+                let id = q["id"].as_str().unwrap();
+                let label = match id { "delete" => "确认删除", "workspace" => "确认切换", _ => unreachable!() };
+                assert_eq!(q["options"][0]["label"], label);
+                tx.send((req, BTreeMap::from([(id.into(), vec![label.into()])]))).unwrap();
+            }
+            seen_events.lock().unwrap().push(event);
+            Ok(())
+        });
+
+        let mut turn = Turn {
+            interrupted: vec![],
+            activity: Activity::new(&ch),
+            session: &mut session,
+            ch: &ch,
+            answers,
+            work: work_a.clone(),
+            root: &root_store,
+            opts: &opts,
+            reservation: &reservation(&opts, &prep),
+            prep: &prep,
+        };
+
+        // todo_write emits `items` matching Conversation.tsx
+        turn.tool(&call("todo_write", json!({"items":[{"text":"Step 1","completed":true}]}))).await.unwrap();
+        let todo = turn.session.turns[0].items.last().unwrap();
+        assert_eq!(todo["type"], "todo_list");
+        assert_eq!(todo["items"], json!([{"text":"Step 1","completed":true}]));
+
+        // move_file creates missing parent dirs and emits delete + add
+        turn.tool(&call("move_file", json!({"path":"src/old.txt","destination":"nested/dir/new.txt"}))).await.unwrap();
+        assert!(!work_a.join("src/old.txt").exists());
+        assert_eq!(std::fs::read_to_string(work_a.join("nested/dir/new.txt")).unwrap(), "hello");
+        let moved = turn.session.turns[0].items.last().unwrap();
+        assert_eq!(moved["changes"], json!([{"kind":"delete","path":"src/old.txt"},{"kind":"add","path":"nested/dir/new.txt"}]));
+
+        // delete_file removes file and emits delete
+        turn.tool(&call("delete_file", json!({"path":"nested/dir/new.txt"}))).await.unwrap();
+        assert!(!work_a.join("nested/dir/new.txt").exists());
+        assert_eq!(turn.session.turns[0].items.last().unwrap()["changes"], json!([{"kind":"delete","path":"nested/dir/new.txt"}]));
+
+        // set_workspace confirms, updates Turn.work & session, and emits Event::Session
+        let switched = turn.tool(&call("set_workspace", json!({"path": work_b.to_string_lossy()}))).await.unwrap();
+        assert!(switched.contains("marker.txt"));
+        let summary: Value = serde_json::from_str(&switched).unwrap();
+        assert_eq!(summary.as_object().unwrap().len(), 3);
+        assert!(summary["git"].is_string());
+        assert!(!switched.contains(".cloudborne-desktop") && !switched.contains("private project notes"));
+        assert!(!switched.contains("in-b") && !switched.contains("summary_diff"));
+        let disk = store::load_visible(&root_store, &opts.session, &prep.owner).unwrap();
+        let approvals: Vec<_> = disk.turns[0].items.iter().filter(|i| i["type"] == "question").collect();
+        assert_eq!(disk.turns[0].workspace_changed, Some(true));
+        assert_eq!(approvals.len(), 2);
+        assert!(approvals.iter().all(|item| item["status"] == "answered" && item.get("answers").is_none()));
+        assert_eq!(turn.work, work_b);
+        assert_eq!(turn.session.workdir.as_deref(), Some(work_b.to_string_lossy().as_ref()));
+        assert!(events.lock().unwrap().iter().any(|e| e["type"] == "session" && e["workdir_is_scratch"] == false));
+
+        // Subsequent read_file uses the newly switched workspace live!
+        let read_b = turn.tool(&call("read_file", json!({"path":"marker.txt"}))).await.unwrap();
+        assert!(read_b.contains("1: in-b"));
+        let mut history = vec![];
+        let mut steer = update(&opts.session, "later", false);
+        steer.prompt = "@marker.txt".into();
+        turn.consume(Wire::Chat, &mut history, None, vec![steer]).unwrap();
+        assert!(history[0]["content"].as_str().unwrap().contains("in-b"));
+    }
+
+    #[tokio::test]
+    async fn parallel_readonly_batch_preserves_call_order_and_pwd_requires_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        workbench::write(&root, "a.txt", "alpha").unwrap();
+        workbench::write(&root, "b.txt", "beta").unwrap();
+        let (origin, seen) = serve(vec![
+            stream(vec![
+                json!({"type":"response.output_item.done","output_index":0,
+                    "item":{"type":"function_call","call_id":"c1","name":"read_file","arguments":json!({"path":"a.txt"}).to_string()}}),
+                json!({"type":"response.output_item.done","output_index":1,
+                    "item":{"type":"function_call","call_id":"c2","name":"read_file","arguments":json!({"path":"b.txt"}).to_string()}}),
+                json!({"type":"response.output_item.done","output_index":2,
+                    "item":{"type":"function_call","call_id":"c3","name":"exec","arguments":json!({"command":"pwd"}).to_string()}}),
+                json!({"type":"response.completed"}),
+            ]),
+            stream(vec![
+                json!({"type":"response.output_text.delta","delta":"all done"}),
+                json!({"type":"response.completed"}),
+            ]),
+        ]).await;
+        let (mut session, opts, prep) = test_session(&root, origin, "openai");
+        let (_tx, stop) = oneshot::channel();
+        let (tx, answers) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                assert!(item["questions"][0]["question"].as_str().unwrap().ends_with("pwd"));
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec!["Run once".into()])]))).unwrap();
+            }
+            Ok(())
+        });
+        let out = drive_at(dir.path(), &opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, answers).await.unwrap();
+        assert!(matches!(out, Outcome::Done));
+        let items = &session.turns[0].items;
+        assert_eq!(items[2]["type"], "question");
+        assert!(items[2].get("answers").is_none());
+        assert_eq!(items[3]["type"], "command_execution");
+        let requests = seen.await.unwrap();
+        let input = body(&requests[1])["input"].as_array().unwrap().clone();
+        let outputs: Vec<_> = input.iter().filter(|i| i["type"] == "function_call_output").collect();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0]["call_id"], "c1");
+        assert!(outputs[0]["output"].as_str().unwrap().contains("1: alpha"));
+        assert_eq!(outputs[1]["call_id"], "c2");
+        assert!(outputs[1]["output"].as_str().unwrap().contains("1: beta"));
+        assert_eq!(outputs[2]["call_id"], "c3");
+        assert!(outputs[2]["output"].as_str().unwrap().contains("\"exit_code\":0"));
     }
 }

@@ -24,7 +24,7 @@ export type AgentItem =
       command: string;
       aggregated_output: string;
       exit_code: number | null;
-      status: 'in_progress' | 'completed' | 'failed' | 'declined';
+      status: 'in_progress' | 'completed' | 'failed' | 'declined' | 'stopped';
     }
   | {
       id: string;
@@ -88,6 +88,7 @@ export type AgentEvent =
       workdir?: string | null;
       base_workdir?: string | null;
       worktree_branch?: string | null;
+      workdir_is_scratch?: boolean;
       harness?: string | null;
       model?: string | null;
     }
@@ -142,14 +143,42 @@ export interface Session {
   workdir?: string | null;
   base_workdir?: string | null;
   worktree_branch?: string | null;
+  workdir_is_scratch?: boolean;
   harness?: string | null;
   model?: string | null;
 }
 
 export type SessionSummary = Pick<
   Session,
-  'id' | 'title' | 'updated_at' | 'pinned' | 'archived' | 'workdir' | 'base_workdir' | 'worktree_branch' | 'harness' | 'model'
+  | 'id'
+  | 'title'
+  | 'updated_at'
+  | 'pinned'
+  | 'archived'
+  | 'workdir'
+  | 'base_workdir'
+  | 'worktree_branch'
+  | 'workdir_is_scratch'
+  | 'harness'
+  | 'model'
 >;
+
+const SCRATCH_PATH_RE = /(?:^|[\\/])agent[\\/]projects[\\/][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[\\/]?$/i;
+
+/** Whether a filesystem path points at an auto-created per-session scratch directory. */
+export function isScratchPath(path: string | null | undefined): boolean {
+  if (!path) return false;
+  return SCRATCH_PATH_RE.test(path.trim());
+}
+
+/** Whether a session or summary is currently bound to a temporary scratch workspace. */
+export function isScratchWorkdir(
+  session: Pick<Session, 'workdir' | 'workdir_is_scratch'> | null | undefined,
+): boolean {
+  if (!session) return false;
+  if (session.workdir_is_scratch !== undefined) return Boolean(session.workdir_is_scratch);
+  return isScratchPath(session.workdir);
+}
 
 /** A task found by search; `snippet` is the matching line when the title does not match. */
 export type SearchHit = SessionSummary & { snippet?: string };
@@ -203,6 +232,7 @@ export const agentApi = {
   session: (id: string) => invoke<Session>('agent_session', { id }),
   search: (query: string) => invoke<SearchHit[]>('agent_search', { query }),
   updateSession: (id: string, patch: SessionPatch) => invoke<SessionSummary>('agent_update_session', { id, patch }),
+  setWorkdir: (session: string, workdir: string) => invoke<SessionSummary>('agent_set_workdir', { session, workdir }),
   deleteSession: (id: string) => invoke<void>('agent_delete_session', { id }),
   /** Starts a turn; returns the session id (new when `session` is null). */
   send: (
@@ -268,6 +298,8 @@ function inferActivityFromItem(
         return { phase: 'exploring', tool: item.kind, target: item.target, streamed_chars: chars };
       }
       return prev;
+    case 'web_search':
+      return { phase: 'exploring', tool: 'web_fetch', target: item.query, streamed_chars: chars };
     case 'reasoning':
       if (item.status === 'in_progress') {
         return { phase: 'thinking', streamed_chars: Math.max(chars, item.text.length) };

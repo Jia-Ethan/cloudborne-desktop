@@ -30,6 +30,33 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn snapshot_has_branch_and_tracked_state_without_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        assert!(Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(work).status().unwrap().success());
+        fs::write(work.join("ordinary.txt"), "text").unwrap();
+        assert!(fast_git_snapshot(work).ends_with("main, clean"));
+        assert!(Command::new("git").args(["add", "ordinary.txt"]).current_dir(work).status().unwrap().success());
+        let snapshot = fast_git_snapshot(work);
+        assert!(snapshot.ends_with("main, tracked changes"));
+        assert!(!snapshot.contains("ordinary.txt"));
+        assert_eq!(git_summary(b"## main\nR  credentials -> tracked\n"), "branch main, tracked changes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_bounds_a_full_pipe_and_kills_a_slow_child() {
+        let mut noisy = Command::new("/bin/sh");
+        noisy.args(["-c", "printf '## main\\n'; exec yes ' M file'"]);
+        assert_eq!(bounded_git_status(noisy, Duration::from_millis(800)), "branch main, tracked changes");
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let start = Instant::now();
+        assert_eq!(bounded_git_status(slow, Duration::from_millis(60)), "git status timed out");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn both_agents_clarify_only_ambiguous_requests_unless_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
@@ -216,22 +243,71 @@ pub fn for_builtin(lang: &str, work: &Path, clarify: Option<bool>) -> String {
     )
 }
 
-fn fast_git_snapshot(work: &Path) -> String {
-    let mut child = match Command::new("git").args(["branch", "--show-current"]).current_dir(work).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() { Ok(c) => c, Err(_) => return "not a git checkout".into() };
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(1) { let _ = child.kill(); return "git status timed out".into(); }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let branch = child.stdout.take().and_then(|mut out| { use std::io::Read; let mut s = String::new(); out.read_to_string(&mut s).ok()?; Some(s.trim().to_owned()) }).unwrap_or_default();
-                let status = Command::new("git").args(["status", "--short", "--untracked-files=no"]).current_dir(work).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).lines().take(20).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                return if status.is_empty() { format!("branch {branch}, clean") } else { format!("branch {branch}, changes {status}") };
-            }
-            Ok(Some(_)) => return "not a git checkout".into(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return "git unavailable".into(),
-        }
+pub(super) fn fast_git_snapshot(work: &Path) -> String {
+    let mut cmd = Command::new("git");
+    cmd.args(["status", "--porcelain=v1", "-b", "--untracked-files=no"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(work);
+    bounded_git_status(cmd, Duration::from_millis(800))
+}
+
+const SNAPSHOT_LIMIT: usize = 16 * 1024;
+
+fn bounded_git_status(mut cmd: Command, budget: Duration) -> String {
+    use std::{io::Read, process::Stdio, sync::mpsc};
+    let deadline = Instant::now() + budget;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
     }
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return "git unavailable".into();
+    };
+    // Read while git runs. A full pipe or inherited stdout must not block the deadline.
+    let stdout = child.stdout.take().expect("piped git status");
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.take(SNAPSHOT_LIMIT as u64).read_to_end(&mut bytes);
+        let _ = tx.send(result.map(|_| bytes));
+    });
+    let read = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let fallback = match read {
+        Ok(Ok(bytes)) if bytes.len() == SNAPSHOT_LIMIT => git_summary(&bytes),
+        Ok(Ok(bytes)) => {
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return git_summary(&bytes),
+                    Ok(Some(_)) => return "not a git checkout".into(),
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(Duration::from_millis(5).min(remaining));
+                    }
+                    Err(_) => break,
+                }
+            }
+            "git status timed out".into()
+        }
+        Ok(Err(_)) => "git unavailable".into(),
+        Err(_) => "git status timed out".into(),
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    fallback
+}
+
+// Avoid disclosing any porcelain path (including quoted paths and rename pairs).
+fn git_summary(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    let Some(branch) = lines.next().and_then(|s| s.strip_prefix("## ")) else {
+        return "git unavailable".into();
+    };
+    let state = if lines.next().is_some() || bytes.len() == SNAPSHOT_LIMIT { "tracked changes" } else { "clean" };
+    let branch = &branch[..branch.floor_char_boundary(256)];
+    format!("branch {branch}, {state}")
 }
 
 fn project_instructions(lang: &str, work: &Path, clarify: Option<bool>) -> String {

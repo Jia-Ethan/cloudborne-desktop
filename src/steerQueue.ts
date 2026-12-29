@@ -135,6 +135,21 @@ export class SteerQueueController {
     return this.stateFor(scope).activeRoutes.get(sessionId) ?? null;
   }
 
+  /** Synchronizes authoritative session workdir changes onto active runs and queued follow-ups (H8). */
+  updateSessionWorkdir(scope: string | number | null, sessionId: string, workdir: string | null): void {
+    const st = this.stateFor(scope);
+    const active = st.activeRoutes.get(sessionId);
+    if (active) {
+      st.activeRoutes.set(sessionId, { ...active, workdir });
+    }
+    const list = st.queues.get(sessionId);
+    if (list) {
+      for (const entry of list) {
+        entry.routing = { ...entry.routing, workdir };
+      }
+    }
+  }
+
   abortRun(scope: string | number | null, sessionId: string, token?: number): void {
     const st = this.stateFor(scope);
     if (token !== undefined && st.activeRuns.get(sessionId) !== token) return;

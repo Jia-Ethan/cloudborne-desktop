@@ -3,6 +3,7 @@ import {
   agentApi,
   applyEvent,
   confirmsTurnPersistence,
+  isScratchPath,
   isTurnAwaitingInput,
   type AgentEvent,
   type AgentModels,
@@ -34,20 +35,52 @@ const NEW_TASK = '';
 const EMPTY_DRAFT: Draft = { text: '', images: [] };
 const EMPTY_QUEUE: readonly QueuedSteerItem[] = [];
 
+interface StoredWorkdirEntry {
+  path: string;
+  trusted?: boolean;
+}
+
+function parseStoredWorkdir(raw: string | null): string | null {
+  if (!raw) return null;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<StoredWorkdirEntry>;
+      if (typeof parsed.path === 'string' && parsed.path.trim() !== '') {
+        return parsed.trusted || !isScratchPath(parsed.path) ? parsed.path : null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return !isScratchPath(raw) ? raw : null;
+}
+
 export function loadScopedWorkdir(accountKey: string | number | null): string | null {
   if (!accountKey) return null;
   try {
-    return localStorage.getItem(`${WORKDIR_KEY}.${accountKey}`) || null;
+    return parseStoredWorkdir(localStorage.getItem(`${WORKDIR_KEY}.${accountKey}`));
   } catch {
     return null;
   }
 }
 
-export function saveScopedWorkdir(accountKey: string | number | null, dir: string | null): void {
+export function saveScopedWorkdir(
+  accountKey: string | number | null,
+  dir: string | null,
+  opts?: { trustNonScratch?: boolean },
+): void {
   if (!accountKey) return;
   try {
-    if (dir) localStorage.setItem(`${WORKDIR_KEY}.${accountKey}`, dir);
-    else localStorage.removeItem(`${WORKDIR_KEY}.${accountKey}`);
+    if (dir && (opts?.trustNonScratch || !isScratchPath(dir))) {
+      const payload =
+        opts?.trustNonScratch && isScratchPath(dir)
+          ? JSON.stringify({ path: dir, trusted: true })
+          : dir;
+      localStorage.setItem(`${WORKDIR_KEY}.${accountKey}`, payload);
+    } else {
+      localStorage.removeItem(`${WORKDIR_KEY}.${accountKey}`);
+    }
   } catch {
     /* ignore storage errors */
   }
@@ -62,13 +95,29 @@ function loadClarifyPref(accountKey: string | number | null): boolean {
   }
 }
 
-function loadRecentWorkdirs(accountKey: string | number | null): string[] {
+export function loadRecentWorkdirs(accountKey: string | number | null): string[] {
   if (!accountKey) return [];
   try {
     const raw = localStorage.getItem(`${RECENT_WORKDIRS_KEY}.${accountKey}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(0, 6) : [];
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() !== '' && !isScratchPath(item)) {
+        out.push(item);
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as Partial<StoredWorkdirEntry>).path === 'string' &&
+        (item as Partial<StoredWorkdirEntry>).path!.trim() !== '' &&
+        ((item as Partial<StoredWorkdirEntry>).trusted || !isScratchPath((item as Partial<StoredWorkdirEntry>).path))
+      ) {
+        out.push((item as StoredWorkdirEntry).path);
+      }
+      if (out.length >= 6) break;
+    }
+    return out;
   } catch {
     return [];
   }
@@ -87,6 +136,8 @@ const FALLBACK_HARNESSES: HarnessInfo[] = [
 export interface Draft {
   text: string;
   images: Attachment[];
+  /** Pinned workdir snapshot for a new-task draft once `@file` mentions are chosen (H01). */
+  workdir?: string | null;
 }
 
 /** First line of the first prompt, as the sidebar shows it. */
@@ -138,21 +189,33 @@ export function resolveTurnRouting(opts: {
 }
 
 /**
- * Merges a refreshed disk session without wiping live in-memory running turns
- * OR local-only pre-persistence failed turns (and without duplicating retried turns, H-05).
+ * Merges a refreshed disk session without wiping live in-memory running turns,
+ * local-only pre-persistence failed turns, or newer workdir bindings/switches (H-05, H02).
  */
 export function mergeRefreshedSession(
   local: Session | undefined,
   fresh: Session,
-  opts?: { preserveLiveTurns?: boolean },
+  opts?: { preserveLiveTurns?: boolean; preserveWorkdir?: boolean },
 ): Session {
   if (!local) return fresh;
+  const workdirFields = opts?.preserveWorkdir
+    ? {
+        workdir: local.workdir,
+        base_workdir: local.base_workdir,
+        worktree_branch: local.worktree_branch,
+        workdir_is_scratch: local.workdir_is_scratch,
+      }
+    : {
+        workdir: fresh.workdir !== undefined ? fresh.workdir : local.workdir,
+        base_workdir: fresh.base_workdir !== undefined ? fresh.base_workdir : local.base_workdir,
+        worktree_branch: fresh.worktree_branch !== undefined ? fresh.worktree_branch : local.worktree_branch,
+        workdir_is_scratch:
+          fresh.workdir_is_scratch !== undefined ? fresh.workdir_is_scratch : local.workdir_is_scratch,
+      };
   if (opts?.preserveLiveTurns) {
     return {
       ...local,
-      workdir: fresh.workdir !== undefined ? fresh.workdir : local.workdir,
-      base_workdir: fresh.base_workdir !== undefined ? fresh.base_workdir : local.base_workdir,
-      worktree_branch: fresh.worktree_branch !== undefined ? fresh.worktree_branch : local.worktree_branch,
+      ...workdirFields,
       harness: fresh.harness ?? local.harness,
       model: fresh.model ?? local.model,
     };
@@ -168,10 +231,14 @@ export function mergeRefreshedSession(
   ) {
     return {
       ...fresh,
+      ...workdirFields,
       turns: [...fresh.turns, lastLocal],
     };
   }
-  return fresh;
+  return {
+    ...fresh,
+    ...workdirFields,
+  };
 }
 
 export interface PendingAgentStepUp {
@@ -512,27 +579,109 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setClarifyState(next);
   }, []);
 
-  const setWorkdir = useCallback((dir: string | null) => {
-    const scope = accountKeyRef.current;
-    saveScopedWorkdir(scope, dir);
-    if (dir && scope) {
-      setRecentWorkdirs((prev) => {
-        const next = [dir, ...prev.filter((p) => p !== dir)].slice(0, 6);
-        try {
-          localStorage.setItem(`${RECENT_WORKDIRS_KEY}.${scope}`, JSON.stringify(next));
-        } catch {
-          /* ignore storage errors */
-        }
-        return next;
-      });
-    }
-    setWorkdirState(dir);
+  const sessionWorkdirVersionRef = useRef<Record<string, number>>({});
+  const bumpWorkdirVersion = useCallback((sessionId: string) => {
+    sessionWorkdirVersionRef.current[sessionId] = (sessionWorkdirVersionRef.current[sessionId] ?? 0) + 1;
   }, []);
 
-  const setSessionWorkdir = useCallback((sessionId: string, dir: string | null) => {
-    setOpen((o) => (o[sessionId] ? { ...o, [sessionId]: { ...o[sessionId], workdir: dir } } : o));
-    setSummaries((list) => list.map((x) => (x.id === sessionId ? { ...x, workdir: dir } : x)));
+  const recordRecentWorkdir = useCallback((dir: string | null, opts?: { trustNonScratch?: boolean }) => {
+    const clean = dir && (opts?.trustNonScratch || !isScratchPath(dir)) ? dir : null;
+    const scope = accountKeyRef.current;
+    if (!clean || !scope) return;
+    setRecentWorkdirs((prev) => {
+      const next = [clean, ...prev.filter((p) => p !== clean)].slice(0, 6);
+      try {
+        const serialized = next.map((p) => (isScratchPath(p) ? { path: p, trusted: true } : p));
+        localStorage.setItem(`${RECENT_WORKDIRS_KEY}.${scope}`, JSON.stringify(serialized));
+      } catch {
+        /* ignore storage errors */
+      }
+      return next;
+    });
   }, []);
+
+  const clearPinnedPrimaryNewDraft = useCallback(
+    (nextDir: string | null) => {
+      setDrafts((m) => {
+        const cur = m[NEW_TASK];
+        if (!cur || cur.workdir === undefined || cur.workdir === nextDir) return m;
+        return { ...m, [NEW_TASK]: EMPTY_DRAFT };
+      });
+    },
+    [setDrafts],
+  );
+
+  const setWorkdir = useCallback(
+    (dir: string | null, opts?: { trustNonScratch?: boolean }) => {
+      const clean = dir && (opts?.trustNonScratch || !isScratchPath(dir)) ? dir : null;
+      const scope = accountKeyRef.current;
+      saveScopedWorkdir(scope, clean, opts);
+      if (clean) recordRecentWorkdir(clean, opts);
+      setWorkdirState(clean);
+    },
+    [recordRecentWorkdir],
+  );
+
+  const setSessionWorkdir = useCallback(
+    (sessionId: string, dir: string | null) => {
+      const scratch = isScratchPath(dir);
+      bumpWorkdirVersion(sessionId);
+      setOpen((o) =>
+        o[sessionId]
+          ? { ...o, [sessionId]: { ...o[sessionId], workdir: dir, workdir_is_scratch: scratch } }
+          : o,
+      );
+      setSummaries((list) =>
+        list.map((x) => (x.id === sessionId ? { ...x, workdir: dir, workdir_is_scratch: scratch } : x)),
+      );
+    },
+    [bumpWorkdirVersion],
+  );
+
+  const bindingWorkdirRef = useRef<Set<string>>(new Set());
+
+  const isBindingWorkdir = useCallback((id: string | null | undefined): boolean => {
+    return Boolean(id && bindingWorkdirRef.current.has(id));
+  }, []);
+
+  /** Persists a new project workspace onto an existing idle session in place (e.g. binding a scratch session). */
+  const bindSessionWorkdir = useCallback(
+    async (sessionId: string, dir: string): Promise<SessionSummary | null> => {
+      if (queueCtl.current!.isRunning(sessionId) || bindingWorkdirRef.current.has(sessionId)) return null;
+      const scope = accountKeyRef.current;
+      bindingWorkdirRef.current.add(sessionId);
+      bump((n) => n + 1);
+      try {
+        const saved = await agentApi.setWorkdir(sessionId, dir);
+        queueCtl.current!.updateSessionWorkdir(scope, sessionId, saved.workdir ?? null);
+        if (accountKeyRef.current !== scope) return null;
+        bumpWorkdirVersion(sessionId);
+        setOpen((o) =>
+          o[sessionId]
+            ? {
+                ...o,
+                [sessionId]: {
+                  ...o[sessionId],
+                  workdir: saved.workdir,
+                  base_workdir: saved.base_workdir,
+                  worktree_branch: saved.worktree_branch,
+                  workdir_is_scratch: saved.workdir_is_scratch,
+                },
+              }
+            : o,
+        );
+        setSummaries((list) => list.map((x) => (x.id === sessionId ? saved : x)));
+        if (saved.workdir && !saved.workdir_is_scratch) {
+          setWorkdir(saved.workdir, { trustNonScratch: saved.workdir_is_scratch === false });
+        }
+        return saved;
+      } finally {
+        bindingWorkdirRef.current.delete(sessionId);
+        bump((n) => n + 1);
+      }
+    },
+    [setWorkdir, bumpWorkdirVersion],
+  );
 
   const loadSessionIfNeeded = useCallback(async (id: string) => {
     const cached = openRef.current[id];
@@ -706,6 +855,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
       const turnEpoch = (sessionTurnEpochRef.current[id] ?? 0) + 1;
       sessionTurnEpochRef.current[id] = turnEpoch;
+      bumpWorkdirVersion(id);
 
       const nowMs = Date.now();
       const now = Math.floor(nowMs / 1000);
@@ -811,6 +961,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
         if (localOnlyFailure) return;
 
+        const refreshWorkdirVer = sessionWorkdirVersionRef.current[id] ?? 0;
         agentApi
           .session(id)
           .then((fresh) => {
@@ -819,18 +970,28 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             const newerTurnActive =
               sessionTurnEpochRef.current[id] !== turnEpoch ||
               queueCtl.current!.isRunning(id, scope);
+            // If workdir metadata advanced since refresh started (bindSessionWorkdir or newer Event::session), preserve it (H02)!
+            const preserveWorkdir = (sessionWorkdirVersionRef.current[id] ?? 0) !== refreshWorkdirVer;
             setOpen((o) => ({
               ...o,
-              [id]: mergeRefreshedSession(o[id], fresh, { preserveLiveTurns: newerTurnActive }),
+              [id]: mergeRefreshedSession(o[id], fresh, {
+                preserveLiveTurns: newerTurnActive,
+                preserveWorkdir,
+              }),
             }));
             setSummaries((list) =>
               list.map((x) =>
                 x.id === id
                   ? {
                       ...x,
-                      workdir: fresh.workdir,
-                      base_workdir: fresh.base_workdir,
-                      worktree_branch: fresh.worktree_branch,
+                      ...(preserveWorkdir
+                        ? {}
+                        : {
+                            workdir: fresh.workdir,
+                            base_workdir: fresh.base_workdir,
+                            worktree_branch: fresh.worktree_branch,
+                            workdir_is_scratch: fresh.workdir_is_scratch,
+                          }),
                       harness: fresh.harness,
                       model: fresh.model,
                     }
@@ -890,9 +1051,26 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               const changed = queueCtl.current!.markConsumed(scope, id, [e.item.id]);
               if (changed && accountKeyRef.current === scope) syncQueueState();
             }
+            if (e.type === 'session' && e.workdir !== undefined) {
+              queueCtl.current!.updateSessionWorkdir(scope, id, e.workdir ?? null);
+            }
             if (accountKeyRef.current !== scope) return;
             if (e.type === 'session') {
+              if (
+                e.workdir !== undefined ||
+                e.base_workdir !== undefined ||
+                e.worktree_branch !== undefined ||
+                e.workdir_is_scratch !== undefined
+              ) {
+                bumpWorkdirVersion(id);
+              }
               setWorktreePendingFlag(id, false);
+              const prevSession = openRef.current[id] ?? summariesRef.current.find((x) => x.id === id);
+              const prevWorkdir = prevSession?.workdir;
+              const nextScratch =
+                e.workdir_is_scratch !== undefined ? e.workdir_is_scratch : isScratchPath(e.workdir);
+              const nextWorktreeBranch =
+                e.worktree_branch !== undefined ? e.worktree_branch : prevSession?.worktree_branch;
               setOpen((o) => {
                 const s = o[id];
                 if (!s) return o;
@@ -903,6 +1081,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                     workdir: e.workdir !== undefined ? e.workdir : s.workdir,
                     base_workdir: e.base_workdir !== undefined ? e.base_workdir : s.base_workdir,
                     worktree_branch: e.worktree_branch !== undefined ? e.worktree_branch : s.worktree_branch,
+                    workdir_is_scratch: e.workdir !== undefined ? nextScratch : s.workdir_is_scratch,
                     harness: e.harness ?? s.harness,
                     model: e.model ?? s.model,
                   },
@@ -916,12 +1095,27 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                         workdir: e.workdir !== undefined ? e.workdir : x.workdir,
                         base_workdir: e.base_workdir !== undefined ? e.base_workdir : x.base_workdir,
                         worktree_branch: e.worktree_branch !== undefined ? e.worktree_branch : x.worktree_branch,
+                        workdir_is_scratch: e.workdir !== undefined ? nextScratch : x.workdir_is_scratch,
                         harness: e.harness ?? x.harness,
                         model: e.model ?? x.model,
                       }
                     : x,
                 ),
               );
+              // Never pollute global default/recent dirs with managed worktree checkouts (H03) or
+              // silently hijack global workdir when a historical session emits its unchanged workdir (H01).
+              if (nextWorktreeBranch) {
+                if (e.base_workdir && !isScratchPath(e.base_workdir)) {
+                  recordRecentWorkdir(e.base_workdir);
+                }
+              } else if (e.workdir && !nextScratch) {
+                const trustNonScratch = e.workdir_is_scratch === false;
+                if (id === currentIdRef.current && prevWorkdir !== undefined && prevWorkdir !== e.workdir) {
+                  setWorkdir(e.workdir, { trustNonScratch });
+                } else {
+                  recordRecentWorkdir(e.workdir, { trustNonScratch });
+                }
+              }
               return;
             }
             patchLast(id, (t) => applyEvent(t, e));
@@ -963,7 +1157,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         return true;
       }
     },
-    [lang, update, setWorktreePendingFlag, syncQueueState, dispatchAutoFollowUp, setDrafts],
+    [lang, update, setWorktreePendingFlag, syncQueueState, dispatchAutoFollowUp, setDrafts, setWorkdir, recordRecentWorkdir, bumpWorkdirVersion],
   );
   dispatchSendRef.current = dispatchSend;
 
@@ -983,7 +1177,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     ): Promise<boolean> => {
       const slot = overrides?.slot ?? 'primary';
       const baseId = overrides?.sessionId !== undefined ? overrides.sessionId : slot === 'split' ? splitId : currentId;
-      if (baseId && queueCtl.current!.isRunning(baseId)) return false;
+      if (baseId && (queueCtl.current!.isRunning(baseId) || bindingWorkdirRef.current.has(baseId))) return false;
 
       if (baseId && !openRef.current[baseId]) {
         await loadSessionIfNeeded(baseId);
@@ -1050,6 +1244,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       if (!target) {
         return send(prompt, images, { slot, sessionId: null });
       }
+      if (bindingWorkdirRef.current.has(target)) return false;
       if (!queueCtl.current!.isRunning(target, scope)) {
         return send(prompt, images, { slot, sessionId: target });
       }
@@ -1279,6 +1474,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     async (id: string) => {
       const scope = accountKeyRef.current;
       delete sessionTurnEpochRef.current[id];
+      delete sessionWorkdirVersionRef.current[id];
       queueCtl.current!.deleteSession(scope, id);
       syncQueueState();
       await agentApi.deleteSession(id).catch(() => {});
@@ -1331,6 +1527,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     selectSplit,
     hasActiveWork,
     isRunning: (id: string | null) => queueCtl.current!.isRunning(id),
+    isBindingWorkdir,
     isAwaitingInput,
     isWorktreePending: (id: string | null) => !!id && pendingWorktrees.has(id),
     isUnread: (id: string) => unread.has(id),
@@ -1338,6 +1535,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     update,
     draft: drafts[draftKey] ?? EMPTY_DRAFT,
     setDraft,
+    clearPinnedPrimaryNewDraft,
     getDraftFor,
     setDraftFor,
     getQueuedSteers,
@@ -1355,6 +1553,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     recentWorkdirs,
     setWorkdir,
     setSessionWorkdir,
+    bindSessionWorkdir,
     clarify,
     setClarify,
     useWorktree,

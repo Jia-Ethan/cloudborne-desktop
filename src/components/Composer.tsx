@@ -1,6 +1,8 @@
-import { useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import type { AgentModels, Attachment } from '../agent';
+import { api } from '../api';
 import { useI18n } from '../i18n';
+import { applyMentionChoice, findMentionAtCaret, type MentionMatch } from '../mention';
 import { MAX_ATTACHMENTS_PER_TURN } from '../steerQueue';
 import type { Agent } from '../useAgent';
 import { FloatingMenu } from './FloatingMenu';
@@ -36,6 +38,7 @@ export function Composer({
   continuing,
   slot = 'primary',
   sessionId,
+  workdir,
   harnessOverride,
   onHarnessChange,
   modelsOverride,
@@ -46,6 +49,7 @@ export function Composer({
   continuing: boolean;
   slot?: 'primary' | 'split';
   sessionId?: string | null;
+  workdir?: string | null;
   harnessOverride?: string;
   onHarnessChange?: (h: string) => void;
   modelsOverride?: AgentModels | null;
@@ -70,15 +74,87 @@ export function Composer({
       ? (f: (d: typeof currentDraft) => typeof currentDraft) => agent.setDraftFor(targetSessionId, f)
       : agent.setDraft;
 
-  const { text: draft, images } = currentDraft;
+  const { text: draft, images, workdir: pinnedDraftWorkdir } = currentDraft;
   const setImages = (f: (cur: Attachment[]) => Attachment[]) => updateDraft((d) => ({ ...d, images: f(d.images) }));
+  // Pin new-task drafts to the directory where `@file` mentions were chosen so another pane's Event::session cannot silently retarget them (H01).
+  const composerWorkdir = !targetSessionId && pinnedDraftWorkdir !== undefined ? pinnedDraftWorkdir : workdir;
   const [dropping, setDropping] = useState(false);
   const [harnessMenu, setHarnessMenu] = useState(false);
+  const [mention, setMention] = useState<MentionMatch | null>(null);
+  const [mentionState, setMentionState] = useState<{ key: string | null; files: string[]; loading: boolean }>({
+    key: null,
+    files: [],
+    loading: false,
+  });
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionReqRef = useRef(0);
   const harnessTriggerRef = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const running = agent.isRunning(targetSessionId);
+  const bindingWorkdir = agent.isBindingWorkdir(targetSessionId);
   const queued = agent.getQueuedSteers(targetSessionId);
+
+  const mentionOpen = Boolean(mention && composerWorkdir);
+  const mentionKey = mention && composerWorkdir ? `${composerWorkdir}\0${mention.query}` : null;
+  const mentionFresh = mentionKey !== null && mentionState.key === mentionKey && !mentionState.loading;
+  const mentionLoading = mentionKey !== null && (mentionState.key !== mentionKey || mentionState.loading);
+  const mentionFiles = mentionFresh ? mentionState.files : [];
+
+  useEffect(() => {
+    if (!mention || !composerWorkdir || !mentionKey) {
+      mentionReqRef.current++;
+      setMentionState({ key: null, files: [], loading: false });
+      setMentionIndex(0);
+      return;
+    }
+    const reqId = ++mentionReqRef.current;
+    // Immediately clear stale candidates so Enter/Tab during debounce cannot pick an outdated file (M5).
+    setMentionState({ key: mentionKey, files: [], loading: true });
+    setMentionIndex(0);
+    const timer = window.setTimeout(() => {
+      void api
+        .workbenchSearchFiles(composerWorkdir, mention.query, 12)
+        .then((files) => {
+          if (reqId !== mentionReqRef.current) return;
+          setMentionState({ key: mentionKey, files, loading: false });
+          setMentionIndex(0);
+        })
+        .catch(() => {
+          if (reqId !== mentionReqRef.current) return;
+          setMentionState({ key: mentionKey, files: [], loading: false });
+        });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [mention, composerWorkdir, mentionKey]);
+
+  const syncMention = (nextText: string, caret: number | null) => {
+    if (!composerWorkdir || caret === null) {
+      setMention(null);
+      return;
+    }
+    setMention(findMentionAtCaret(nextText, caret));
+  };
+
+  const pickMention = (relPath: string) => {
+    if (!mention) return;
+    const applied = applyMentionChoice(draft, mention, relPath);
+    const lockedDir = !targetSessionId ? (composerWorkdir ?? null) : undefined;
+    setMention(null);
+    setMentionState({ key: null, files: [], loading: false });
+    updateDraft((d) => ({
+      ...d,
+      text: applied.text,
+      ...(lockedDir !== undefined ? { workdir: lockedDir } : {}),
+    }));
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(applied.caret, applied.caret);
+      }
+    });
+  };
 
   const slotModels = modelsOverride !== undefined ? modelsOverride : slot === 'split' ? agent.splitModels : agent.models;
   const slotModel = modelOverride !== undefined ? modelOverride : slot === 'split' ? agent.splitModel : agent.model;
@@ -91,8 +167,8 @@ export function Composer({
     (slot === 'split' ? agent.splitHarness : agent.harness);
 
   const hasInput = draft.trim() !== '' || images.length > 0;
-  const canSend = !running && !!slotModel && hasInput;
-  const canSteer = running && !!targetSessionId && hasInput;
+  const canSend = !running && !bindingWorkdir && !!slotModel && hasInput;
+  const canSteer = running && !bindingWorkdir && !!targetSessionId && hasInput;
   const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin || h.id === activeHarness);
 
   const add = async (files: FileList | File[]) => {
@@ -104,6 +180,8 @@ export function Composer({
     if (!canSend) return;
     const promptText = draft.trim();
     const promptImages = images;
+    const promptWorkdir = pinnedDraftWorkdir;
+    const targetWorkdir = composerWorkdir;
     updateDraft(() => ({ text: '', images: [] }));
     void agent
       .send(promptText, promptImages, {
@@ -111,10 +189,20 @@ export function Composer({
         sessionId: targetSessionId,
         harness: activeHarness,
         model: slotModel,
+        // Keep new-session execution locked to the exact workdir displayed & used for @mentions (H7, H01).
+        ...(!targetSessionId && targetWorkdir !== undefined ? { workdir: targetWorkdir } : {}),
       })
       .then((accepted) => {
         if (!accepted) {
-          updateDraft((cur) => (cur.text || cur.images.length ? cur : { text: promptText, images: promptImages }));
+          updateDraft((cur) =>
+            cur.text || cur.images.length
+              ? cur
+              : {
+                  text: promptText,
+                  images: promptImages,
+                  ...(promptWorkdir !== undefined ? { workdir: promptWorkdir } : {}),
+                },
+          );
         }
       });
   };
@@ -217,6 +305,35 @@ export function Composer({
           ))}
         </div>
       )}
+      {mentionOpen && (
+        <div className="cb-mention-menu" role="listbox" aria-label={t('wb.mentionLabel')}>
+          <div className="menu-label">{t('wb.mentionLabel')}</div>
+          {mentionLoading ? (
+            <div className="cb-mention-empty">{t('wb.mentionLoading')}</div>
+          ) : mentionFiles.length === 0 ? (
+            <div className="cb-mention-empty">{t('wb.mentionEmpty')}</div>
+          ) : (
+            mentionFiles.map((file, idx) => (
+              <button
+                key={file}
+                type="button"
+                role="option"
+                aria-selected={idx === mentionIndex}
+                className={`menu-item cb-mention-item ${idx === mentionIndex ? 'is-active' : ''}`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  pickMention(file);
+                }}
+                onMouseEnter={() => setMentionIndex(idx)}
+              >
+                <Icon name="file" className="size-3.5 shrink-0 text-ink-3" />
+                <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{file}</span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+
       <textarea
         ref={textareaRef}
         value={draft}
@@ -229,7 +346,22 @@ export function Composer({
               ? t('agent.placeholderContinue')
               : t('wb.placeholder')
         }
-        onChange={(e) => updateDraft((d) => ({ ...d, text: e.target.value }))}
+        onChange={(e) => {
+          const val = e.target.value;
+          updateDraft((d) => ({
+            ...d,
+            text: val,
+            ...(val.trim() === '' && d.images.length === 0 ? { workdir: undefined } : {}),
+          }));
+          syncMention(val, e.target.selectionStart);
+        }}
+        onClick={(e) => syncMention(draft, e.currentTarget.selectionStart)}
+        onKeyUp={(e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+            syncMention(draft, e.currentTarget.selectionStart);
+          }
+        }}
+        onBlur={() => setMention(null)}
         onPaste={(e: ClipboardEvent) => {
           const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
           if (files.length) {
@@ -239,6 +371,35 @@ export function Composer({
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229) return;
+          if (mentionOpen) {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setMention(null);
+              return;
+            }
+            if (mentionLoading) {
+              if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                return;
+              }
+            } else if (mentionFiles.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setMentionIndex((i) => (i + 1) % mentionFiles.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setMentionIndex((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+                return;
+              }
+              if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                pickMention(mentionFiles[mentionIndex] ?? mentionFiles[0]);
+                return;
+              }
+            }
+          }
           if (e.key === 'ArrowUp' && draft === '' && images.length === 0 && queued.length > 0) {
             e.preventDefault();
             void recallSteer();
@@ -251,12 +412,14 @@ export function Composer({
           }
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
+            setMention(null);
             if (running) submitSteer(true);
             else submit();
             return;
           }
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
+            setMention(null);
             if (running) submitSteer(false);
             else submit();
           }

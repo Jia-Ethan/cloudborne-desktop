@@ -1,11 +1,23 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentApi, applyEvent, isTurnAwaitingInput, toBlocks, type AgentItem, type AgentModels, type Session, type Turn } from './agent';
+import {
+  agentApi,
+  applyEvent,
+  isScratchPath,
+  isScratchWorkdir,
+  isTurnAwaitingInput,
+  toBlocks,
+  type AgentItem,
+  type AgentModels,
+  type Session,
+  type Turn,
+} from './agent';
 import { formatElapsed, formatStreamedVolume, resolveEffectivePhase } from './components/AgentStatusLine';
 import { normalizeQuestionOptions } from './components/Conversation';
 import { normalizeRelPath, parentRelDir } from './components/InspectorDrawer';
-import { loadScopedWorkdir, mergeRefreshedSession, pickPreferredDefaultModel, resolveTurnRouting, saveScopedWorkdir, useAgent } from './useAgent';
+import { applyMentionChoice, findMentionAtCaret, formatMentionToken } from './mention';
+import { loadRecentWorkdirs, loadScopedWorkdir, mergeRefreshedSession, pickPreferredDefaultModel, resolveTurnRouting, saveScopedWorkdir, useAgent } from './useAgent';
 
 const turn = (items: AgentItem[] = []): Turn => ({ prompt: 'p', images: [], items, status: 'running' });
 
@@ -614,5 +626,370 @@ describe('useAgent IPC ordering', () => {
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.calls[1][0]).toMatchObject({ prompt: 'first-A' });
     expect(agent.getQueuedSteers(id).map((q) => q.prompt)).toEqual(['second-B']);
+  });
+
+  it('P0: binds a scratch session to a real workspace in place and syncs mid-turn Event::session switches', async () => {
+    const { send } = await mount();
+    const scratchDir = '/Users/ethan/Library/Application Support/cn.cloudborne.desktop/agent/projects/91eb5301-f0af-43e3-b2da-e2391614b023';
+    const setWorkdirSpy = vi.spyOn(agentApi, 'setWorkdir').mockResolvedValue({
+      id: 'placeholder',
+      title: 'start',
+      updated_at: 100,
+      workdir: '/Users/ethan/Projects/real-repo',
+      base_workdir: null,
+      worktree_branch: null,
+      workdir_is_scratch: false,
+      harness: 'builtin',
+      model: 'base',
+    });
+
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    setWorkdirSpy.mockResolvedValueOnce({
+      id,
+      title: 'start',
+      updated_at: 100,
+      workdir: '/Users/ethan/Projects/real-repo',
+      base_workdir: null,
+      worktree_branch: null,
+      workdir_is_scratch: false,
+      harness: 'builtin',
+      model: 'base',
+    });
+
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: scratchDir, workdir_is_scratch: true });
+      emit({ type: 'done' });
+    });
+    expect(agent.current?.workdir_is_scratch).toBe(true);
+    expect(agent.workdir).toBeNull();
+    expect(agent.recentWorkdirs).toEqual([]);
+
+    await act(async () => {
+      const bound = await agent.bindSessionWorkdir(id, '/Users/ethan/Projects/real-repo');
+      expect(bound?.workdir).toBe('/Users/ethan/Projects/real-repo');
+    });
+    expect(setWorkdirSpy).toHaveBeenCalledWith(id, '/Users/ethan/Projects/real-repo');
+    expect(agent.current?.workdir).toBe('/Users/ethan/Projects/real-repo');
+    expect(agent.current?.workdir_is_scratch).toBe(false);
+    expect(agent.workdir).toBe('/Users/ethan/Projects/real-repo');
+    expect(agent.recentWorkdirs).toEqual(['/Users/ethan/Projects/real-repo']);
+
+    // Mid-turn set_workspace tool emits a new non-scratch Event::session
+    await act(async () => { await agent.send('switch repo', []); });
+    await act(async () => {
+      const emit = send.mock.calls[1][1];
+      emit({ type: 'session', workdir: '/Users/ethan/Projects/other-repo', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+    expect(agent.current?.workdir).toBe('/Users/ethan/Projects/other-repo');
+    expect(agent.workdir).toBe('/Users/ethan/Projects/other-repo');
+    expect(agent.recentWorkdirs[0]).toBe('/Users/ethan/Projects/other-repo');
+  });
+
+  it('H8: mid-turn Event::session workdir switch updates queued steer follow-up routing so it never reverts to old workdir', async () => {
+    const { send } = await mount();
+    vi.spyOn(agentApi, 'steer').mockResolvedValue({ accepted: false });
+
+    await act(async () => { await agent.send('start in A', [], { workdir: '/projects/repo-a' }); });
+    const id = agent.currentId!;
+
+    // User queues a follow-up while running in A (backend rejects steer -> local queue)
+    await act(async () => { await agent.steer('follow up after switch', []); });
+
+    // Tool switches session mid-turn from A -> B
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: '/projects/repo-b', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+
+    // Auto-dispatched follow-up MUST use `/projects/repo-b`, never stale `/projects/repo-a`!
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toMatchObject({
+      session: id,
+      prompt: 'follow up after switch',
+      workdir: '/projects/repo-b',
+    });
+  });
+
+  it('H9: blocks concurrent send while bindSessionWorkdir is in flight, then allows send with new workdir', async () => {
+    const { send } = await mount();
+    const bindReply = deferred<import('./agent').SessionSummary>();
+    vi.spyOn(agentApi, 'setWorkdir').mockReturnValueOnce(bindReply.promise);
+
+    await act(async () => { await agent.send('start scratch', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: '/tmp/agent/projects/91eb5301-f0af-43e3-b2da-e2391614b023', workdir_is_scratch: true });
+      emit({ type: 'done' });
+    });
+
+    let binding!: Promise<import('./agent').SessionSummary | null>;
+    act(() => { binding = agent.bindSessionWorkdir(id, '/projects/bound'); });
+    expect(agent.isBindingWorkdir(id)).toBe(true);
+
+    // Concurrent send while binding is in flight must be rejected cleanly
+    let sendAccepted = true;
+    await act(async () => { sendAccepted = await agent.send('race turn', []); });
+    expect(sendAccepted).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      bindReply.resolve({
+        id,
+        title: 'start scratch',
+        updated_at: 200,
+        workdir: '/projects/bound',
+        base_workdir: null,
+        worktree_branch: null,
+        workdir_is_scratch: false,
+        harness: 'builtin',
+        model: 'base',
+      });
+      await binding;
+    });
+    expect(agent.isBindingWorkdir(id)).toBe(false);
+
+    // After binding completes, send succeeds with the bound directory
+    await act(async () => { sendAccepted = await agent.send('after bind', []); });
+    expect(sendAccepted).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][0]).toMatchObject({ session: id, workdir: '/projects/bound' });
+  });
+
+  it('H01: historical primary Event::session does not hijack global workdir away from B', async () => {
+    const { send } = await mount();
+    // Start a session in repo A and finish it
+    await act(async () => { await agent.send('in A', [], { workdir: '/repo-A' }); });
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: '/repo-A', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+    // User sets global workdir to B (e.g. for new split pane)
+    act(() => agent.setWorkdir('/repo-B'));
+    expect(agent.workdir).toBe('/repo-B');
+
+    // Continuing primary session in A emits Event::session with unchanged workdir A
+    await act(async () => { await agent.send('continue in A', []); });
+    await act(async () => {
+      const emit = send.mock.calls[1][1];
+      emit({ type: 'session', workdir: '/repo-A', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+    // Global workdir MUST remain `/repo-B` so empty split pane still targets `/repo-B`!
+    expect(agent.workdir).toBe('/repo-B');
+  });
+
+  it('H02: late agentApi.session refresh after bindSessionWorkdir or mid-turn switch never reverts workdir', async () => {
+    const { send, session } = await mount();
+    const staleRefresh = deferred<Session>();
+    session.mockReturnValueOnce(staleRefresh.promise);
+
+    const scratchDir = '/tmp/agent/projects/91eb5301-f0af-43e3-b2da-e2391614b023';
+    await act(async () => { await agent.send('turn 1', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: scratchDir, workdir_is_scratch: true });
+      emit({ type: 'done' });
+    });
+
+    // User binds scratch session to `/repo-real` BEFORE the turn-1 refresh returns!
+    vi.spyOn(agentApi, 'setWorkdir').mockResolvedValueOnce({
+      id,
+      title: 'turn 1',
+      updated_at: 200,
+      workdir: '/repo-real',
+      base_workdir: null,
+      worktree_branch: null,
+      workdir_is_scratch: false,
+      harness: 'builtin',
+      model: 'base',
+    });
+    await act(async () => { await agent.bindSessionWorkdir(id, '/repo-real'); });
+    expect(agent.current?.workdir).toBe('/repo-real');
+    expect(agent.current?.workdir_is_scratch).toBe(false);
+
+    // Late turn-1 disk snapshot arrives still claiming scratchDir
+    await act(async () => {
+      staleRefresh.resolve({
+        id,
+        title: 'turn 1',
+        updated_at: 100,
+        workdir: scratchDir,
+        workdir_is_scratch: true,
+        turns: [{ prompt: 'turn 1', images: [], items: [], status: 'done' }],
+      });
+      await Promise.resolve();
+    });
+
+    // Both open session AND summary MUST preserve `/repo-real` and `workdir_is_scratch: false`!
+    expect(agent.current?.workdir).toBe('/repo-real');
+    expect(agent.current?.workdir_is_scratch).toBe(false);
+    expect(agent.summaries.find((s) => s.id === id)?.workdir).toBe('/repo-real');
+    expect(agent.summaries.find((s) => s.id === id)?.workdir_is_scratch).toBe(false);
+  });
+
+  it('H03: managed worktree checkout never pollutes global workdir or recentWorkdirs', async () => {
+    const { send } = await mount();
+    act(() => agent.setWorkdir('/projects/main-repo'));
+
+    await act(async () => {
+      await agent.send('isolated work', [], { workdir: '/projects/main-repo', useWorktree: true });
+    });
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({
+        type: 'session',
+        workdir: '/tmp/cloudborne-work-abc123',
+        base_workdir: '/projects/main-repo',
+        worktree_branch: 'cb/task-abc123',
+        workdir_is_scratch: false,
+      });
+      emit({ type: 'done' });
+    });
+
+    expect(agent.current?.workdir).toBe('/tmp/cloudborne-work-abc123');
+    expect(agent.current?.worktree_branch).toBe('cb/task-abc123');
+    // Global workdir and recentWorkdirs MUST keep `/projects/main-repo`, NEVER `/tmp/cloudborne-work-abc123`!
+    expect(agent.workdir).toBe('/projects/main-repo');
+    expect(agent.recentWorkdirs).toEqual(['/projects/main-repo']);
+  });
+
+  it('L02: explicit backend workdir_is_scratch: false preserves global workdir even when path looks scratch-shaped', async () => {
+    const { send } = await mount();
+    const scratchShapedReal = '/Users/ethan/Library/Application Support/cn.cloudborne.desktop/agent/projects/91eb5301-f0af-43e3-b2da-e2391614b023';
+    await act(async () => { await agent.send('start', []); });
+    const id = agent.currentId!;
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: '/other', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+
+    vi.spyOn(agentApi, 'setWorkdir').mockResolvedValueOnce({
+      id,
+      title: 'start',
+      updated_at: 300,
+      workdir: scratchShapedReal,
+      base_workdir: null,
+      worktree_branch: null,
+      workdir_is_scratch: false,
+      harness: 'builtin',
+      model: 'base',
+    });
+    await act(async () => { await agent.bindSessionWorkdir(id, scratchShapedReal); });
+    expect(agent.workdir).toBe(scratchShapedReal);
+    expect(agent.recentWorkdirs[0]).toBe(scratchShapedReal);
+    // L02: persists trusted backend non-scratch classification across app reload and re-selection from recent projects!
+    expect(loadScopedWorkdir('global:1')).toBe(scratchShapedReal);
+    expect(loadRecentWorkdirs('global:1')[0]).toBe(scratchShapedReal);
+    act(() => agent.setWorkdir('/projects/another'));
+    expect(agent.workdir).toBe('/projects/another');
+    act(() => agent.setWorkdir(scratchShapedReal, { trustNonScratch: true }));
+    expect(agent.workdir).toBe(scratchShapedReal);
+  });
+
+  it('H01: clearPinnedPrimaryNewDraft prevents stale A-pinned new-task draft from running in A after switching from historical C to B', async () => {
+    const { send } = await mount();
+    // 1. Pin new-task draft to /repo-A
+    act(() => {
+      agent.setWorkdir('/repo-A');
+      agent.setDraft(() => ({ text: 'check @notes.md', images: [], workdir: '/repo-A' }));
+    });
+    expect(agent.draft).toEqual({ text: 'check @notes.md', images: [], workdir: '/repo-A' });
+
+    // 2. Switch to historical session C
+    await act(async () => { await agent.send('history in C', [], { workdir: '/repo-C' }); });
+    await act(async () => {
+      const emit = send.mock.calls[0][1];
+      emit({ type: 'session', workdir: '/repo-C', workdir_is_scratch: false });
+      emit({ type: 'done' });
+    });
+
+    // 3. From historical C, explicitly pick /repo-B -> clears stale A-pinned new-task draft and selects null
+    await act(async () => {
+      agent.setWorkdir('/repo-B');
+      agent.clearPinnedPrimaryNewDraft('/repo-B');
+      await agent.select(null);
+    });
+    expect(agent.workdir).toBe('/repo-B');
+    expect(agent.draft).toEqual({ text: '', images: [] });
+  });
+});
+
+describe('scratch workspace & @file mention helpers', () => {
+  it('detects scratch UUID paths across macOS/Windows, trusts explicit backend boolean (L2), and filters scoped storage', () => {
+    const macScratch = '/Users/ethan/Library/Application Support/cn.cloudborne.desktop/agent/projects/91eb5301-f0af-43e3-b2da-e2391614b023';
+    const winScratch = 'C:\\Users\\ethan\\AppData\\Roaming\\cn.cloudborne.desktop\\agent\\projects\\91eb5301-f0af-43e3-b2da-e2391614b023';
+    expect(isScratchPath(macScratch)).toBe(true);
+    expect(isScratchPath(winScratch)).toBe(true);
+    expect(isScratchPath('/Users/ethan/Documents/cloudborne-suite')).toBe(false);
+    expect(isScratchWorkdir({ workdir: '/tmp/real', workdir_is_scratch: true })).toBe(true);
+    expect(isScratchWorkdir({ workdir: macScratch })).toBe(true);
+    // L2: explicit backend `workdir_is_scratch: false` MUST win even if path shape looks like scratch
+    expect(isScratchWorkdir({ workdir: macScratch, workdir_is_scratch: false })).toBe(false);
+    expect(isScratchWorkdir({ workdir: '/Users/ethan/Documents/cloudborne-suite', workdir_is_scratch: false })).toBe(false);
+
+    const store = new Map<string, string>();
+    const prev = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    try {
+      saveScopedWorkdir('cn:1', macScratch);
+      expect(loadScopedWorkdir('cn:1')).toBeNull();
+      store.set('cloudborne.agent.workdir.cn:1', macScratch);
+      expect(loadScopedWorkdir('cn:1')).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prev });
+    }
+  });
+
+  it('extracts and applies @file mentions at caret while ignoring email addresses', () => {
+    expect(findMentionAtCaret('@src/App', 8)).toEqual({ start: 0, end: 8, query: 'src/App' });
+    expect(findMentionAtCaret('看下 @work', 8)).toEqual({ start: 3, end: 8, query: 'work' });
+    expect(findMentionAtCaret('检查（@bench', 9)).toEqual({ start: 3, end: 9, query: 'bench' });
+    expect(findMentionAtCaret('email foo@bar.com', 17)).toBeNull();
+    expect(findMentionAtCaret('@foo bar', 8)).toBeNull();
+
+    const text = '请帮我修改 @work 和测试';
+    const match = findMentionAtCaret(text, 11)!;
+    expect(match).toEqual({ start: 6, end: 11, query: 'work' });
+    expect(applyMentionChoice(text, match, 'src/components/WorkbenchView.tsx')).toEqual({
+      text: '请帮我修改 @src/components/WorkbenchView.tsx 和测试',
+      caret: 40,
+    });
+    const endMatch = findMentionAtCaret('看看 @app', 7)!;
+    expect(applyMentionChoice('看看 @app', endMatch, 'src/App.tsx')).toEqual({
+      text: '看看 @src/App.tsx ',
+      caret: 16,
+    });
+    // M4 / M01: quote & escape filenames with spaces, `@`, quotes, or trailing punctuation
+    expect(formatMentionToken('docs/v2.md')).toBe('@docs/v2.md');
+    expect(formatMentionToken('docs/report 2026.md')).toBe('@"docs/report 2026.md"');
+    expect(formatMentionToken('notes@2.md')).toBe('@"notes@2.md"');
+    expect(formatMentionToken('draft (copy)')).toBe('@"draft (copy)"');
+    expect(formatMentionToken('results[1]')).toBe('@"results[1]"');
+    expect(formatMentionToken('plan!')).toBe('@"plan!"');
+    expect(formatMentionToken('plan；')).toBe('@"plan；"');
+    expect(formatMentionToken('plan”')).toBe('@"plan”"');
+    expect(formatMentionToken('plan’')).toBe('@"plan’"');
+    expect(formatMentionToken('a"b.txt')).toBe('@"a\\"b.txt"');
+    expect(formatMentionToken('.hidden.md')).toBe('@.hidden.md');
+    const spaced = findMentionAtCaret('检查 @rep', 7)!;
+    expect(applyMentionChoice('检查 @rep', spaced, 'docs/report 2026.md')).toEqual({
+      text: '检查 @"docs/report 2026.md" ',
+      caret: 26,
+    });
   });
 });

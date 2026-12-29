@@ -111,6 +111,7 @@ enum Drain {
 #[derive(Default)]
 struct RunState {
     turns: HashMap<RunKey, RunningTurn>,
+    mutating: HashSet<RunKey>,
     exec_approvals: HashSet<RunKey>,
     auto_updating: bool,
 }
@@ -123,6 +124,17 @@ pub struct Runs {
 }
 
 pub type SharedRuns = Arc<Runs>;
+
+pub struct WorkdirChange<'a> {
+    runs: &'a Runs,
+    key: RunKey,
+}
+
+impl Drop for WorkdirChange<'_> {
+    fn drop(&mut self) {
+        self.runs.state().mutating.remove(&self.key);
+    }
+}
 
 pub struct AutoUpdateGuard<'a> {
     runs: &'a Runs,
@@ -149,13 +161,23 @@ impl Runs {
     }
 
     pub fn has_active(&self) -> bool {
-        !self.state().turns.is_empty()
+        let state = self.state();
+        !state.turns.is_empty() || !state.mutating.is_empty()
+    }
+
+    pub fn try_begin_workdir_change(&self, owner: &store::Owner, id: &str) -> Result<WorkdirChange<'_>> {
+        let key = (owner.clone(), id.to_owned());
+        let mut state = self.state();
+        if state.auto_updating || state.turns.contains_key(&key) || !state.mutating.insert(key.clone()) {
+            return Err(Error::Other(tr("该任务正忙", "This task is busy").into()));
+        }
+        Ok(WorkdirChange { runs: self, key })
     }
 
     /// Atomically verifies no turn is running and blocks new `reserve()` calls while an automatic update installs.
     pub fn try_begin_auto_update(&self) -> Option<AutoUpdateGuard<'_>> {
         let mut state = self.state();
-        if !state.turns.is_empty() || state.auto_updating {
+        if !state.turns.is_empty() || !state.mutating.is_empty() || state.auto_updating {
             return None;
         }
         state.auto_updating = true;
@@ -224,6 +246,10 @@ impl Reservation {
         }
     }
 
+    fn is_stopped(&self) -> bool {
+        self.runs.state().turns.get(&self.key).is_none_or(|turn| turn.stop.is_none())
+    }
+
     fn exec_allowed(&self) -> bool {
         self.runs.state().exec_approvals.contains(&self.key)
     }
@@ -261,7 +287,7 @@ pub fn reserve(runs: SharedRuns, owner: &store::Owner, id: &str) -> Result<Regis
                 tr("正在安装更新，应用即将重启", "Installing update; the app is restarting").into(),
             ));
         }
-        if state.turns.contains_key(&key) {
+        if state.turns.contains_key(&key) || state.mutating.contains(&key) {
             return Err(Error::Other(tr("该任务仍在运行", "This task is already running").into()));
         }
         state.turns.insert(key.clone(), RunningTurn {
@@ -406,7 +432,12 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
     let requested = opts.workdir.as_deref().filter(|s| !s.trim().is_empty());
     let legacy = session.thread_id.is_some() && requested.is_none()
         && session.workdir.is_none() && opts.harness.as_deref() == Some("codex");
-    let mut work = match requested.or(session.workdir.as_deref()) {
+    // A queued prompt may carry the folder from before a tool or picker switch.
+    // New sessions have no saved workdir yet.
+    if session.worktree_branch.is_some() && session.workdir.is_none() {
+        return Err(Error::Config("Missing worktree".into()));
+    }
+    let mut work = match session.workdir.as_deref().or(requested) {
         Some(dir) => workbench::directory(dir)?,
         None if legacy => workbench::directory(&tools::home_dir().to_string_lossy())?,
         None => {
@@ -415,18 +446,6 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
             workbench::directory(&dir.to_string_lossy())?
         }
     };
-    if session.worktree_branch.is_some() {
-        let path = session.workdir.as_deref().ok_or_else(|| Error::Config("Missing worktree".into()))?;
-        // Compare normalized paths even when the picker returns a symlink or an alias.
-        let same_base = session.base_workdir.as_deref().and_then(|p| workbench::directory(p).ok())
-            .is_some_and(|base| base == work);
-        if requested.is_none() || same_base || work == Path::new(path) {
-            work = workbench::directory(path)?;
-        } else {
-            session.base_workdir = None;
-            session.worktree_branch = None;
-        }
-    }
     if !legacy && opts.use_worktree == Some(true) && session.worktree_branch.is_none() {
         let created = workbench::create(&work, Some(&session.title)).await?;
         work = PathBuf::from(created.worktree_path);
@@ -441,11 +460,20 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
         opts.effort = "medium".into();
     }
     if !legacy {
+        // Creating a worktree can change folders here without going through apply_workdir.
+        if session.workdir != opts.workdir {
+            if let Some(previous) = session.turns.iter_mut().rev().nth(1) {
+                previous.workspace_changed = Some(true);
+            }
+        }
         session.workdir = opts.workdir.clone();
     }
     session.model = Some(opts.model.clone());
+    if let Some(turn) = session.turns.last_mut().filter(|turn| turn.status == "running") {
+        turn.model.clone_from(&session.model);
+    }
     session.harness = opts.harness.clone();
-    store::save_if_present(root, session)
+    store::save_if_present(root, session).map(|_| ())
 }
 
 /// Runs one turn to completion, streaming events to `ch` and recording the
@@ -458,7 +486,9 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
     let turn = store::Turn {
         prompt: opts.prompt.clone(),
+        model: Some(opts.model.clone()),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
+        workspace_changed: Some(false),
         items: vec![],
         status: "running".into(),
         failure: None,
@@ -887,6 +917,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workdir_change_excludes_reserve_and_releases_on_error_per_owner_and_task() {
+        let runs = SharedRuns::default();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
+        let other = store::Owner { account_id: 2, ..owner.clone() };
+        let change = || -> Result<()> {
+            let _guard = runs.try_begin_workdir_change(&owner, "one")?;
+            assert!(runs.has_active());
+            assert!(runs.try_begin_auto_update().is_none());
+            assert!(reserve(runs.clone(), &owner, "one").is_err());
+            assert!(runs.try_begin_workdir_change(&owner, "one").is_err());
+            assert!(reserve(runs.clone(), &owner, "two").is_ok());
+            assert!(reserve(runs.clone(), &other, "one").is_ok());
+            crate::workbench::directory("relative")?;
+            Ok(())
+        };
+        assert!(change().is_err());
+        assert!(!runs.has_active());
+        let active = reserve(runs.clone(), &owner, "one").unwrap();
+        assert!(runs.try_begin_workdir_change(&owner, "one").is_err());
+        drop(active);
+        assert!(runs.try_begin_workdir_change(&owner, "one").is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_followup_keeps_the_persisted_switch_even_if_old_folder_is_gone() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let owner = store::Owner { account_id: 3, origin: "test".into() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let begin = || store::begin_turn(root, &id, "task".into(), &owner,
+            serde_json::from_value(json!({"prompt":"test","status":"running"})).unwrap()).unwrap();
+        begin();
+        let selected = crate::workbench::directory(&root.to_string_lossy()).unwrap().display().to_string();
+        store::set_workdir(root, &id, &owner, selected.clone()).unwrap();
+        let mut next = begin();
+        let mut opts: SendOptions = serde_json::from_value(json!({
+            "session":id, "prompt":"continue", "workdir":root.join("old")
+        })).unwrap();
+        prepare_work(root, &mut opts, &mut next).await.unwrap();
+        assert_eq!(opts.workdir.as_ref(), Some(&selected));
+        assert_eq!(store::load_visible(root, &id, &owner).unwrap().workdir, opts.workdir);
+    }
+
+    #[test]
     fn has_active_until_the_last_reservation_drops() {
         let runs = SharedRuns::default();
         let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
@@ -937,7 +1012,7 @@ mod tests {
         let owner = store::Owner { account_id: 1, origin: "https://relay.example".into() };
         let id = uuid::Uuid::new_v4().to_string();
         let opts = serde_json::from_value(serde_json::json!({
-            "session": id, "prompt": "start", "workdir": tmp.path().join("missing")
+            "session": id, "prompt": "start", "model": "model-a", "workdir": tmp.path().join("missing")
         })).unwrap();
         let registered = reserve(SharedRuns::default(), &owner, &id).unwrap();
         let prep = Prepared {
@@ -956,6 +1031,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), "failed");
         let persisted = store::load_visible(tmp.path(), &id, &owner).unwrap();
         assert_eq!(persisted.turns[0].status, "failed");
+        assert_eq!(persisted.turns[0].model.as_deref(), Some("model-a"));
     }
 
     #[tokio::test]
@@ -1170,7 +1246,9 @@ mod tests {
         }));
         first.thread_id = Some("saved-thread".into());
         store::save_if_present(root, &first).unwrap();
+        assert!(store::set_workdir(root, &id, &owner, repo.display().to_string()).is_err());
         let mut next = begin();
+        assert_eq!(next.worktree_branch, first.worktree_branch);
         opts.workdir = Some(repo.join("../repo").display().to_string());
         prepare_work(root, &mut opts, &mut next).await.unwrap();
         assert_eq!(next.workdir, first.workdir);
@@ -1185,15 +1263,29 @@ mod tests {
         opts.harness = Some("builtin".into());
         opts.model = "deepseek-chat".into();
         prepare_work(root, &mut opts, &mut next).await.unwrap();
+        let saved = store::load_visible(root, &id, &owner).unwrap();
+        assert_eq!(saved.turns[0].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(saved.turns[1].model.as_deref(), Some("deepseek-chat"));
         assert!(next.thread_id.is_none());
         assert_eq!(next.workdir, first.workdir);
         let clean = PathBuf::from(next.workdir.unwrap());
         let runs = Runs::default();
         delete_at(root, &runs, owner.clone(), id.clone()).await.unwrap();
         assert!(!clean.exists());
-        let mut dirty = begin();
+        // A follow-up can opt into a worktree after images were sent in the base repo.
+        let mut base = begin();
         opts.workdir = Some(repo.display().to_string());
+        opts.use_worktree = Some(false);
+        base.turns[0].images.push("data:image/png;base64,SGk=".into());
+        base.turns[0].workspace_changed = Some(false);
+        prepare_work(root, &mut opts, &mut base).await.unwrap();
+        let mut dirty = begin();
+        opts.use_worktree = Some(true);
         prepare_work(root, &mut opts, &mut dirty).await.unwrap();
+        assert_ne!(base.workdir, dirty.workdir);
+        assert_eq!(dirty.turns[0].workspace_changed, Some(true));
+        let history = protocol::Wire::Chat.history(&dirty, &opts).unwrap();
+        assert_eq!(history.last().unwrap()["content"], opts.prompt);
         let file = Path::new(dirty.workdir.as_ref().unwrap()).join("pending.txt");
         std::fs::write(&file, "keep").unwrap();
         delete_at(root, &runs, owner.clone(), id.clone()).await.unwrap();

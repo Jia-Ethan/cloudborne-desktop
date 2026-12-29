@@ -24,6 +24,12 @@ pub struct Turn {
     /// Data URLs of the attached screenshots.
     #[serde(default)]
     pub images: Vec<String>,
+    /// The selected model for this turn, independent of later session changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    // Older transcripts only recorded the workspace approval question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_changed: Option<bool>,
     /// Codex items as `codex exec --json` reported them, latest version of each.
     #[serde(default)]
     pub items: Vec<Value>,
@@ -230,8 +236,8 @@ pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Tur
 /// Saves unless the session was deleted meanwhile (a running task whose
 /// session is deleted must not bring the file back). The title, pin and
 /// archive marks belong to the sidebar, so a rename during a run outlives
-/// the run's own saves.
-pub fn save_if_present(root: &Path, s: &Session) -> Result<()> {
+/// the run's own saves. Returns false if no matching session was written.
+pub fn save_if_present(root: &Path, s: &Session) -> Result<bool> {
     let _guard = lock_writes()?;
     match load(root, &s.id)? {
         Some(disk) if disk.account_id == s.account_id && disk.origin == s.origin => {
@@ -239,9 +245,10 @@ pub fn save_if_present(root: &Path, s: &Session) -> Result<()> {
             s.title = disk.title;
             s.pinned = disk.pinned;
             s.archived = disk.archived;
-            save(root, &s)
+            save(root, &s)?;
+            Ok(true)
         }
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
@@ -266,14 +273,30 @@ pub fn update(root: &Path, id: &str, owner: &Owner, patch: Patch) -> Result<Summ
     Ok(Summary::of(root, &s))
 }
 
+pub(super) fn ensure_switchable(session: &Session) -> Result<()> {
+    if session.worktree_branch.is_some() {
+        return Err(Error::Other("Cannot switch workspace in a managed worktree session".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn apply_workdir(root: &Path, session: &mut Session, workdir: String) {
+    if session.workdir.as_ref() != Some(&workdir) {
+        if let Some(turn) = session.turns.last_mut() {
+            turn.workspace_changed = Some(true);
+        }
+    }
+    session.workdir = Some(workdir);
+    session.thread_id = None;
+    session.base_workdir = None;
+    refresh_scratch(root, session);
+}
+
 pub fn set_workdir(root: &Path, id: &str, owner: &Owner, workdir: String) -> Result<Summary> {
     let _guard = lock_writes()?;
     let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
-    s.workdir = Some(workdir);
-    s.thread_id = None;
-    s.worktree_branch = None;
-    s.base_workdir = None;
-    refresh_scratch(root, &mut s);
+    ensure_switchable(&s)?;
+    apply_workdir(root, &mut s, workdir);
     save(root, &s)?;
     Ok(Summary::of(root, &s))
 }
@@ -413,6 +436,8 @@ mod tests {
         b.title = "Claude Code".into();
         b.turns.push(Turn {
             prompt: "it fails".into(),
+            model: None,
+            workspace_changed: Some(false),
             images: vec![],
             items: vec![serde_json::json!({"type": "agent_message", "text": format!("{} The CODEX provider block was missing.", "x ".repeat(40))})],
             status: "done".into(),
@@ -446,7 +471,7 @@ mod tests {
         let root = root.path();
         let owner = owner();
         let id = uuid::Uuid::new_v4().to_string();
-        let turn = || Turn { prompt: "private task".into(), images: vec![], items: vec![], status: "running".into(), failure: None };
+        let turn = || Turn { prompt: "private task".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None };
         let mut started = begin_turn(root, &id, "private task".into(), &owner, turn()).unwrap();
         assert_eq!(started.account_id, Some(owner.account_id));
         assert_eq!(started.origin.as_deref(), Some(owner.origin.as_str()));

@@ -87,8 +87,15 @@ export function InspectorDrawer({
   const consumedFocusSeqRef = useRef(0);
   const onGitCountChangeRef = useRef(onGitCountChange);
   onGitCountChangeRef.current = onGitCountChange;
-  // Preserves unsaved file drafts within the same workdir when hopping back to the file tree.
+  // Preserves unsaved file drafts and diff review comments per workdir so mid-turn workspace switches never discard them (M06).
+  const draftsByWorkdirRef = useRef<Record<string, Record<string, OpenEditorDocument>>>({});
   const draftsByPathRef = useRef<Record<string, OpenEditorDocument>>({});
+  const reviewCommentsByWorkdirRef = useRef<Record<string, DiffLineComment[]>>({});
+  const openDocByWorkdirRef = useRef<Record<string, OpenEditorDocument | null>>({});
+  const commentingByWorkdirRef = useRef<
+    Record<string, { line: { file: string; idx: number; code: string } | null; draft: string }>
+  >({});
+  const prevWorkdirRef = useRef<string | null>(workdir);
 
   // ---- Git Diff State ----
   const [gitInfo, setGitInfo] = useState<GitStatusInfo | null>(null);
@@ -113,10 +120,20 @@ export function InspectorDrawer({
 
   const fileDirty = openDoc !== null && openDoc.editRev !== openDoc.savedRev;
   const syncCachedUnsaved = useCallback(() => {
-    const dirty = Object.values(draftsByPathRef.current).some(
-      (doc) => doc.workdir === workdirRef.current && doc.editRev !== doc.savedRev,
+    const activeDir = workdirRef.current;
+    const dirtyInCurrent = Object.values(draftsByPathRef.current).some(
+      (doc) => doc.editRev !== doc.savedRev,
     );
-    setHasCachedUnsaved(dirty);
+    const dirtyInAnyOther = Object.entries(draftsByWorkdirRef.current).some(
+      ([dir, map]) => dir !== activeDir && Object.values(map).some((doc) => doc.editRev !== doc.savedRev),
+    );
+    const commentsInAnyOther = Object.entries(reviewCommentsByWorkdirRef.current).some(
+      ([dir, list]) => dir !== activeDir && list.length > 0,
+    );
+    const pendingCommentInAnyOther = Object.entries(commentingByWorkdirRef.current).some(
+      ([dir, entry]) => dir !== activeDir && entry.line !== null && entry.draft.trim() !== '',
+    );
+    setHasCachedUnsaved(dirtyInCurrent || dirtyInAnyOther || commentsInAnyOther || pendingCommentInAnyOther);
   }, []);
 
   const inspectorBusy =
@@ -197,32 +214,93 @@ export function InspectorDrawer({
     [workdir, onToast, t],
   );
 
+  const loadDirRef = useRef(loadDir);
+  loadDirRef.current = loadDir;
+  const reviewCommentsRef = useRef(reviewComments);
+  reviewCommentsRef.current = reviewComments;
+  const openDocRef = useRef(openDoc);
+  openDocRef.current = openDoc;
+  const commentingLineRef = useRef(commentingLine);
+  commentingLineRef.current = commentingLine;
+  const commentDraftRef = useRef(commentDraft);
+  commentDraftRef.current = commentDraft;
+
+  // Effect 1: Snapshot & restore unsaved per-workdir drafts only when `workdir` actually changes (M06-R1).
+  // Kept separate from directory loading so React StrictMode double-invoke & language switches never wipe drafts or drop initial load.
   useEffect(() => {
-    // Invalidate all in-flight reads from any previous project or base repo.
+    const prevDir = prevWorkdirRef.current;
+    if (prevDir === workdir) return;
+
+    if (prevDir) {
+      const dirtyDrafts: Record<string, OpenEditorDocument> = {};
+      for (const [path, doc] of Object.entries(draftsByPathRef.current)) {
+        if (doc.editRev !== doc.savedRev) dirtyDrafts[path] = doc;
+      }
+      if (Object.keys(dirtyDrafts).length > 0) draftsByWorkdirRef.current[prevDir] = dirtyDrafts;
+      else delete draftsByWorkdirRef.current[prevDir];
+
+      if (reviewCommentsRef.current.length > 0) reviewCommentsByWorkdirRef.current[prevDir] = reviewCommentsRef.current;
+      else delete reviewCommentsByWorkdirRef.current[prevDir];
+
+      // Only cache an open document if it has unsaved edits; clean files reload fresh from disk on return (M06-R1).
+      const prevOpen = openDocRef.current;
+      if (prevOpen && prevOpen.editRev !== prevOpen.savedRev) openDocByWorkdirRef.current[prevDir] = prevOpen;
+      else delete openDocByWorkdirRef.current[prevDir];
+
+      if (commentingLineRef.current !== null && commentDraftRef.current.trim() !== '') {
+        commentingByWorkdirRef.current[prevDir] = {
+          line: commentingLineRef.current,
+          draft: commentDraftRef.current,
+        };
+      } else {
+        delete commentingByWorkdirRef.current[prevDir];
+      }
+    }
+    prevWorkdirRef.current = workdir;
+
+    if (workdir) {
+      draftsByPathRef.current = draftsByWorkdirRef.current[workdir] ?? {};
+      delete draftsByWorkdirRef.current[workdir];
+      setReviewComments(reviewCommentsByWorkdirRef.current[workdir] ?? []);
+      delete reviewCommentsByWorkdirRef.current[workdir];
+      setOpenDoc(openDocByWorkdirRef.current[workdir] ?? null);
+      delete openDocByWorkdirRef.current[workdir];
+      const savedComment = commentingByWorkdirRef.current[workdir];
+      delete commentingByWorkdirRef.current[workdir];
+      setCommentingLine(savedComment?.line ?? null);
+      setCommentDraft(savedComment?.draft ?? '');
+    } else {
+      draftsByPathRef.current = {};
+      setReviewComments([]);
+      setOpenDoc(null);
+      setCommentingLine(null);
+      setCommentDraft('');
+    }
+    syncCachedUnsaved();
+    pendingFocusPathRef.current = null;
+    setTermHistory([]);
+  }, [workdir, syncCachedUnsaved]);
+
+  // Effect 2: Load directory listing for the active workdir (StrictMode-safe).
+  useEffect(() => {
     gitReqRef.current += 1;
     dirReqRef.current += 1;
     fileReadReqRef.current += 1;
-    pendingFocusPathRef.current = null;
-    draftsByPathRef.current = {};
-    setHasCachedUnsaved(false);
-    setReviewComments([]);
-    setCommentingLine(null);
-    setCommentDraft('');
-    setOpenDoc(null);
     setEntries([]);
     setCurrentDir('');
-    setTermHistory([]);
     if (workdir) {
-      void loadDir('');
+      void loadDirRef.current('');
     } else {
+      setFilesBusy(false);
       setGitInfo(null);
     }
     return () => {
       gitReqRef.current += 1;
       dirReqRef.current += 1;
       fileReadReqRef.current += 1;
+      setFilesBusy(false);
     };
-  }, [workdir, loadDir]);
+  }, [workdir]);
 
   useEffect(() => {
     if (!focusDiffFile || focusDiffFile.seq <= consumedFocusSeqRef.current) return;
