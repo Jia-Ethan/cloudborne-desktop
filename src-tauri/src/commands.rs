@@ -48,6 +48,7 @@ pub async fn station_switch(
     s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>,
     station: String,
 ) -> Result<StationSwitchResult> {
+    agent::catalog::invalidate();
     s.switch_station(&station, &auth).await
 }
 
@@ -476,6 +477,7 @@ pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
 /// login page).
 #[tauri::command]
 pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -> Result<Option<User>> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     s.logout(|id| runs.clear_owner(&owner_for(s, id))).await?;
     current_user(s).await
@@ -510,6 +512,7 @@ pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
 /// email }`: it needs its password typed again.
 #[tauri::command]
 pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, user_id: i64) -> Result<SwitchOutcome> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     auth.cancel();
     let out = s.switch(user_id).await?;
@@ -544,6 +547,7 @@ pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesk
 pub async fn account_remove(
     s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, user_id: i64,
 ) -> Result<Option<User>> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     s.remove(user_id, |id| runs.clear_owner(&owner_for(s, id))).await?;
     current_user(s).await
@@ -1032,6 +1036,7 @@ pub async fn key_groups(s: State<'_, Session>) -> Result<Vec<Group>> {
 
 #[tauri::command]
 pub async fn omni_key_create(s: State<'_, Session>, name: Option<String>) -> Result<Value> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     let c = &s.client;
     let name = name.as_deref();
@@ -1040,6 +1045,7 @@ pub async fn omni_key_create(s: State<'_, Session>, name: Option<String>) -> Res
 
 #[tauri::command]
 pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Result<serde_json::Value> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
@@ -1048,6 +1054,7 @@ pub async fn key_create(s: State<'_, Session>, body: serde_json::Value) -> Resul
 
 #[tauri::command]
 pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value) -> Result<serde_json::Value> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     let c = &s.client;
     let body = &body;
@@ -1056,6 +1063,7 @@ pub async fn key_update(s: State<'_, Session>, id: i64, body: serde_json::Value)
 
 #[tauri::command]
 pub async fn key_delete(s: State<'_, Session>, id: i64) -> Result<()> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     let c = &s.client;
     s.authed(|a| async move { c.delete_key(&a, id).await }).await
@@ -1430,6 +1438,7 @@ pub fn agent_harnesses() -> Vec<agent::HarnessInfo> {
 
 #[tauri::command]
 pub async fn agent_models(s: State<'_, Session>, harness: Option<String>) -> Result<AgentModels> {
+    agent::catalog::invalidate();
     let s = &*s.current().await;
     let uid = s.active_identified().await?;
     let catalog = agent::catalog::load(s,uid,harness.as_deref().unwrap_or("builtin")).await?;
@@ -1494,6 +1503,17 @@ pub async fn agent_update_session(s: State<'_, Session>, id: String, patch: agen
     let s = &*s.current().await;
     let owner = agent_owner(s).await?;
     agent::store::update(&agent::root(), &id, &owner, patch)
+}
+
+#[tauri::command]
+pub async fn agent_set_workdir(
+    s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, workdir: String,
+) -> Result<agent::Summary> {
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
+    if agent::is_running(&runs, &owner, &session).await { return Err(Error::Other("该任务仍在运行 / Task is still running".into())); }
+    let dir = crate::workbench::directory(&workdir)?;
+    agent::store::set_workdir(&agent::root(), &session, &owner, dir.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -2003,4 +2023,24 @@ pub async fn workbench_write_file(workdir: String, rel_path: String, content: St
 #[tauri::command]
 pub async fn workbench_exec(workdir: String, command: String) -> Result<WorkbenchExecResult> {
     workbench::exec(&workbench::directory(&workdir)?, &command).await
+}
+
+#[tauri::command]
+pub async fn workbench_exec_streaming(
+    workdir: String, command: String, timeout_secs: Option<u64>, cwd: Option<String>,
+) -> Result<WorkbenchExecResult> {
+    workbench::exec_streaming(&workbench::directory(&workdir)?, &command, timeout_secs, cwd.as_deref(), |_| {}).await
+}
+
+#[tauri::command]
+pub async fn workbench_search_files(workdir: String, query: String, limit: Option<usize>) -> Result<Vec<String>> {
+    let root = workbench::directory(&workdir)?;
+    let query = query.trim().to_owned();
+    tauri::async_runtime::spawn_blocking(move || workbench::search_files(&root, &query, limit.unwrap_or(20).clamp(1, 50)))
+        .await.map_err(|e| Error::Other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn workbench_is_directory(path: String) -> Result<bool> {
+    workbench::is_directory(&path)
 }

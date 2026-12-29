@@ -13,6 +13,7 @@ use tauri::ipc::Channel;
 pub enum Event {
     Session {
         workdir: Option<String>,
+        workdir_is_scratch: bool,
         base_workdir: Option<String>,
         worktree_branch: Option<String>,
         harness: Option<String>,
@@ -42,6 +43,7 @@ impl Event {
     pub(super) fn session(s: &store::Session) -> Self {
         Self::Session {
             workdir: s.workdir.clone(),
+            workdir_is_scratch: store::is_scratch_workdir(&super::root(), s.workdir.as_deref()),
             base_workdir: s.base_workdir.clone(),
             worktree_branch: s.worktree_branch.clone(),
             harness: s.harness.clone(),
@@ -80,15 +82,20 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
         ("list_files","List one project directory",json!({"path":path}),vec![]),
         ("glob","Find up to 200 sorted project-relative file paths recursively. Use *, ? or ** for directories. Match the pattern relative to path or a bare filename pattern at any depth.",
             json!({"pattern":{"type":"string"},"path":path}),vec!["pattern"]),
-        ("grep","Find up to 100 literal substring matches recursively in UTF-8 project files up to 512 KB. Case-insensitive by default.",
-            json!({"query":{"type":"string"},"path":path,"case_sensitive":{"type":"boolean"}}),vec!["query"]),
+        ("grep","Find up to 100 matches recursively with optional regex, fixed strings, glob and context lines.",
+            json!({"query":{"type":"string"},"path":path,"case_sensitive":{"type":"boolean"},"regex":{"type":"boolean"},"fixed_strings":{"type":"boolean"},"glob":{"type":"string"},"context_lines":{"type":"integer","minimum":0,"maximum":5}}),vec!["query"]),
         ("read_file","Read a UTF-8 file or an inclusive line window. Use start_line and end_line for large files.",
             json!({"path":path,"start_line":line,"end_line":line}),vec!["path"]),
-        ("edit_file","Replace an exact non-empty, unique string in an existing file. Set replace_all only to change every occurrence.",
-            json!({"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}),
-            vec!["path","old_string","new_string"]),
+        ("edit_file","Apply one or more exact replacements atomically to an existing file.",
+            json!({"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","required":["old_string","new_string"],"properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}}}}),
+            vec!["path"]),
         ("write_file","Create or replace a project text file",json!({"path":path,"content":{"type":"string"}}),vec!["path","content"]),
         ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"}}),vec!["command"]),
+        ("delete_file","Delete one project file after confirmation",json!({"path":path}),vec!["path"]),
+        ("move_file","Move one project file to another project path",json!({"path":path,"destination":path}),vec!["path","destination"]),
+        ("todo_write","Replace the task checklist",json!({"todos":{"type":"array","items":{"type":"object"}}}),vec!["todos"]),
+        ("web_fetch","Fetch public HTTP or HTTPS content as plain text",json!({"url":{"type":"string"}}),vec!["url"]),
+        ("set_workspace","Ask the user to switch the project workspace",json!({"path":{"type":"string"}}),vec![]),
         ("request_user_input","When clarification is enabled, inspect relevant files first. If product behavior, visual style, UI/UX flow, scope, trade-offs or edge cases are ambiguous, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
             json!({"questions":questions}),vec!["questions"]),
     ].into_iter()
@@ -104,6 +111,10 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
 }
 fn invalid() -> Error {
     Error::Api("Invalid or incomplete relay stream".into())
+}
+fn invalid_with(value: &Value) -> Error {
+    let detail = relay_detail(&value.to_string(), "");
+    if detail.is_empty() { invalid() } else { Error::Api(format!("Relay stream error: {detail}")) }
 }
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
@@ -177,10 +188,27 @@ fn previous_reply(turn: &store::Turn) -> String {
                     }
                 }
             }
+            "explore" => {
+                let kind = s(&item["kind"]);
+                let target = s(&item["target"]);
+                if !target.is_empty() { parts.push(format!("Explored {kind}: {target}")); }
+            }
+            "command_execution" if item["status"] == "completed" || item["status"] == "failed" => {
+                let command = scrub(s(&item["command"]));
+                let code = item["exit_code"].as_i64().unwrap_or(-1);
+                let output = scrub(s(&item["aggregated_output"]));
+                let max = if code == 0 { 400 } else { 1200 };
+                parts.push(format!("Command `{command}` exited {code}: {}", output.chars().take(max).collect::<String>()));
+            }
+            "todo_list" => parts.push(format!("Latest todo list: {}", scrub(&item.to_string()).chars().take(1200).collect::<String>())),
             _ => (),
         }
     }
     scrub(&parts.join("\n"))
+}
+
+fn replay_images(session: &store::Session) -> Vec<String> {
+    session.turns.iter().rev().skip(1).take(2).flat_map(|t| t.images.iter().cloned()).take(4).collect()
 }
 
 fn relay_detail(body: &str, api_key: &str) -> String {
@@ -410,14 +438,40 @@ impl Wire {
     }
     pub fn history(self, session: &store::Session, opts: &SendOptions) -> Result<Vec<Value>> {
         let mut history = vec![];
-        for turn in session.turns.iter().rev().skip(1).take(12).rev() {
+        let mut total = 0usize;
+        let turns = session.turns.iter().rev().skip(1).take(64).collect::<Vec<_>>();
+        for turn in turns.into_iter().rev() {
             let reply = previous_reply(turn);
             if !reply.is_empty() {
-                history.push(json!({"role":"user","content":scrub(&turn.prompt)}));
+                let user = scrub(&turn.prompt);
+                total += user.len() + reply.len();
+                if total > 240 * 1024 {
+                    history.insert(0, json!({"role":"assistant","content":"<earlier_conversation_summary>Earlier turns were compacted to preserve the current task context.</earlier_conversation_summary>"}));
+                    break;
+                }
+                history.push(json!({"role":"user","content":user}));
                 history.push(json!({"role":"assistant","content":reply}));
             }
         }
-        let content = self.user_content(&opts.prompt, &opts.images)?;
+        let mut prompt = opts.prompt.clone();
+        let mut mentioned = Vec::new();
+        for token in opts.prompt.split_whitespace().filter_map(|t| t.strip_prefix('@')) {
+            if mentioned.len() >= 5 { break; }
+            let path = token.trim_matches(['`', '"', '\'', ',', ')', ']', '.']);
+            if path.is_empty() || path.contains("..") || crate::workbench::sensitive(std::path::Path::new(path)) { continue; }
+            if let Some(work) = session.workdir.as_deref() {
+                if let Ok(file) = crate::workbench::read_lines(std::path::Path::new(work), path, None, None) {
+                    let text = file.content.chars().take(32 * 1024 - mentioned.iter().map(String::len).sum::<usize>()).collect::<String>();
+                    mentioned.push(format!("{path}\n{text}"));
+                }
+            }
+        }
+        if !mentioned.is_empty() { prompt.push_str("\n\n<mentioned_files>\n"); prompt.push_str(&mentioned.join("\n\n")); prompt.push_str("\n</mentioned_files>"); }
+        let mut images = opts.images.clone();
+        if images.is_empty() {
+            images.extend(replay_images(session).into_iter().map(|data| Attachment { data }));
+        }
+        let content = self.user_content(&prompt, &images)?;
         history.push(json!({"role":"user","content":content}));
         Ok(history)
     }
@@ -479,14 +533,50 @@ impl Wire {
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
+        let mut attempts = 0;
+        loop {
+            let mut visible = false;
+            let result = self.stream_once(prep, opts, history, system, activity, |kind, text| {
+                if !text.is_empty() { visible = true; }
+                emit(kind, text);
+            }).await;
+            match result {
+                Ok(reply) => return Ok(reply),
+                Err(error) if !prep.vendor.is_empty() && attempts < 2 && !visible && transient_error(&error) => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn stream_once(
+        self,
+        prep: &Prepared,
+        opts: &SendOptions,
+        history: &[Value],
+        system: &str,
+        activity: &mut Activity<'_>,
+        mut emit: impl FnMut(&'static str, &str),
+    ) -> Result<Reply> {
         activity.text("thinking", "");
-        let tools = specs(self, opts.clarify);
+        let mut tools = specs(self, opts.clarify);
+        if self == Wire::Messages && prep.vendor == "anthropic" { if let Some(last) = tools.last_mut() { last["cache_control"] = json!({"type":"ephemeral"}); } }
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {
             Self::Chat => {
                 let mut messages = vec![json!({"role":"system","content":system})];
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
+                if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen") {
+                    if matches!(opts.effort.as_str(), "high" | "xhigh") || (prep.vendor == "deepseek" && opts.effort == "medium") {
+                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && opts.effort == "xhigh" { "max" } else { opts.effort.as_str() });
+                    }
+                    if prep.vendor == "deepseek" && opts.effort == "medium" || prep.vendor == "zhipu" && matches!(opts.effort.as_str(), "high" | "xhigh") {
+                        body["thinking"] = json!({"type":"enabled"});
+                    }
+                }
                 "/v1/chat/completions"
             }
             Self::Responses => {
@@ -499,13 +589,43 @@ impl Wire {
                     if matches!(opts.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
                         body["reasoning"]["effort"] = opts.effort.clone().into();
                     }
+                    body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
+                } else if prep.vendor == "grok" {
+                    body["reasoning"] = json!({"effort": if opts.effort == "xhigh" { "high" } else { opts.effort.as_str() }});
+                    body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 }
                 "/v1/responses"
             }
             Self::Messages => {
-                body["system"] = system.into();
-                body["max_tokens"] = 16384.into();
-                body["messages"] = json!(history);
+                body["system"] = if self == Wire::Messages && prep.vendor == "anthropic" {
+                    json!([{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}])
+                } else { system.into() };
+                body["max_tokens"] = 32768.into();
+                let mut messages = history.to_vec();
+                if prep.vendor == "anthropic" { if let Some(last) = messages.last_mut() {
+                    if last["role"] == "user" {
+                        if last["content"].is_string() {
+                            let text = last["content"].take();
+                            last["content"] = json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
+                        } else if let Some(parts) = last["content"].as_array_mut() {
+                            if let Some(part) = parts.last_mut() { part["cache_control"] = json!({"type":"ephemeral"}); }
+                        }
+                    }
+                } }
+                body["messages"] = json!(messages);
+                if matches!(prep.vendor.as_str(), "anthropic") {
+                    let model = opts.model.to_ascii_lowercase();
+                    let adaptive = model.contains("4.6") || model.contains("4.7") || model.contains("4.8") || model.contains("5") || model.contains("mythos");
+                    if adaptive {
+                        body["thinking"] = json!({"type":"adaptive"});
+                        body["output_config"] = json!({"effort": if opts.effort == "xhigh" && (model.contains("4.6") || model.contains("mythos")) { "max" } else { opts.effort.as_str() }});
+                    } else if matches!(opts.effort.as_str(), "medium" | "high" | "xhigh") {
+                        body["thinking"] = json!({"type":"enabled","budget_tokens":match opts.effort.as_str() { "medium" => 4096, "high" => 10000, _ => 16384 }});
+                    }
+                } else if matches!(prep.vendor.as_str(), "gemini" | "antigravity") {
+                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":opts.effort});
+                    body["reasoning_effort"] = opts.effort.clone().into();
+                }
                 "/v1/messages"
             }
         };
@@ -644,6 +764,12 @@ impl Wire {
     }
 }
 
+fn transient_error(error: &Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    ["429", "502", "503", "504", "524", "timed out", "connection", "reset", "temporary network"]
+        .iter().any(|needle| text.contains(needle))
+}
+
 impl Reply {
     fn accept(
         &mut self,
@@ -656,7 +782,7 @@ impl Reply {
         if !v["error"].is_null()
             || matches!(kind, "response.failed" | "response.incomplete" | "error")
         {
-            return Err(invalid());
+            return Err(invalid_with(v));
         }
         let mut text = "";
         let mut thinking = "";
@@ -1085,12 +1211,14 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(tools.len(), 8);
+            assert_eq!(tools.len(), 13);
             for (name, required) in [
                 ("list_files", json!([])), ("glob", json!(["pattern"])), ("grep", json!(["query"])),
-                ("read_file", json!(["path"])), ("edit_file", json!(["path", "old_string", "new_string"])),
+                ("read_file", json!(["path"])), ("edit_file", json!(["path"])),
                 ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),
                 ("request_user_input", json!(["questions"])),
+                ("delete_file", json!(["path"])), ("move_file", json!(["path", "destination"])),
+                ("todo_write", json!(["todos"])), ("web_fetch", json!(["url"])), ("set_workspace", json!([])),
             ] {
                 assert_eq!(tools[name]["required"], required);
             }

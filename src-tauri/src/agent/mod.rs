@@ -1164,7 +1164,8 @@ mod tests {
         prepare_work(root, &mut opts, &mut first).await.unwrap();
         assert_eq!(opts.effort, "medium");
         assert_eq!(serde_json::to_value(Event::session(&first)).unwrap(), json!({
-            "type":"session", "workdir":first.workdir, "base_workdir":first.base_workdir,
+            "type":"session", "workdir":first.workdir,
+            "workdir_is_scratch":false, "base_workdir":first.base_workdir,
             "worktree_branch":first.worktree_branch, "harness":"codex", "model":"gpt-5.4"
         }));
         first.thread_id = Some("saved-thread".into());

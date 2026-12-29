@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::{collections::{BTreeMap, HashMap}, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 pub const AGENT_KEY_NAME: &str = "Cloudborne Desktop · Agent";
 
@@ -18,7 +18,7 @@ pub struct AgentModelItem {
     pub group_id: Option<i64>,
     pub is_omni: bool,
 }
-#[derive(Serialize, Default, Debug)]
+#[derive(Serialize, Default, Debug, Clone)]
 pub struct AgentModels {
     pub models: Vec<String>,
     pub all_models: Vec<String>,
@@ -26,12 +26,18 @@ pub struct AgentModels {
     pub using_omni_key: bool,
     pub items: Vec<AgentModelItem>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Catalog {
     pub models: AgentModels,
     // Explicit selections from existing sessions still need their original route.
     all_items: Vec<AgentModelItem>,
     keys: HashMap<Option<i64>, ApiKey>,
+}
+
+static CACHE: OnceLock<Mutex<HashMap<(String, i64, String), (Instant, Catalog)>>> = OnceLock::new();
+
+pub fn invalidate() {
+    if let Some(cache) = CACHE.get() { cache.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
 }
 
 pub struct AgentCandidate {
@@ -349,6 +355,11 @@ async fn create(s: &StationSession, uid: i64, id: i64) -> Result<ApiKey> {
 
 pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog> {
     super::harness(harness)?;
+    let key = (s.client.origin().to_owned(), uid, harness.to_owned());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((at, catalog)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        if at.elapsed() < Duration::from_secs(60) { return Ok(catalog); }
+    }
     let c = &s.client;
     let rows = s
         .authed_as(uid, |a| async move { c.keys_full(&a).await })
@@ -380,7 +391,9 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
             match c.probe_models(&k.key, harness == "antigravity").await {
                 Ok(ids) => {
                     if result.add(harness, None, "", ids, Some(k)) {
-                        return Ok(result.finish());
+                        let result = result.finish();
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (Instant::now(), result.clone()));
+                        return Ok(result);
                     }
                 }
                 Err(e) => failure = Some(e),
@@ -414,7 +427,9 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
     if result.all_items.is_empty() {
         return Err(failure.unwrap_or_else(super::not_available));
     }
-    Ok(result.finish())
+    let result = result.finish();
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), result.clone()));
+    Ok(result)
 }
 
 #[cfg(test)]

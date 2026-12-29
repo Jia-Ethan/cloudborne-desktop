@@ -1,7 +1,7 @@
 //! What the agent is told about its job and this computer, sent as Codex's
 //! developer instructions on every turn.
 
-use std::path::Path;
+use std::{path::Path, process::Command, time::{Duration, Instant}};
 
 use crate::tools::{self, detect, ToolId};
 use crate::workbench;
@@ -152,7 +152,7 @@ mod tests {
     }
 }
 
-const PROJECT_CONTEXT_LIMIT: usize = 6 * 1024;
+const PROJECT_CONTEXT_LIMIT: usize = 20 * 1024;
 
 fn project_notes(work: &Path) -> String {
     let Ok(root) = workbench::project_root(work) else { return String::new() };
@@ -162,7 +162,8 @@ fn project_notes(work: &Path) -> String {
     let mut notes = String::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let header = format!("\n\nProject conventions from {name}\n");
-        let remaining = PROJECT_CONTEXT_LIMIT.saturating_sub(notes.len() + header.len());
+        let marker = "\n[truncated at 20480 bytes; use read_file for full file]";
+        let remaining = PROJECT_CONTEXT_LIMIT.saturating_sub(notes.len() + header.len() + marker.len());
         if remaining == 0 {
             break;
         }
@@ -170,6 +171,9 @@ fn project_notes(work: &Path) -> String {
             if !file.content.trim().is_empty() {
                 notes.push_str(&header);
                 notes.push_str(&file.content);
+                if file.truncated {
+                    notes.push_str(marker);
+                }
             }
         }
     }
@@ -195,11 +199,39 @@ fn clarification(lang: &str, clarify: Option<bool>) -> String {
 }
 
 pub fn for_builtin(lang: &str, work: &Path, clarify: Option<bool>) -> String {
+    let scratch = crate::agent::store::is_scratch_workdir(&crate::agent::root(), Some(&work.to_string_lossy()));
+    let entries = workbench::list(work, "").ok().map(|items| items.into_iter().take(40).map(|e| e.name).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let git = fast_git_snapshot(work);
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    let state = if scratch { "temporary scratch workspace" } else { "real project workspace" };
     format!(
-        "You are Cloudborne Code. Use the provided tools for all changes. Prefer glob, grep and \
-         read_file for inspection and edit_file for precise replacements. {}",
+        "You are Cloudborne Code inside Cloudborne Desktop. The UI provides a workspace picker, \
+         worktree controls, diff/files/terminal panels, @file mentions, follow-up prompts and \
+         steer interruptions. Current workspace is {} ({state}). OS/architecture: {}/{}. Date: {date}. \
+         Top-level project entries: {entries}. Git snapshot: {git}. Use the provided tools for all changes. Prefer glob, \
+         grep and read_file for inspection and edit_file for precise replacements. Run verification \
+         after edits, use todo_write for multi-step work, and keep read-only calls concurrent when safe. {}",
+        work.display(), std::env::consts::OS, std::env::consts::ARCH,
         project_instructions(lang, work, clarify)
     )
+}
+
+fn fast_git_snapshot(work: &Path) -> String {
+    let mut child = match Command::new("git").args(["branch", "--show-current"]).current_dir(work).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() { Ok(c) => c, Err(_) => return "not a git checkout".into() };
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(1) { let _ = child.kill(); return "git status timed out".into(); }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let branch = child.stdout.take().and_then(|mut out| { use std::io::Read; let mut s = String::new(); out.read_to_string(&mut s).ok()?; Some(s.trim().to_owned()) }).unwrap_or_default();
+                let status = Command::new("git").args(["status", "--short", "--untracked-files=no"]).current_dir(work).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).lines().take(20).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                return if status.is_empty() { format!("branch {branch}, clean") } else { format!("branch {branch}, changes {status}") };
+            }
+            Ok(Some(_)) => return "not a git checkout".into(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return "git unavailable".into(),
+        }
+    }
 }
 
 fn project_instructions(lang: &str, work: &Path, clarify: Option<bool>) -> String {

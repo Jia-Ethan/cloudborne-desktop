@@ -47,6 +47,11 @@ fn records(entries: impl IntoIterator<Item = impl serde::Serialize>) -> String {
 }
 
 fn window_json(mut window: workbench::LineWindow) -> String {
+    if !window.content.is_empty() {
+        window.content = window.content.lines().enumerate()
+            .map(|(i, line)| format!("{}: {}", window.start_line + i, line))
+            .collect::<Vec<_>>().join("\n");
+    }
     loop {
         let json = json!(window).to_string();
         if json.len() <= TOOL_LIMIT || window.content.is_empty() {
@@ -80,14 +85,23 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
     if let Ok(rel) = p.strip_prefix(root) {
         return Ok((root.into(), rel.to_string_lossy().into()));
     }
-    let exact = user
-        .split_whitespace()
-        .any(|word| word.trim_matches(['"', '\'', '\u{60}', ',']) == path)
-        || ['"', '\'', '\u{60}']
-            .iter()
-            .any(|quote| user.contains(&format!("{quote}{path}{quote}")));
+    let explicit = user.split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'', '\u{60}', ',', ')', ']']))
+        .filter(|word| Path::new(word).is_absolute())
+        .filter_map(|word| workbench::directory(word).ok())
+        .find(|dir| p.starts_with(dir));
+    let exact = explicit.is_some()
+        || user.split_whitespace().any(|word| word.trim_matches(['"', '\'', '\u{60}', ',', ')', ']']) == path)
+        || ['"', '\'', '\u{60}'].iter().any(|quote| user.contains(&format!("{quote}{path}{quote}")));
     if !exact || p.is_symlink() {
         return Err(fail("Path outside project"));
+    }
+    if let Some(dir) = explicit {
+        let canonical_path = if p.exists() { workbench::strip_windows_verbatim(p.canonicalize().map_err(|e| Error::io(p, e))?) } else { return Err(fail("Path outside project")); };
+        if canonical_path != p && p.is_symlink() { return Err(fail("Linked path outside project")); }
+        if sensitive(&dir) { return Err(fail("Restricted path")); }
+        let rel = canonical_path.strip_prefix(&dir).map_err(|_| fail("Path outside project"))?;
+        return Ok((dir, rel.to_string_lossy().into_owned()));
     }
     let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
     let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
@@ -144,6 +158,7 @@ impl Turn<'_> {
         }
     }
     async fn confirm_exec(&mut self, cmd: &str) -> Result<bool> {
+        if workbench::is_safe_readonly_command(cmd) { return Ok(true); }
         if self.reservation.exec_allowed() {
             return Ok(true);
         }
@@ -205,6 +220,18 @@ impl Turn<'_> {
                 emit(self.session, self.ch, item);
                 return Ok(json!({"exit_code":code,"output":out}).to_string());
             }
+            "todo_write" => {
+                let todos = args.get("todos").cloned().unwrap_or_else(|| json!([]));
+                emit(self.session, self.ch, json!({"id":id,"type":"todo_list","todos":todos,"status":"completed"}));
+                return Ok(todos.to_string());
+            }
+            "web_fetch" => {
+                let url = args.get("url").and_then(Value::as_str).ok_or_else(|| fail("Missing URL"))?;
+                let output = workbench::web_fetch(url).await?;
+                emit(self.session, self.ch, json!({"id":id,"type":"web_search","url":url,"status":"completed","text":output}));
+                return Ok(output);
+            }
+            "set_workspace" => return Ok("Workspace changes require explicit user confirmation in the desktop UI".into()),
             _ => (),
         }
         let required = |name: &str| {
@@ -238,7 +265,10 @@ impl Turn<'_> {
             }
             "grep" => {
                 let query = required("query")?;
-                let hits = workbench::grep(&base, &rel, query, flag("case_sensitive")?)?;
+                let hits = workbench::grep_ex(&base, &rel, query, &workbench::GrepOptions {
+                    case_sensitive: flag("case_sensitive")?, regex: flag("regex")?, fixed_strings: flag("fixed_strings")?,
+                    glob: args.get("glob").and_then(Value::as_str).map(str::to_owned), context_lines: args.get("context_lines").and_then(Value::as_u64).unwrap_or(0) as usize,
+                })?;
                 ("grep", query, records(hits))
             }
             "read_file" => {
@@ -249,7 +279,12 @@ impl Turn<'_> {
             }
             "edit_file" | "write_file" => {
                 let kind = if call.name == "edit_file" {
-                    workbench::edit(&base, &rel, required("old_string")?, required("new_string")?, flag("replace_all")?)?;
+                    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                        let edits: Vec<workbench::EditSpec> = serde_json::from_value(Value::Array(edits.clone())).map_err(|_| fail("Invalid edits"))?;
+                        workbench::edit_ex(&base, &rel, &edits)?;
+                    } else {
+                        workbench::edit(&base, &rel, required("old_string")?, required("new_string")?, flag("replace_all")?)?;
+                    }
                     "update"
                 } else {
                     workbench::write_with_kind(&base, &rel, required("content")?)?
@@ -260,6 +295,19 @@ impl Turn<'_> {
                     json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":kind,"path":path}]}),
                 );
                 return Ok("Saved".into());
+            }
+            "delete_file" => {
+                workbench::delete_file(&base, &rel)?;
+                emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path}]}));
+                return Ok("Deleted".into());
+            }
+            "move_file" => {
+                let destination = required("destination")?;
+                let (dst_base, dst_rel) = target(self.work, &self.opts.prompt, destination)?;
+                if dst_base != base { return Err(fail("Move destination must stay in the same project")); }
+                workbench::move_file(&base, &rel, &dst_rel)?;
+                emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"move","path":path,"to":destination}]}));
+                return Ok("Moved".into());
             }
             _ => return Err(fail("Unknown tool")),
         };
@@ -700,7 +748,7 @@ mod tests {
                 "list" => assert_eq!(result[0]["name"], "sub"),
                 "glob" => assert_eq!(result, json!(["sub/a.rs"])),
                 "grep" => assert_eq!(result, json!([{"path":"sub/a.rs","line":2,"text":"Find.me"}])),
-                _ => assert_eq!(result, json!({"rel_path":"sub/a.rs","content":"Find.me","truncated":false,
+                _ => assert_eq!(result, json!({"rel_path":"sub/a.rs","content":"2: Find.me","truncated":false,
                     "total_lines":3,"start_line":2,"end_line":2})),
             }
             let item = turn.session.turns[0].items.last().unwrap();
@@ -1081,9 +1129,10 @@ mod tests {
             let requests = seen.await.unwrap();
             let request = body(&requests[0]);
             let instructions = if vendor == "openai" { &request["instructions"] } else { &request["system"] };
-            assert!(instructions.as_str().unwrap().contains("Make reasonable assumptions"));
+            let instruction_text = instructions.as_str().or_else(|| instructions[0]["text"].as_str()).unwrap();
+            assert!(instruction_text.contains("Make reasonable assumptions"));
             let tools = request["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 7);
+            assert_eq!(tools.len(), 12);
             assert!(tools.iter().all(|tool| tool["name"] != "request_user_input"));
             assert!(tools.iter().any(|tool| tool["name"] == "exec"));
             assert_eq!(session.turns[0].items[usize::from(vendor != "openai")]["kind"], "list");

@@ -62,6 +62,8 @@ pub struct Session {
     pub harness: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub workdir_is_scratch: bool,
 }
 
 impl Session {
@@ -114,12 +116,30 @@ pub struct Summary {
     pub harness: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub workdir_is_scratch: bool,
 }
 
 impl Summary {
-    fn of(s: &Session) -> Self {
-        Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
+    fn of(root: &Path, s: &Session) -> Self {
+        Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), workdir_is_scratch: is_scratch_workdir(root, s.workdir.as_deref()), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
     }
+}
+
+/// Returns true only for the generated per-session project directory. Paths
+/// are canonicalized before comparison so aliases cannot make a real project
+/// look like scratch space.
+pub fn is_scratch_workdir(root: &Path, workdir: Option<&str>) -> bool {
+    let Some(workdir) = workdir else { return false };
+    let Ok(actual) = std::fs::canonicalize(workdir) else { return false };
+    let projects = root.join("projects");
+    let Ok(projects) = std::fs::canonicalize(&projects) else { return false };
+    let Some(name) = actual.file_name().and_then(|n| n.to_str()) else { return false };
+    uuid::Uuid::parse_str(name).is_ok() && actual.parent() == Some(projects.as_path())
+}
+
+pub fn refresh_scratch(root: &Path, session: &mut Session) {
+    session.workdir_is_scratch = is_scratch_workdir(root, session.workdir.as_deref());
 }
 
 /// A change from the sidebar; `None` leaves that field alone.
@@ -156,6 +176,7 @@ fn load(root: &Path, id: &str) -> Result<Option<Session>> {
     if session.harness.is_none() && session.thread_id.is_some() {
         session.harness = Some("codex".into());
     }
+    refresh_scratch(root, &mut session);
     Ok(Some(session))
 }
 
@@ -196,6 +217,7 @@ pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Tur
             pinned: false,
             archived: false,
             workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None,
+            workdir_is_scratch: false,
         },
     };
     settle_interrupted(&mut session);
@@ -241,7 +263,19 @@ pub fn update(root: &Path, id: &str, owner: &Owner, patch: Patch) -> Result<Summ
         s.archived = a;
     }
     save(root, &s)?;
-    Ok(Summary::of(&s))
+    Ok(Summary::of(root, &s))
+}
+
+pub fn set_workdir(root: &Path, id: &str, owner: &Owner, workdir: String) -> Result<Summary> {
+    let _guard = lock_writes()?;
+    let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    s.workdir = Some(workdir);
+    s.thread_id = None;
+    s.worktree_branch = None;
+    s.base_workdir = None;
+    refresh_scratch(root, &mut s);
+    save(root, &s)?;
+    Ok(Summary::of(root, &s))
 }
 
 pub fn delete(root: &Path, id: &str, owner: &Owner) -> Result<Option<Session>> {
@@ -269,7 +303,7 @@ fn read_all(root: &Path) -> Vec<Session> {
 
 /// Newest first.
 pub fn list(root: &Path, owner: &Owner) -> Vec<Summary> {
-    let mut out: Vec<Summary> = read_all(root).iter().filter(|s| owner.can_read(s)).map(Summary::of).collect();
+    let mut out: Vec<Summary> = read_all(root).iter().filter(|s| owner.can_read(s)).map(|s| Summary::of(root, s)).collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     out
 }
@@ -295,7 +329,7 @@ pub fn search(root: &Path, owner: &Owner, query: &str, limit: usize) -> Vec<Hit>
         .filter(|s| owner.can_read(s))
         .filter_map(|s| {
             if s.title.to_lowercase().contains(&q) {
-                return Some((true, Hit { task: Summary::of(&s), snippet: None }));
+                return Some((true, Hit { task: Summary::of(root, &s), snippet: None }));
             }
             let snippet = s.turns.iter().find_map(|t| {
                 snippet(&t.prompt, &q).or_else(|| {
@@ -305,7 +339,7 @@ pub fn search(root: &Path, owner: &Owner, query: &str, limit: usize) -> Vec<Hit>
                         .find_map(|i| snippet(i.get("text").and_then(Value::as_str)?, &q))
                 })
             })?;
-            Some((false, Hit { task: Summary::of(&s), snippet: Some(snippet) }))
+            Some((false, Hit { task: Summary::of(root, &s), snippet: Some(snippet) }))
         })
         .collect();
     hits.sort_by_key(|(title, h)| (std::cmp::Reverse(*title), std::cmp::Reverse(h.task.updated_at)));
@@ -350,7 +384,7 @@ mod tests {
 
     fn session(id: &str, at: i64) -> Session {
         let owner = owner();
-        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, }
+        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false }
     }
 
     #[test]

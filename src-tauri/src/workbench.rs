@@ -14,10 +14,12 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
+use regex::Regex;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
+use std::net::{IpAddr, Ipv4Addr};
 
 const FILE_LIMIT: usize = 512 * 1024;
 const OUTPUT_LIMIT: usize = 128 * 1024;
@@ -166,6 +168,7 @@ pub struct WorkbenchFileContent {
 }
 
 pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
+    check_agent_path(rel)?;
     let path = resolve(root, rel, false)?;
     let mut entries = vec![];
     for e in fs::read_dir(&path).map_err(|e| Error::io(&path, e))? {
@@ -174,6 +177,7 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<WorkbenchFileEntry>> {
         let meta = fs::symlink_metadata(&p).map_err(|e| Error::io(&p, e))?;
         let name = e.file_name().to_string_lossy().into_owned();
         if linked(&meta)
+            || sensitive(Path::new(&name))
             || name.eq_ignore_ascii_case(".git")
             || !(meta.is_file() || meta.is_dir())
         {
@@ -194,6 +198,7 @@ pub fn read(root: &Path, rel: &str) -> Result<WorkbenchFileContent> {
 }
 
 pub(crate) fn read_limited(root: &Path, rel: &str, limit: usize) -> Result<WorkbenchFileContent> {
+    check_agent_path(rel)?;
     let p = resolve(root, rel, false)?;
     if !p.is_file() {
         return Err(fail("Expected a regular file"));
@@ -246,6 +251,7 @@ fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -
 }
 
 pub(crate) fn write_with_kind(root: &Path, rel: &str, content: &str) -> Result<&'static str> {
+    check_agent_path(rel)?;
     with_target_lock(root, rel, || write_locked(root, rel, content))
 }
 
@@ -369,9 +375,26 @@ pub(crate) fn edit(
 }
 
 fn skipped(name: &str) -> bool {
-    ["node_modules", "target", "dist", ".next"]
+    ["node_modules", "target", "dist", ".next", ".venv", "build", "out", "vendor", "__pycache__", ".turbo", ".git"]
         .iter()
         .any(|skip| name.eq_ignore_ascii_case(skip))
+}
+
+fn ignored_by_gitignore(root: &Path, rel: &str) -> bool {
+    let Ok(text) = fs::read_to_string(root.join(".gitignore")) else { return false };
+    let path = rel.replace('\\', "/");
+    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).any(|pattern| {
+        let negated = pattern.starts_with('!');
+        if negated { return false; }
+        let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+        if pattern.is_empty() { return false; }
+        if pattern.contains('*') {
+            let re = format!("^{}(?:/.*)?$", regex::escape(pattern).replace(r"\\*", ".*"));
+            Regex::new(&re).ok().is_some_and(|r| r.is_match(&path))
+        } else {
+            path == pattern || path.starts_with(&format!("{pattern}/")) || path.split('/').any(|part| part == pattern)
+        }
+    })
 }
 
 // list resolves every directory (including an explicit search base) and
@@ -389,6 +412,9 @@ fn visit_files(
     pending.reverse();
     while let Some(entry) = pending.pop() {
         if sensitive(Path::new(&entry.name)) || skipped(&entry.name) {
+            continue;
+        }
+        if ignored_by_gitignore(root, &entry.rel_path) {
             continue;
         }
         if entry.is_dir {
@@ -508,12 +534,206 @@ pub(crate) fn grep(root: &Path, rel: &str, query: &str, case_sensitive: bool) ->
     Ok(hits)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GrepOptions {
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub fixed_strings: bool,
+    pub glob: Option<String>,
+    pub context_lines: usize,
+}
+
+pub fn grep_ex(root: &Path, rel: &str, query: &str, options: &GrepOptions) -> Result<Vec<SearchHit>> {
+    if query.is_empty() { return Err(fail("Expected a non-empty search query")); }
+    let context = options.context_lines.min(5);
+    let pattern = if options.regex && !options.fixed_strings { Regex::new(query).ok() } else { None };
+    let needle = if options.case_sensitive { query.to_owned() } else { query.to_lowercase() };
+    let mut hits = Vec::new();
+    visit_files(root, rel, |entry| {
+        if entry.size > FILE_LIMIT as u64 || options.glob.as_deref().is_some_and(|g| !wildcard(&g.chars().collect::<Vec<_>>(), &entry.rel_path.chars().collect::<Vec<_>>(), '*', |a,b| *a=='?' || a==b)) { return true; }
+        let Ok(file) = read(root, &entry.rel_path) else { return true };
+        let lines: Vec<_> = file.content.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let matched = if let Some(re) = &pattern {
+                if options.case_sensitive { re.is_match(line) } else { re.is_match(&line.to_lowercase()) }
+            } else if options.case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle) };
+            if matched {
+                let start = index.saturating_sub(context);
+                let end = (index + context + 1).min(lines.len());
+                for n in start..end {
+                    hits.push(SearchHit { path: entry.rel_path.clone(), line: n + 1, text: lines[n].chars().take(240).collect() });
+                    if hits.len() >= 100 { return false; }
+                }
+            }
+        }
+        true
+    })?;
+    Ok(hits)
+}
+
+pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() { return Ok(vec![]); }
+    let mut found = Vec::<(usize, String)>::new();
+    visit_files(root, "", |entry| {
+        let path = entry.rel_path.to_lowercase();
+        let name = entry.name.to_lowercase();
+        if name.contains(&q) || path.contains(&q) {
+            let score = if name == q { 0 } else if name.starts_with(&q) { 1 } else if name.contains(&q) { 2 } else { 3 };
+            found.push((score, entry.rel_path.clone()));
+        }
+        true
+    })?;
+    found.sort_by(|a,b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(found.into_iter().take(limit.clamp(1, 50)).map(|(_, p)| p).collect())
+}
+
+pub fn is_directory(path: &str) -> Result<bool> {
+    let p = Path::new(path);
+    if !p.is_absolute() { return Ok(false); }
+    let Ok(meta) = fs::symlink_metadata(p) else { return Ok(false) };
+    Ok(meta.is_dir() && !linked(&meta))
+}
+
+fn blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            || (Ipv4Addr::new(100, 64, 0, 0)..=Ipv4Addr::new(100, 127, 255, 255)).contains(&v4)
+            || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            || (v6.segments()[0] & 0xffc0) == 0xfe80
+            || v6.to_ipv4().is_some_and(|v4| blocked_ip(IpAddr::V4(v4))),
+    }
+}
+
+pub async fn web_fetch(url: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("Only HTTP and HTTPS URLs are allowed")); }
+    let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
+    let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| fail("Could not resolve URL host"))?;
+    if addrs.map(|addr| addr.ip()).any(blocked_ip) { return Err(fail("URL resolves to a private or local address")); }
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build().map_err(|e| fail(&e.to_string()))?;
+    let response = client.get(parsed).send().await.map_err(|e| fail(&e.to_string()))?;
+    if response.status().is_redirection() { return Err(fail("Redirects are not allowed")); }
+    if !response.status().is_success() { return Err(fail(&format!("HTTP {}", response.status()))); }
+    let text = response.text().await.map_err(|e| fail(&e.to_string()))?;
+    let text = Regex::new(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>").unwrap().replace_all(&text, "");
+    let text = Regex::new(r"(?is)<[^>]+>").unwrap().replace_all(&text, " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok(text.chars().take(24 * 1024).collect())
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct EditSpec { pub old_string: String, pub new_string: String, #[serde(default)] pub replace_all: bool }
+
+pub fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
+    check_agent_path(rel)?;
+    if edits.is_empty() { return Err(fail("At least one edit is required")); }
+    with_target_lock(root, rel, || {
+        let file = read_limited(root, rel, 4 * 1024 * 1024)?;
+        if file.truncated { return Err(fail("Cannot safely edit a file larger than 4 MiB")); }
+        let mut content = file.content;
+        for edit in edits {
+            if edit.old_string.is_empty() { return Err(fail("old_string must not be empty")); }
+            let count = content.matches(&edit.old_string).count();
+            if count == 0 {
+                let hint = content.lines().enumerate().find(|(_, line)| line.contains(edit.old_string.split_whitespace().next().unwrap_or(""))).map(|(i, line)| format!(" Closest line {}: {}", i + 1, line.chars().take(160).collect::<String>())).unwrap_or_default();
+                return Err(fail(&format!("old_string was not found.{hint}")));
+            }
+            if count > 1 && !edit.replace_all { return Err(fail("Multiple matches. Supply more context or set replace_all")); }
+            content = if edit.replace_all { content.replace(&edit.old_string, &edit.new_string) } else { content.replacen(&edit.old_string, &edit.new_string, 1) };
+        }
+        if content.len() > 4 * 1024 * 1024 { return Err(fail("Edited file exceeds 4 MiB")); }
+        write_locked(root, rel, &content).map(|_| ())
+    })
+}
+
+pub fn delete_file(root: &Path, rel: &str) -> Result<()> {
+    check_agent_path(rel)?;
+    with_target_lock(root, rel, || {
+        let p = resolve(root, rel, false)?;
+        let meta = fs::symlink_metadata(&p).map_err(|e| Error::io(&p, e))?;
+        if linked(&meta) || !meta.is_file() { return Err(fail("Expected a regular file")); }
+        fs::remove_file(&p).map_err(|e| Error::io(&p, e))
+    })
+}
+
+pub fn move_file(root: &Path, from: &str, to: &str) -> Result<()> {
+    check_agent_path(from)?; check_agent_path(to)?;
+    let src = resolve(root, from, false)?;
+    let dst = resolve(root, to, true)?;
+    let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
+    if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
+    if dst.exists() { return Err(fail("Destination already exists")); }
+    fs::rename(src, dst).map_err(|e| Error::Other(e.to_string()))
+}
+
 #[derive(Serialize, Debug)]
 pub struct WorkbenchExecResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
+}
+
+pub async fn exec_streaming(
+    root: &Path,
+    command: &str,
+    timeout_secs: Option<u64>,
+    cwd: Option<&str>,
+    mut on_output: impl FnMut(String) + Send,
+) -> Result<WorkbenchExecResult> {
+    let timeout = timeout_secs.unwrap_or(180).clamp(5, 600);
+    let base = cwd.map(|rel| resolve(root, rel, false)).transpose()?.unwrap_or_else(|| root.to_owned());
+    let mut child = {
+        #[cfg(windows)]
+        let mut cmd = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-Command", command]); c };
+        #[cfg(not(windows))]
+        let mut cmd = { let mut c = Command::new("/bin/sh"); c.args(["-c", command]); c };
+        cmd.current_dir(&base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)] cmd.process_group(0);
+        cmd.spawn().map_err(|e| Error::io(&base, e))?
+    };
+    let start = Instant::now();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut out = String::new();
+    let mut err = String::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(bool, String)>();
+    let tx_out = tx.clone();
+    let collect = async move {
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut buf = vec![0u8; 8192];
+        loop { let n = reader.read(&mut buf).await?; if n == 0 { break; } let chunk = String::from_utf8_lossy(&buf[..n]).into_owned(); let _ = tx_out.send((false, chunk)); }
+        Ok::<(), std::io::Error>(())
+    };
+    let collect_err = async move {
+        let mut reader = tokio::io::BufReader::new(stderr);
+        let mut buf = vec![0u8; 8192];
+        loop { let n = reader.read(&mut buf).await?; if n == 0 { break; } let chunk = String::from_utf8_lossy(&buf[..n]).into_owned(); let _ = tx.send((true, chunk)); }
+        Ok::<(), std::io::Error>(())
+    };
+    let wait = child.wait();
+    tokio::pin!(wait);
+    tokio::pin!(collect);
+    tokio::pin!(collect_err);
+    let mut exit_code = 0;
+    tokio::time::timeout(Duration::from_secs(timeout), async {
+        let mut done = 0;
+        loop {
+            tokio::select! {
+                result = &mut wait, if done < 3 => { exit_code = result.map_err(|e| Error::io(&base, e))?.code().unwrap_or(-1); done += 1; }
+                result = &mut collect, if done < 3 => { result.map_err(|e| Error::io(&base, e))?; done += 1; }
+                result = &mut collect_err, if done < 3 => { result.map_err(|e| Error::io(&base, e))?; done += 1; }
+                Some((is_err, chunk)) = rx.recv() => { if is_err { err.push_str(&chunk); } else { out.push_str(&chunk); } on_output(chunk); }
+                else => break,
+            }
+            if done == 3 { while let Ok((is_err, chunk)) = rx.try_recv() { if is_err { err.push_str(&chunk); } else { out.push_str(&chunk); } on_output(chunk); } break; }
+        }
+        Ok::<(), Error>(())
+    }).await.map_err(|_| fail("Command timed out"))??;
+    Ok(WorkbenchExecResult { exit_code, stdout: out, stderr: err, duration_ms: start.elapsed().as_millis() as u64 })
 }
 
 async fn drain(mut stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<String> {
@@ -616,7 +836,39 @@ pub async fn exec(root: &Path, command: &str) -> Result<WorkbenchExecResult> {
     {
         cmd.env("PATH", path);
     }
-    run(root, cmd, OUTPUT_LIMIT, 60).await
+    run(root, cmd, OUTPUT_LIMIT, 180).await
+}
+
+/// Conservative shell-free allowlist used for harmless workspace inspection.
+/// Anything that could compose commands or mutate state must use confirmation.
+pub fn is_safe_readonly_command(command: &str) -> bool {
+    if command.is_empty() || command.chars().any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '>' | '<' | '\n' | '\r')) { return false; }
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    let Some(program) = parts.first().map(|s| s.rsplit('/').next().unwrap_or(s)) else { return false };
+    let allowed = ["pwd", "ls", "head", "tail", "cat", "rg", "grep", "wc", "find", "git", "which", "where"];
+    if !allowed.iter().any(|p| *p == program) { return false; }
+    if parts.iter().any(|p| matches!(*p, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fls")) { return false; }
+    if program == "find" && parts.iter().any(|p| p.starts_with('-') && !matches!(*p, "-H" | "-L" | "-P" | "-name" | "-iname" | "-path" | "-type" | "-maxdepth" | "-mindepth" | "-print")) { return false; }
+    if program == "git" {
+        let Some(sub) = parts.get(1).copied() else { return false };
+        if !matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "grep" | "blame" | "version") { return false; }
+        if parts.iter().any(|p| matches!(*p, "-c" | "--config" | "--exec-path" | "--upload-pack" | "--ext-diff" | "--textconv" | "-D" | "-M" | "-C") || *p == "-d" || *p == "--delete" || *p == "--move" || *p == "-f" || *p == "--force" || *p == "--create") { return false; }
+    }
+    true
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::is_safe_readonly_command;
+    #[test]
+    fn readonly_classifier_rejects_shell_composition_and_mutating_flags() {
+        for command in ["git status", "git diff --stat", "rg TODO", "find . -name '*.rs' -print", "pwd"] {
+            assert!(is_safe_readonly_command(command), "{command}");
+        }
+        for command in ["git status; rm -rf .", "git -c core.hooksPath=x status", "find . -exec cat {} ;", "echo $HOME", "cat x > y", "git branch -D main", "unknown --version"] {
+            assert!(!is_safe_readonly_command(command), "{command}");
+        }
+    }
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<WorkbenchExecResult> {
