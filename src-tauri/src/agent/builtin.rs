@@ -1751,8 +1751,8 @@ mod tests {
         let work_b = dir.path().join("proj-b");
         std::fs::create_dir_all(&work_a).unwrap();
         std::fs::create_dir_all(&work_b).unwrap();
-        let work_a = work_a.canonicalize().unwrap();
-        let work_b = work_b.canonicalize().unwrap();
+        let work_a = workbench::directory(work_a.to_str().unwrap()).unwrap();
+        let work_b = workbench::directory(work_b.to_str().unwrap()).unwrap();
         workbench::write(&work_a, "src/old.txt", "hello").unwrap();
         workbench::write(&work_b, "marker.txt", "in-b").unwrap();
         workbench::write(&work_b, "AGENTS.md", "private project notes").unwrap();

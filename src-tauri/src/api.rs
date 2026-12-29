@@ -1243,8 +1243,8 @@ mod tests {
         let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let dead_url = format!("http://{}", dead.local_addr().unwrap());
         drop(dead);
-        let (proxy, _) = bind_local_listener().await;
-        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let (proxy, proxy_port) = bind_local_listener().await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 2).await;
         let current = Arc::new(std::sync::Mutex::new(proxy_snapshot(&dead_url)));
         let provider = current.clone();
@@ -1264,8 +1264,8 @@ mod tests {
     async fn system_proxy_connect_retry_switches_proxy_to_direct() {
         let (origin, origin_port) = bind_local_listener().await;
         let origin_url = format!("http://127.0.0.1:{origin_port}");
-        let (proxy, _) = bind_local_listener().await;
-        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let (proxy, proxy_port) = bind_local_listener().await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
         let current = Arc::new(std::sync::Mutex::new(proxy_snapshot(&proxy_url)));
         let provider = current.clone();
@@ -1288,8 +1288,8 @@ mod tests {
         let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
         assert!(!client.public_settings().await.unwrap().passkey_enabled);
-        let (proxy, _) = bind_local_listener().await;
-        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let (proxy, proxy_port) = bind_local_listener().await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
         *current.lock().unwrap() = proxy_snapshot(&proxy_url);
         tokio::time::sleep(Duration::from_millis(1050)).await;
@@ -1303,8 +1303,8 @@ mod tests {
         let (origin, origin_port) = bind_local_listener().await;
         let direct_url = format!("http://localhost:{origin_port}");
         let proxied_url = format!("http://127.0.0.1:{origin_port}");
-        let (proxy, _) = bind_local_listener().await;
-        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let (proxy, proxy_port) = bind_local_listener().await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
         let snapshot = crate::proxy::ProxySnapshot { http: Some(proxy_url.clone()), bypass: vec!["localhost".into()], ..Default::default() };

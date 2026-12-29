@@ -1121,6 +1121,24 @@ pub async fn exec_streaming(
     exec_streaming_in_dir(&dir, command, timeout_secs, on_output).await
 }
 
+#[cfg(windows)]
+fn powershell_command(command: &str) -> Command {
+    // Suppress Windows PowerShell 5.1 `#< CLIXML` progress noise (e.g.
+    // "Preparing modules for first use.") when stderr is piped with -EncodedCommand.
+    let script = format!("$ProgressPreference = 'SilentlyContinue'\n{command}");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+        &crate::install::encoded(&script),
+    ]);
+    cmd
+}
+
 pub(crate) async fn exec_streaming_in_dir(
     base: &Path,
     command: &str,
@@ -1130,7 +1148,7 @@ pub(crate) async fn exec_streaming_in_dir(
     let timeout = timeout_secs.unwrap_or(180).clamp(5, 600);
     let mut child = {
         #[cfg(windows)]
-        let mut cmd = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &crate::install::encoded(command)]); c };
+        let mut cmd = powershell_command(command);
         #[cfg(not(windows))]
         let mut cmd = { let mut c = Command::new("/bin/sh"); c.args(["-c", command]); c };
         cmd.current_dir(base).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -1293,14 +1311,7 @@ async fn run(
 
 pub async fn exec(root: &Path, command: &str) -> Result<WorkbenchExecResult> {
     #[cfg(windows)]
-    let mut cmd = Command::new("powershell.exe");
-    #[cfg(windows)]
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        &crate::install::encoded(command),
-    ]);
+    let mut cmd = powershell_command(command);
     #[cfg(not(windows))]
     let mut cmd = Command::new("/bin/sh");
     #[cfg(not(windows))]
@@ -1772,7 +1783,12 @@ mod readonly_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let mut streamed = String::new();
-        let res = exec_streaming(&root, "echo hi-out && echo hi-err >&2", Some(10), None, |chunk| {
+        let command = if cfg!(windows) {
+            "Write-Output 'hi-out'; [Console]::Error.WriteLine('hi-err')"
+        } else {
+            "echo hi-out && echo hi-err >&2"
+        };
+        let res = exec_streaming(&root, command, Some(10), None, |chunk| {
             streamed.push_str(&chunk);
         }).await.unwrap();
         assert_eq!(res.exit_code, 0);
