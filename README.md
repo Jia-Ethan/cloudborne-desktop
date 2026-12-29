@@ -6,7 +6,13 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.4 为当前公开 Latest 版本（2026-12-25；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+v2.0.5 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+
+- Cloudborne Code 智能引擎与工作区体验全面升级（P0 + P1）及系统代理动态刷新修复（v2.0.5）：
+  - **工作区自知、临时工作区与会话内无缝换绑（`set_workspace` / `agent_set_workdir`）**：内置智能体系统提示完整注入 Cloudborne Desktop 界面能力、OS/架构、顶层目录结构与限时只读 Git 快照，区分「临时工作区（Scratch）」与真实项目目录，彻底消除在未选项目时暴露 UUID 路径或编造通用 IDE 操作的幻觉；新增 `set_workspace` 工具与工具栏/卡片原地换绑（受精确肯定白名单、防重放确认与 `RunState` 互斥锁保护，Managed Worktree 禁止误改），切换后当轮实时刷新系统提示并同步排队补充与检查器草稿状态。
+  - **编码工具集与协议层深度增强**：新增并行只读探索（`tokio::task::spawn_blocking` + 协作取消）、正则/字面/上下文 `grep`、多处原子 `edit_file`（4 MiB 膨胀预检）、无覆盖原子 `move_file`（`renamex_np`/`renameat2`/`MoveFileExW` + 跨卷 SHA-256 校验暂存）、确认删除 `delete_file`、直连 DNS/SSRF 防护 `web_fetch`、`todo_write` 计划追踪与流式输出 `exec`（确认前解析规范目录、关闭通用 Shell 自动放行、UTF-8 增量解码）；对齐 Relay 全模型协议参数（Anthropic 4.6/4.7/5/Mythos 自适应思考与三断点缓存、Gemini `thinking_config`、OpenAI/Grok `prompt_cache_key`、DeepSeek/GLM 思考档位），支持流式前可重试错误恢复、历史窗口智能裁剪与跨模型图片回放隔离。
+  - **工作台 `@file` 文件引用与多栏状态加固**：输入框支持 `@` 模糊检索项目文件并自动转义含空格/标点路径（后端双端 `Wire::history` / `Wire::steer` 统一展开至 5 文件 / 32 KiB 预算）；修复分屏新建任务草稿目录隔离、迟到会话刷新覆盖、Worktree 污染全局目录及检查器切目录/切语言/StrictMode 草稿丢失，并补齐目录模型缓存代次防脏写。
+  - **OS 系统代理动态刷新与脱敏排障**：实时刷新 macOS/Windows 系统代理配置、严格遵循绕过规则（`bypass`），并在网络错误中返回脱敏后的真实根因。
 
 - 工作台下拉浮层防遮挡自适应引擎与后台静默预下载空闲自动更新（v2.0.4）：
   - **工作台浮动菜单 Portal 引擎与顶部思考强度吸顶（`FloatingMenu`）**：将模型选择器、执行器（Harness）菜单与项目目录切换下拉统一迁移至挂载于 `document.body` 的视口级 `FloatingMenu`，彻底脱离 `.task-empty` / `.cb-wb-pane` 的 `overflow` 裁剪；实时测算触发器上下可用空间与顶部工具栏安全边界，支持 `top-start ⇄ bottom-start` 自动翻转、视口内最大高度与横向防越界动态收敛、侧栏折叠过渡与分栏尺寸追踪（`z-index: 60` 严格让位于 `⌘K` 等全局弹窗），并将模型菜单顶部「思考强度」栏吸顶固定、下方模型分组独立滚动定位当前选中项。
@@ -260,6 +266,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.4`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.4)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.5`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.5)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
