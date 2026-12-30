@@ -1003,14 +1003,14 @@ pub(crate) mod tests {
             .all(|r| !r.starts_with("POST /api/v1/keys ")));
     }
 
-    async fn accept_request(listener: &TcpListener, expected: &str) -> tokio::net::TcpStream {
+    pub(crate) async fn accept_request(listener: &TcpListener, expected: &str) -> tokio::net::TcpStream {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = crate::api::test_relay::read_request(&mut socket).await;
         assert!(request.starts_with(expected), "expected {expected}");
         socket
     }
 
-    async fn respond(mut socket: tokio::net::TcpStream, (status, body): (&str, String)) {
+    pub(crate) async fn respond(mut socket: tokio::net::TcpStream, (status, body): (&str, String)) {
         let reply = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -1018,7 +1018,7 @@ pub(crate) mod tests {
         socket.write_all(reply.as_bytes()).await.unwrap();
     }
 
-    fn gateway(token: &str) -> (&'static str, String) {
+    pub(crate) fn gateway(token: &str) -> (&'static str, String) {
         ok(json!({"token":token, "expires_at":"2099-01-01T00:00:00Z", "expires_in":7200}))
     }
 

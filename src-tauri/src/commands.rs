@@ -1540,6 +1540,38 @@ pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::
     agent::delete(&runs, agent_owner(s).await?, id).await
 }
 
+async fn prepare_agent_turn(
+    s: &std::sync::Arc<StationSession>,
+    owner: agent::store::Owner,
+    root: &std::path::Path,
+    options: &mut agent::SendOptions,
+) -> Result<agent::Prepared> {
+    let user_id = owner.account_id;
+    let saved = agent::store::for_turn(root, &options.session, &owner)?;
+    let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
+    let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
+    if options.model.is_empty() && previous == Some(&harness) {
+        options.model = saved.and_then(|s| s.model).unwrap_or_default();
+    }
+    let catalog = agent::catalog::load(s, user_id, &harness).await?;
+    let (key, selected) = catalog.select(s, user_id, &options.model).await?;
+    options.model = selected.id;
+    options.harness = Some(harness.clone());
+    let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
+    if s.active().await != Some(user_id) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(agent::Prepared {
+        network: s.client.network.clone(),
+        api_key: key,
+        owner,
+        agent_pat,
+        http: s.client.http(),
+        vendor: selected.vendor,
+        gateway_session: Some(s.clone()),
+    })
+}
+
 #[tauri::command]
 pub async fn agent_send(
     s: State<'_, Session>,
@@ -1558,32 +1590,8 @@ pub async fn agent_send(
     let id = options.session.clone();
     let owner = agent_owner(s).await?;
     let mut registered = agent::reserve(runs.inner().clone(), &owner, &id)?;
-    let prepare = async {
-        let user_id = owner.account_id;
-        let saved = agent::store::for_turn(&agent::root(), &id, &owner)?;
-        let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
-        let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
-        if options.model.is_empty() && previous == Some(&harness) {
-            options.model = saved.and_then(|s|s.model).unwrap_or_default();
-        }
-        let catalog = agent::catalog::load(s, user_id, &harness).await?;
-        let (key, selected) = catalog.select(s,user_id,&options.model).await?;
-        options.model = selected.id;
-        options.harness = Some(harness.clone());
-        let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
-        if s.active().await != Some(user_id) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(agent::Prepared {
-            network: s.client.network.clone(),
-            api_key: key,
-            owner,
-            agent_pat,
-            http: s.client.http(),
-            vendor: selected.vendor,
-            gateway_session: Some(session.clone()),
-        })
-    };
+    let root = agent::root();
+    let prepare = prepare_agent_turn(&session, owner, &root, &mut options);
     let prepared = tokio::select! {
         biased;
         _ = &mut registered.stop => {
@@ -1598,14 +1606,15 @@ pub async fn agent_send(
         Err(e @ Error::Coded { .. }) => return Err(e),
         Err(e) => {
             let kind = if matches!(e, Error::Unauthorized) { "auth" } else { agent::classify(&e.to_string()) };
-            let _ = channel.send(agent::Event::Failed { kind, message: agent::scrub_failure(e.to_string(), &"") });
+            let _ = channel.send(agent::Event::Failed { kind, message: agent::scrub_failure(e.to_string(), "") });
             return Ok(id);
         }
     };
     tauri::async_runtime::spawn(async move {
         let ch = channel.clone();
+        let key = prep.api_key.clone();
         if let Err(e) = agent::run_turn(registered, options, prep, channel).await {
-            let _ = ch.send(agent::Event::Failed { kind: "other", message: agent::scrub_failure(e.to_string(), "") });
+            let _ = ch.send(agent::Event::Failed { kind: "other", message: agent::scrub_failure(e.to_string(), &key) });
         }
     });
     Ok(id)
@@ -1657,6 +1666,45 @@ mod auth_tests {
     use super::*;
     use crate::api::test_relay::{ok, serve};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn agent_send_prepares_every_harness_without_key_or_group_requests() {
+        use crate::session::tests::{gateway, session, sign_in};
+        for (harness, model) in [
+            ("builtin", "deepseek-chat"),
+            ("codex", "gpt-5.4"),
+            ("claude", "claude-sonnet-4-6"),
+            ("antigravity", "gemini-helium"),
+            ("pi", "deepseek-chat"),
+            ("dsh", "deepseek-chat"),
+        ] {
+            let mut replies = vec![
+                gateway("cb_dt_turn"),
+                ("200 OK", json!({"data":[{"id":model}]}).to_string()),
+            ];
+            if harness == "codex" {
+                replies.push(("404 Not Found", "{}".into()));
+            }
+            let (origin, seen) = serve(replies).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = std::sync::Arc::new(session(tmp.path(), &origin));
+            sign_in(&s, 51).await;
+            let mut options = serde_json::from_value(json!({
+                "session": uuid::Uuid::new_v4().to_string(), "prompt": "test", "harness": harness
+            })).unwrap();
+            let prep = prepare_agent_turn(&s, agent_owner(&s).await.unwrap(), tmp.path(), &mut options).await.unwrap();
+            assert_eq!(prep.api_key, "cb_dt_turn");
+            assert_eq!(options.model, model);
+            let requests = seen.await.unwrap();
+            assert!(requests[0].starts_with("POST /api/v1/desktop/gateway-token "));
+            let path = if harness == "antigravity" { "GET /v1beta/models " } else { "GET /v1/models " };
+            assert!(requests[1].starts_with(path));
+            if harness == "codex" {
+                assert!(requests[2].starts_with("GET /api/v1/user/agent-tokens?"));
+            }
+            assert!(!requests.iter().any(|r| r.starts_with("POST /api/v1/keys ")));
+        }
+    }
 
     #[tokio::test]
     async fn connect_existing_key_probes_after_install_and_undoes_rejection() {
