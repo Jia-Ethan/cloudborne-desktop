@@ -740,9 +740,6 @@ impl Wire {
         let mut history = vec![];
         let mut kept = Vec::new();
         let mut older = Vec::new();
-        if let Some(summary) = session.compacted_summary.as_deref() {
-            older.push(format!("<compacted_session_summary>\n{}\n</compacted_session_summary>", scrub(summary)));
-        }
         let compacted_through = session.compacted_through_turn.unwrap_or(0);
         for (index, turn) in session.turns.iter().enumerate().rev().skip(1) {
             if index < compacted_through { continue; }
@@ -755,6 +752,9 @@ impl Wire {
                 older.push(format!("Goal: {}. Reply: {}", user.chars().take(600).collect::<String>(), reply.chars().take(900).collect::<String>()));
                 if older.len() == 12 { break; }
             }
+        }
+        if let Some(summary) = session.compacted_summary.as_deref() {
+            older.push(format!("<compacted_session_summary>\n{}\n</compacted_session_summary>", scrub(summary)));
         }
         // Keep the six newest pairs in place. Leave room for each earlier
         // pair, even when the newest reply alone exhausts the wire budget.
@@ -769,13 +769,14 @@ impl Wire {
             remaining -= user.len() + reply.len();
         }
         kept.reverse();
+        let mut prefix = String::new();
         if !older.is_empty() {
             older.reverse();
             let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>\n", older.join("\n"));
             if let Some((user, _)) = kept.first_mut() {
                 user.insert_str(0, &summary);
             } else {
-                history.push(json!({"role":"user","content":summary}));
+                prefix = summary;
             }
         }
         for (user, reply) in kept {
@@ -784,6 +785,7 @@ impl Wire {
         }
         let prompt = expand_mentions(&opts.prompt, session.workdir.as_deref().map(Path::new));
         let prompt = with_attachments(&prompt,&clean_attachments(&opts.attachments,"")?);
+        let prompt = if prefix.is_empty() { prompt } else { format!("{prefix}{prompt}") };
         let mut images = opts.images.clone();
         if images.is_empty() {
             images.extend(replay_images(session, &opts.model).into_iter().map(|data| Attachment { data }));
@@ -2470,6 +2472,24 @@ mod tests {
         assert!(text.contains("<compacted_session_summary>"));
         assert!(text.contains("kept-3") && !text.contains("old-1") && !text.contains("old-2"));
         assert!(!text.contains("sk-hidden"));
+
+        // When no retained turns exist after the boundary, fold summary into the
+        // current user message so roles strictly alternate without consecutive user messages.
+        let empty_kept: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,
+            "compacted_summary":"Goal\nEarlier summary",
+            "compacted_through_turn":2,
+            "turns":[
+                {"prompt":"old-1","status":"done","items":[{"type":"agent_message","text":"old reply"}]},
+                {"prompt":"old-2","status":"done","items":[{"type":"agent_message","text":"old reply"}]},
+                {"prompt":"current","status":"running"}
+            ]
+        })).unwrap();
+        let history2 = Wire::Messages.history(&empty_kept, &opts).unwrap();
+        assert_eq!(history2.len(), 1);
+        assert_eq!(history2[0]["role"], "user");
+        let content = history2[0]["content"].as_str().unwrap();
+        assert!(content.contains("<compacted_session_summary>") && content.contains("current"));
     }
 
     #[tokio::test]

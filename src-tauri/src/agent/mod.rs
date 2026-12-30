@@ -458,6 +458,7 @@ pub async fn compact_session(
     owner: &store::Owner,
     id: &str,
     prep: &Prepared,
+    model: Option<&str>,
 ) -> Result<(String, usize, store::Session)> {
     let _change = runs.try_begin_workdir_change(owner, id)?;
     let mut session = store::for_turn(root, id, owner)?.ok_or_else(|| Error::Other(tr("找不到这个任务", "Task not found").into()))?;
@@ -466,12 +467,21 @@ pub async fn compact_session(
         return Ok((session.compacted_summary.clone().unwrap_or_default(), 0, session));
     }
 
+    const SOURCE_LIMIT: usize = 64 * 1024;
+    let start = session.compacted_through_turn.unwrap_or(0).min(compacted_turns);
     let mut source = String::new();
-    for turn in session.turns.iter().take(compacted_turns) {
+    if let Some(prev) = session.compacted_summary.as_deref() {
+        source.push_str("Previous summary:\n");
+        source.push_str(&protocol::scrub(prev));
+        source.push('\n');
+    }
+    for turn in session.turns.iter().take(compacted_turns).skip(start) {
+        if source.len() >= SOURCE_LIMIT { break; }
         source.push_str("Goal: ");
         source.push_str(&protocol::scrub(&turn.prompt));
         source.push('\n');
         for item in &turn.items {
+            if source.len() >= SOURCE_LIMIT { break; }
             if let Some(text) = item.get("text").and_then(Value::as_str) {
                 source.push_str(&protocol::scrub(text));
                 source.push('\n');
@@ -483,15 +493,24 @@ pub async fn compact_session(
             }
         }
     }
+    if source.len() > SOURCE_LIMIT {
+        source.truncate(source.floor_char_boundary(SOURCE_LIMIT));
+    }
     let fallback = format!(
         "Goal\n{}\nDecisions\nPreserve the completed work recorded above.\nModified Files\nSee the recorded file changes above.\nCurrent State\nEarlier turns were compacted while the latest two remain visible.\nNext Steps\nContinue from the newest turn and verify any pending work.",
         source.lines().find(|line| line.starts_with("Goal: ")).unwrap_or("Goal: continue the task").trim_start_matches("Goal: ")
     );
+    let resolved_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| session.model.as_deref().filter(|m| !m.trim().is_empty()))
+        .unwrap_or_default()
+        .to_owned();
     let opts = SendOptions {
         session: id.to_owned(), prompt: format!(
             "Summarize these earlier coding turns into exactly five concise sections named Goal, Decisions, Modified Files, Current State, Next Steps. Omit secrets.\n{source}"
         ),
-        images: vec![], attachments: vec![], model: session.model.clone().unwrap_or_default(),
+        images: vec![], attachments: vec![], model: resolved_model,
         harness: Some("builtin".into()), workdir: session.workdir.clone(), use_worktree: None,
         effort: "low".into(), lang: "en".into(), clarify: Some(false), permission_mode: Some("workspace".into()),
     };
@@ -502,13 +521,22 @@ pub async fn compact_session(
         let channel = Channel::new(|_| Ok(()));
         let mut activity = protocol::Activity::new(&channel);
         let history = vec![serde_json::json!({"role":"user","content":opts.prompt})];
-        match wire.stream(prep, &opts, &history, "Return only the requested five-section summary.", &mut activity, |_, _| {}).await {
+        match wire.stream_scoped(prep, &opts, &history, "Return only the requested five-section summary.", protocol::ToolScope::None, &mut activity, |_, _| {}).await {
             Ok(reply) if !reply.text.trim().is_empty() => protocol::scrub_with_key(&reply.text, &prep.api_key),
             _ => fallback,
         }
     };
+    let summary = protocol::scrub_with_key(&summary, &prep.api_key);
     session.compacted_summary = Some(summary.clone());
     session.compacted_through_turn = Some(compacted_turns);
+    if let Some(last) = session.turns.last_mut() {
+        last.items.push(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "type": "compaction",
+            "compacted_turns": compacted_turns,
+            "summary": summary,
+        }));
+    }
     store::save_if_present(root, &session)?;
     Ok((summary, compacted_turns, session))
 }
@@ -1561,12 +1589,12 @@ mod tests {
         store::save_if_present(root.path(), &session).unwrap();
         let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-secret".into(), owner: owner.clone(), agent_pat: None, gateway_session: None };
         let runs = Runs::default();
-        assert!(compact_session(root.path(), &runs, &other, &id, &prep).await.is_err());
+        assert!(compact_session(root.path(), &runs, &other, &id, &prep, None).await.is_err());
         let active = reserve(Arc::new(runs), &owner, &id).unwrap();
-        assert!(compact_session(root.path(), active.reservation.runs.as_ref(), &owner, &id, &prep).await.is_err());
+        assert!(compact_session(root.path(), active.reservation.runs.as_ref(), &owner, &id, &prep, None).await.is_err());
         drop(active);
         let runs = Runs::default();
-        let (summary, count, compacted) = compact_session(root.path(), &runs, &owner, &id, &prep).await.unwrap();
+        let (summary, count, compacted) = compact_session(root.path(), &runs, &owner, &id, &prep, None).await.unwrap();
         assert_eq!(count, 1);
         assert!(summary.contains("Goal") && summary.contains("Next Steps"));
         assert!(!summary.contains("sk-secret") && !summary.contains("sk-["));

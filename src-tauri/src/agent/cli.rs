@@ -478,7 +478,7 @@ pub(super) async fn drive(
         let mut group = workbench::ProcessGroup(child.id());
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let write = async {
             stdin.write_all(input.as_bytes()).await?;
             stdin.shutdown().await?;

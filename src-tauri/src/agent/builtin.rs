@@ -805,29 +805,52 @@ impl Turn<'_> {
         Ok(context)
     }
 
-    fn maybe_compact_history(&mut self, history: &mut Vec<Value>) {
+    fn maybe_compact_history(&mut self, wire: Wire, history: &mut Vec<Value>) {
         const HISTORY_BUDGET: usize = 192 * 1024;
         let bytes = history.iter().map(|item| item.to_string().len()).sum::<usize>();
-        if bytes <= HISTORY_BUDGET || self.session.compacted_through_turn.is_some() { return; }
         let turns = self.session.turns.len().saturating_sub(2);
-        if turns == 0 { return; }
+        if bytes <= HISTORY_BUDGET
+            || turns == 0
+            || self.session.compacted_through_turn.is_some_and(|through| through >= turns)
+        {
+            return;
+        }
+        let start = self.session.compacted_through_turn.unwrap_or(0).min(turns);
         let mut source = String::new();
-        for turn in self.session.turns.iter().take(turns) {
+        if let Some(prev) = self.session.compacted_summary.as_deref() {
+            source.push_str(&protocol::scrub(prev));
+            source.push('\n');
+        }
+        for turn in self.session.turns.iter().take(turns).skip(start) {
+            if source.len() >= 16 * 1024 { break; }
+            source.push_str("Goal: ");
             source.push_str(&protocol::scrub(&turn.prompt));
             source.push('\n');
             for item in &turn.items {
+                if source.len() >= 16 * 1024 { break; }
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     source.push_str(&protocol::scrub(text));
                     source.push('\n');
                 }
             }
         }
-        let summary = format!("Goal\n{}\nDecisions\nPreserve completed work.\nModified Files\nSee recorded file changes.\nCurrent State\nEarlier turns compacted.\nNext Steps\nContinue from the latest turn and verify.", source.lines().next().unwrap_or("Continue the task"));
+        let goal = source
+            .lines()
+            .find_map(|line| line.strip_prefix("Goal: "))
+            .or_else(|| source.lines().next())
+            .unwrap_or("Continue the task")
+            .chars()
+            .take(300)
+            .collect::<String>();
+        let summary = format!(
+            "Goal\n{goal}\nDecisions\nPreserve completed work.\nModified Files\nSee recorded file changes.\nCurrent State\nEarlier turns ({turns}) compacted.\nNext Steps\nContinue from the latest turn and verify."
+        );
         let summary = protocol::scrub_with_key(&summary, &self.api_key);
         self.session.compacted_summary = Some(summary.clone());
         self.session.compacted_through_turn = Some(turns);
-        history.retain(|item| item["role"] == "user" || item["role"] == "assistant");
-        history.insert(0, json!({"role":"user","content":format!("<compacted_session_summary>\n{summary}\n</compacted_session_summary>")}));
+        if let Ok(rebuilt) = wire.history(self.session, self.opts) {
+            *history = rebuilt;
+        }
         self.emit(json!({"id":uid(),"type":"compaction","compacted_turns":turns,"summary":summary}));
     }
 
@@ -837,7 +860,7 @@ impl Turn<'_> {
         let mut system = self.system_prompt().await?;
         let mut system_work = self.work.clone();
         let mut history = wire.history(self.session, opts)?;
-        self.maybe_compact_history(&mut history);
+        self.maybe_compact_history(wire, &mut history);
         let mut tool_rounds = 0;
         let mut guard = super::guardrails::Guardrails::default();
         while tool_rounds < 64 {

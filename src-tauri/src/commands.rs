@@ -1608,7 +1608,7 @@ pub async fn agent_compact_session(
         permission_mode: Some("workspace".into()),
     };
     let prep = prepare_agent_turn(&current, owner.clone(), &agent::root(), &mut options).await?;
-    let (summary, compacted_turns, session) = agent::compact_session(&agent::root(), &runs, &owner, &session, &prep).await?;
+    let (summary, compacted_turns, session) = agent::compact_session(&agent::root(), &runs, &owner, &session, &prep, Some(&options.model)).await?;
     Ok(CompactSessionResult { summary, compacted_turns, session })
 }
 
