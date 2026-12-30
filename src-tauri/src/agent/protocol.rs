@@ -65,6 +65,13 @@ pub(super) enum Wire {
     Messages,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ToolScope { Parent, ReadOnly, None }
+
+pub(super) fn child_tool(name:&str)->bool {
+    matches!(name,"list_files"|"glob"|"grep"|"read_file"|"read_skill"|"memory_read")
+}
+
 fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
     let path = json!({"type":"string","description":"Path relative to project root"});
     let line = json!({"type":"integer","minimum":1,"description":"1-based inclusive line number"});
@@ -85,6 +92,9 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
         }}
     });
     [
+        ("subagent","Delegate a bounded, independent read-only investigation. Include the precise goal and return criteria.",json!({
+            "role":{"type":"string","enum":["explore","review","plan"]},"task":{"type":"string"},
+            "focus_paths":{"type":"array","items":{"type":"string"}}}),vec!["role","task"]),
         ("read_skill","Read instructions for a discovered skill by id",json!({"id":{"type":"string"}}),vec!["id"]),
         ("memory_read","Read stored preferences and project conventions",json!({"scope":{"type":"string","enum":["global","project"]}}),vec![]),
         ("memory_write","Replace one memory scope with durable user preferences or conventions. Read first, preserve relevant notes and omit secrets.",json!({"scope":{"type":"string","enum":["global","project"]},"content":{"type":"string"}}),vec!["scope","content"]),
@@ -818,12 +828,19 @@ impl Wire {
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
+        self.stream_scoped(prep,opts,history,system,ToolScope::Parent,activity,&mut emit).await
+    }
+
+    pub async fn stream_scoped(
+        self, prep:&Prepared, opts:&SendOptions, history:&[Value], system:&str, scope:ToolScope,
+        activity:&mut Activity<'_>, mut emit:impl FnMut(&'static str,&str),
+    ) -> Result<Reply> {
         activity.set_key(&prep.api_key);
         let mut attempts = 0;
         loop {
             let mut visible = false;
             let before = activity.chars;
-            let result = self.stream_once(prep, opts, history, system, activity, |kind, text| {
+            let result = self.stream_once(prep, opts, history, system, scope, activity, |kind, text| {
                 if !text.is_empty() { visible = true; }
                 emit(kind, text);
             }).await;
@@ -845,13 +862,20 @@ impl Wire {
         opts: &SendOptions,
         history: &[Value],
         system: &str,
+        scope: ToolScope,
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> std::result::Result<Reply, StreamError> {
         activity.text("thinking", "");
         let mut tools = specs(self, opts.clarify);
+        match scope {
+            ToolScope::Parent => (),
+            ToolScope::ReadOnly => tools.retain(|t|child_tool(s(if self==Self::Chat {&t["function"]["name"]}else{&t["name"]}))),
+            ToolScope::None => tools.clear(),
+        }
         if self == Wire::Messages && prep.vendor == "anthropic" { if let Some(last) = tools.last_mut() { last["cache_control"] = json!({"type":"ephemeral"}); } }
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
+        if tools.is_empty() { body.as_object_mut().unwrap().remove("tools"); }
         let path = match self {
             Self::Chat => {
                 body["stream_options"] = json!({"include_usage": true});
@@ -2157,9 +2181,10 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(tools.len(), 16);
+            assert_eq!(tools.len(), 17);
             for (name, required) in [
                 ("read_skill",json!(["id"])), ("memory_read",json!([])), ("memory_write",json!(["scope","content"])),
+                ("subagent", json!(["role","task"])),
                 ("list_files", json!([])), ("glob", json!(["pattern"])), ("grep", json!(["query"])),
                 ("read_file", json!(["path"])), ("edit_file", json!(["path"])),
                 ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),
