@@ -750,213 +750,218 @@ export function Composer({
         }}
       />
       <div className="composer-footer">
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={t('attach.btnTitle')}
-          title={t('attach.btnTitle')}
-          onClick={() => fileInput.current?.click()}
-        >
-          <Icon name="paperclip" className="size-[17px]" />
-        </button>
-        <input
-          ref={fileInput}
-          type="file"
-          accept={FILE_ACCEPT}
-          multiple
-          hidden
-          onChange={(e) => {
-            if (e.target.files) void addFiles(e.target.files);
-            e.target.value = '';
-          }}
-        />
-
-        {/* Multi-Agent Harness Picker Pill */}
-        <div className="cb-picker-wrap">
-          <button
-            ref={harnessTriggerRef}
-            type="button"
-            className={`model-trigger ${activeHarness === 'builtin' ? 'cb-harness-builtin' : ''}`}
-            aria-haspopup="menu"
-            aria-expanded={harnessMenu}
-            disabled={running}
-            onClick={() => setHarnessMenu((v) => !v)}
-          >
-            {activeHarness === 'builtin' ? (
-              <CloudborneCodeGlyph running={running} className="size-4" />
-            ) : (
-              <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-            )}
-            <span className="min-w-0 truncate">
-              {activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
-            </span>
-            {availableHarnesses.length > 1 && <Icon name="chevronDown" className="size-3 shrink-0" />}
-          </button>
-          <FloatingMenu
-            open={harnessMenu && availableHarnesses.length > 1}
-            anchorRef={harnessTriggerRef}
-            onClose={() => setHarnessMenu(false)}
-            preferredPlacement="top-start"
-            topSafe={56}
-            maxHeight={320}
-            defaultWidth={216}
-            className="model-menu"
-            ariaLabel={t('wb.harnessLabel')}
-          >
-            <div className="menu-label">{t('wb.harnessLabel')}</div>
-            {availableHarnesses
-              .filter((h) => h.installed || h.builtin)
-              .map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    if (onHarnessChange) onHarnessChange(h.id);
-                    else agent.setSessionHarness(targetSessionId, slot, h.id);
-                    setHarnessMenu(false);
-                  }}
-                >
-                  {h.id === 'builtin' ? (
-                    <CloudborneCodeGlyph className="size-4" />
-                  ) : (
-                    <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-                  )}
-                  <span className="flex-1 truncate">
-                    {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
-                  </span>
-                  {h.id === activeHarness && <Icon name="check" className="size-3.5 shrink-0" />}
-                </button>
-              ))}
-          </FloatingMenu>
-        </div>
-
-        <ModelMenu
-          agent={agent}
-          modelsOverride={slotModels}
-          modelOverride={slotModel}
-          onModelChange={selectSlotModel}
-        />
-
-        {/* Three-Tier Agent Permission Picker Pill */}
-        <div className="cb-picker-wrap">
-          <button
-            ref={permTriggerRef}
-            type="button"
-            className={`cb-perm-trigger is-${agent.permissionMode}`}
-            aria-haspopup="menu"
-            aria-expanded={permMenu}
-            aria-label={t('perm.label')}
-            title={t(activePerm.descKey)}
-            onClick={() => setPermMenu((v) => !v)}
-          >
-            <Icon name={activePerm.icon} className="size-3.5 shrink-0" />
-            <span className="cb-perm-label truncate">{t(activePerm.shortKey)}</span>
-            <Icon name="chevronDown" className="size-3 shrink-0 opacity-70" />
-          </button>
-          <FloatingMenu
-            open={permMenu}
-            anchorRef={permTriggerRef}
-            onClose={() => setPermMenu(false)}
-            preferredPlacement="top-start"
-            topSafe={56}
-            maxHeight={320}
-            defaultWidth={276}
-            className="model-menu cb-perm-menu"
-            ariaLabel={t('perm.label')}
-          >
-            <div className="menu-label">{t('perm.label')}</div>
-            {PERMISSION_MODES.map((mode) => {
-              const meta = PERMISSION_META[mode];
-              const selected = agent.permissionMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  className={`menu-item cb-perm-option is-${mode} ${selected ? 'is-selected' : ''}`}
-                  onClick={() => {
-                    agent.setPermissionMode(mode);
-                    setPermMenu(false);
-                  }}
-                >
-                  <span className="cb-perm-option-icon">
-                    <Icon name={meta.icon} className="size-3.5" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="cb-perm-option-title">{t(meta.labelKey)}</div>
-                    <div className="cb-perm-option-desc">{t(meta.descKey)}</div>
-                  </div>
-                  <span className="cb-model-check" aria-hidden>
-                    {selected && <Icon name="check" className="size-3.5" />}
-                  </span>
-                </button>
-              );
-            })}
-          </FloatingMenu>
-        </div>
-
-        {(activeHarness === 'builtin' || activeHarness === 'codex') && (
+        <div className="composer-tools">
           <button
             type="button"
-            className={`cb-clarify-trigger ${agent.clarify ? 'is-on' : ''}`}
-            aria-pressed={agent.clarify}
-            title={t(agent.clarify ? 'wb.clarifyOnTitle' : 'wb.clarifyOffTitle')}
-            onClick={() => agent.setClarify(!agent.clarify)}
+            className="icon-button"
+            aria-label={t('attach.btnTitle')}
+            title={t('attach.btnTitle')}
+            onClick={() => fileInput.current?.click()}
           >
-            <Icon name="comment" className="size-3.5 shrink-0" />
-            <span className="cb-clarify-label">{t(agent.clarify ? 'wb.clarifyOn' : 'wb.clarifyOff')}</span>
+            <Icon name="paperclip" className="size-4" />
           </button>
-        )}
+          <input
+            ref={fileInput}
+            type="file"
+            accept={FILE_ACCEPT}
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files) void addFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
 
-        {running ? (
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            {canSteer && (
-              <button
-                type="button"
-                className="cb-stop-secondary"
-                aria-label={t('agent.stop')}
-                title={t('agent.stop')}
-                onClick={() => agent.stop(targetSessionId)}
-              >
-                <span className="stop-square" />
-              </button>
-            )}
-            {canSteer ? (
-              <button
-                type="button"
-                className="send-button cb-send-steer"
-                aria-label={t('steer.queueSend')}
-                title={t('steer.queueSend')}
-                onClick={() => submitSteer(false)}
-              >
-                <Icon name="arrowUp" className="size-4" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="send-button"
-                aria-label={t('agent.stop')}
-                title={t('agent.stop')}
-                onClick={() => agent.stop(targetSessionId)}
-              >
-                <span className="stop-square" />
-              </button>
-            )}
+          {/* Multi-Agent Harness Picker Pill */}
+          <div className="cb-picker-wrap cb-picker-harness">
+            <button
+              ref={harnessTriggerRef}
+              type="button"
+              className={`model-trigger ${activeHarness === 'builtin' ? 'cb-harness-builtin' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={harnessMenu}
+              title={activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
+              disabled={running}
+              onClick={() => setHarnessMenu((v) => !v)}
+            >
+              {activeHarness === 'builtin' ? (
+                <CloudborneCodeGlyph running={running} className="size-4" />
+              ) : (
+                <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+              )}
+              <span className="cb-harness-label min-w-0 truncate">
+                {activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
+              </span>
+              {availableHarnesses.length > 1 && <Icon name="chevronDown" className="size-3 shrink-0" />}
+            </button>
+            <FloatingMenu
+              open={harnessMenu && availableHarnesses.length > 1}
+              anchorRef={harnessTriggerRef}
+              onClose={() => setHarnessMenu(false)}
+              preferredPlacement="top-start"
+              topSafe={56}
+              maxHeight={320}
+              defaultWidth={216}
+              className="model-menu"
+              ariaLabel={t('wb.harnessLabel')}
+            >
+              <div className="menu-label">{t('wb.harnessLabel')}</div>
+              {availableHarnesses
+                .filter((h) => h.installed || h.builtin)
+                .map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      if (onHarnessChange) onHarnessChange(h.id);
+                      else agent.setSessionHarness(targetSessionId, slot, h.id);
+                      setHarnessMenu(false);
+                    }}
+                  >
+                    {h.id === 'builtin' ? (
+                      <CloudborneCodeGlyph className="size-4" />
+                    ) : (
+                      <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                    )}
+                    <span className="flex-1 truncate">
+                      {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
+                    </span>
+                    {h.id === activeHarness && <Icon name="check" className="size-3.5 shrink-0" />}
+                  </button>
+                ))}
+            </FloatingMenu>
           </div>
-        ) : (
-          <button
-            type="button"
-            className="send-button"
-            aria-label={t('agent.send')}
-            title={t('agent.send')}
-            disabled={!canSend}
-            onClick={submit}
-          >
-            <Icon name="arrowUp" className="size-4" />
-          </button>
-        )}
+
+          <ModelMenu
+            agent={agent}
+            modelsOverride={slotModels}
+            modelOverride={slotModel}
+            onModelChange={selectSlotModel}
+          />
+
+          {/* Three-Tier Agent Permission Picker Pill */}
+          <div className="cb-picker-wrap cb-picker-perm">
+            <button
+              ref={permTriggerRef}
+              type="button"
+              className={`cb-perm-trigger is-${agent.permissionMode}`}
+              aria-haspopup="menu"
+              aria-expanded={permMenu}
+              aria-label={t('perm.label')}
+              title={`${t(activePerm.labelKey)} · ${t(activePerm.descKey)}`}
+              onClick={() => setPermMenu((v) => !v)}
+            >
+              <Icon name={activePerm.icon} className="size-3.5 shrink-0" />
+              <span className="cb-perm-label truncate">{t(activePerm.shortKey)}</span>
+              <Icon name="chevronDown" className="size-3 shrink-0 opacity-70" />
+            </button>
+            <FloatingMenu
+              open={permMenu}
+              anchorRef={permTriggerRef}
+              onClose={() => setPermMenu(false)}
+              preferredPlacement="top-start"
+              topSafe={56}
+              maxHeight={320}
+              defaultWidth={276}
+              className="model-menu cb-perm-menu"
+              ariaLabel={t('perm.label')}
+            >
+              <div className="menu-label">{t('perm.label')}</div>
+              {PERMISSION_MODES.map((mode) => {
+                const meta = PERMISSION_META[mode];
+                const selected = agent.permissionMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className={`menu-item cb-perm-option is-${mode} ${selected ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      agent.setPermissionMode(mode);
+                      setPermMenu(false);
+                    }}
+                  >
+                    <span className="cb-perm-option-icon">
+                      <Icon name={meta.icon} className="size-3.5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="cb-perm-option-title">{t(meta.labelKey)}</div>
+                      <div className="cb-perm-option-desc">{t(meta.descKey)}</div>
+                    </div>
+                    <span className="cb-model-check" aria-hidden>
+                      {selected && <Icon name="check" className="size-3.5" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </FloatingMenu>
+          </div>
+
+          {(activeHarness === 'builtin' || activeHarness === 'codex') && (
+            <button
+              type="button"
+              className={`cb-clarify-trigger ${agent.clarify ? 'is-on' : ''}`}
+              aria-pressed={agent.clarify}
+              title={t(agent.clarify ? 'wb.clarifyOnTitle' : 'wb.clarifyOffTitle')}
+              onClick={() => agent.setClarify(!agent.clarify)}
+            >
+              <Icon name="comment" className="size-3.5 shrink-0" />
+              <span className="cb-clarify-label">{t(agent.clarify ? 'wb.clarifyOn' : 'wb.clarifyOff')}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="composer-actions">
+          {running ? (
+            <>
+              {canSteer && (
+                <button
+                  type="button"
+                  className="cb-stop-secondary"
+                  aria-label={t('agent.stop')}
+                  title={t('agent.stop')}
+                  onClick={() => agent.stop(targetSessionId)}
+                >
+                  <span className="stop-square" />
+                </button>
+              )}
+              {canSteer ? (
+                <button
+                  type="button"
+                  className="send-button cb-send-steer"
+                  aria-label={t('steer.queueSend')}
+                  title={t('steer.queueSend')}
+                  onClick={() => submitSteer(false)}
+                >
+                  <Icon name="arrowUp" className="size-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="send-button"
+                  aria-label={t('agent.stop')}
+                  title={t('agent.stop')}
+                  onClick={() => agent.stop(targetSessionId)}
+                >
+                  <span className="stop-square" />
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="send-button"
+              aria-label={t('agent.send')}
+              title={t('agent.send')}
+              disabled={!canSend}
+              onClick={submit}
+            >
+              <Icon name="arrowUp" className="size-4" />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

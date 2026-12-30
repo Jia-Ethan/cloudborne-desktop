@@ -48,7 +48,7 @@ export function ModelMenu({
   }, [open, model]);
 
   return (
-    <div className="cb-picker-wrap">
+    <div className="cb-picker-wrap cb-picker-model">
       <button
         ref={triggerRef}
         type="button"
@@ -56,6 +56,7 @@ export function ModelMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('agent.modelMenu')}
+        title={model ? `${canonicalModelLabel(model)} · ${t(`effort.${effort}`)}` : undefined}
         disabled={!vendorGroups.length}
         onClick={() => setOpen((o) => !o)}
       >
@@ -64,7 +65,7 @@ export function ModelMenu({
         ) : (
           <Icon name="bolt" className="size-[14px] shrink-0" />
         )}
-        <span className="min-w-0 max-w-[152px] truncate">
+        <span className="min-w-0 max-w-[160px] truncate">
           {model ? canonicalModelLabel(model) : '—'}
         </span>
         <span className="cb-effort-tag shrink-0 text-ink-3">· {t(`effort.${effort}`)}</span>
