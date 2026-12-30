@@ -1598,6 +1598,180 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     reloadModels(harnessRef.current, stationOf(accountKeyRef.current));
   }, [harnessRef, reloadModels]);
 
+  const retryTurn = useCallback(
+    async (
+      sessionId: string,
+      turnIndex: number,
+      opts?: { prompt?: string; slot?: 'primary' | 'split' },
+    ): Promise<boolean> => {
+      const scope = accountKeyRef.current;
+      if (!sessionId || queueCtl.current!.isRunning(sessionId, scope) || bindingWorkdirRef.current.has(sessionId)) {
+        return false;
+      }
+      const existing = openRef.current[sessionId] ?? (await loadSessionIfNeeded(sessionId));
+      if (!existing || accountKeyRef.current !== scope) return false;
+      const targetTurn = existing.turns[turnIndex];
+      if (!targetTurn) return false;
+      const nextPrompt = opts?.prompt !== undefined ? opts.prompt.trim() : targetTurn.prompt;
+      const nextImages: Attachment[] = targetTurn.images.map((data, idx) => ({
+        name: `image-${idx + 1}.png`,
+        data,
+      }));
+      if (!nextPrompt && nextImages.length === 0) return false;
+
+      const persistedBefore = existing.turns.slice(0, turnIndex).filter((t) => !t.local_only).length;
+      const hasPersistedAtOrAfter = existing.turns.slice(turnIndex).some((t) => !t.local_only);
+
+      bindingWorkdirRef.current.add(sessionId);
+      bump((n) => n + 1);
+      try {
+        if (hasPersistedAtOrAfter) {
+          const truncated = await agentApi.truncateTurns(sessionId, persistedBefore);
+          if (accountKeyRef.current !== scope) return false;
+          openRef.current = { ...openRef.current, [sessionId]: truncated };
+          setOpen((o) => ({ ...o, [sessionId]: truncated }));
+          setSummaries((list) =>
+            list.map((x) => (x.id === sessionId ? { ...x, updated_at: truncated.updated_at } : x)),
+          );
+        } else {
+          const sliced = { ...existing, turns: existing.turns.slice(0, turnIndex) };
+          openRef.current = { ...openRef.current, [sessionId]: sliced };
+          setOpen((o) => ({ ...o, [sessionId]: sliced }));
+        }
+      } finally {
+        bindingWorkdirRef.current.delete(sessionId);
+        bump((n) => n + 1);
+      }
+
+      const slot = opts?.slot ?? (splitIdRef.current === sessionId && currentIdRef.current !== sessionId ? 'split' : 'primary');
+      return send(nextPrompt, nextImages, {
+        sessionId,
+        slot,
+      });
+    },
+    [loadSessionIfNeeded, send],
+  );
+
+  const forkSession = useCallback(
+    async (
+      sessionId: string,
+      throughTurn: number,
+      opts?: { title?: string | null; slot?: 'primary' | 'split' },
+    ): Promise<Session | null> => {
+      const scope = accountKeyRef.current;
+      if (!sessionId || queueCtl.current!.isRunning(sessionId, scope) || bindingWorkdirRef.current.has(sessionId)) {
+        return null;
+      }
+      const existing = openRef.current[sessionId] ?? (await loadSessionIfNeeded(sessionId));
+      if (!existing || accountKeyRef.current !== scope) return null;
+      const persistedIdx =
+        existing.turns.slice(0, throughTurn + 1).filter((t) => !t.local_only).length - 1;
+      if (persistedIdx < 0) return null;
+
+      const forked = await agentApi.forkSession(sessionId, persistedIdx, opts?.title ?? null);
+      if (accountKeyRef.current !== scope) return null;
+
+      const summary: SessionSummary = {
+        id: forked.id,
+        title: forked.title,
+        updated_at: forked.updated_at,
+        pinned: forked.pinned,
+        archived: forked.archived,
+        workdir: forked.workdir,
+        base_workdir: forked.base_workdir,
+        worktree_branch: forked.worktree_branch,
+        workdir_is_scratch: forked.workdir_is_scratch,
+        harness: forked.harness,
+        model: forked.model,
+      };
+      openRef.current = { ...openRef.current, [forked.id]: forked };
+      setOpen((o) => ({ ...o, [forked.id]: forked }));
+      setSummaries((list) => [summary, ...list.filter((x) => x.id !== forked.id)]);
+
+      if (opts?.slot === 'split') {
+        void selectSplit(forked.id);
+      } else {
+        void select(forked.id);
+      }
+      return forked;
+    },
+    [loadSessionIfNeeded, select, selectSplit],
+  );
+
+  const mergeWorktree = useCallback(
+    async (sessionId: string, deleteAfter = true) => {
+      const scope = accountKeyRef.current;
+      if (!sessionId || queueCtl.current!.isRunning(sessionId, scope) || bindingWorkdirRef.current.has(sessionId)) {
+        return null;
+      }
+      bindingWorkdirRef.current.add(sessionId);
+      bump((n) => n + 1);
+      try {
+        const res = await agentApi.mergeWorktree(sessionId, deleteAfter);
+        if (accountKeyRef.current !== scope) return null;
+        queueCtl.current!.updateSessionWorkdir(scope, sessionId, res.summary.workdir ?? null);
+        bumpWorkdirVersion(sessionId);
+        setOpen((o) =>
+          o[sessionId]
+            ? {
+                ...o,
+                [sessionId]: {
+                  ...o[sessionId],
+                  workdir: res.summary.workdir,
+                  base_workdir: res.summary.base_workdir,
+                  worktree_branch: res.summary.worktree_branch,
+                  workdir_is_scratch: res.summary.workdir_is_scratch,
+                },
+              }
+            : o,
+        );
+        setSummaries((list) => list.map((x) => (x.id === sessionId ? res.summary : x)));
+        return res;
+      } finally {
+        bindingWorkdirRef.current.delete(sessionId);
+        bump((n) => n + 1);
+      }
+    },
+    [bumpWorkdirVersion],
+  );
+
+  const removeWorktree = useCallback(
+    async (sessionId: string) => {
+      const scope = accountKeyRef.current;
+      if (!sessionId || queueCtl.current!.isRunning(sessionId, scope) || bindingWorkdirRef.current.has(sessionId)) {
+        return null;
+      }
+      bindingWorkdirRef.current.add(sessionId);
+      bump((n) => n + 1);
+      try {
+        const summary = await agentApi.removeWorktree(sessionId);
+        if (accountKeyRef.current !== scope) return null;
+        queueCtl.current!.updateSessionWorkdir(scope, sessionId, summary.workdir ?? null);
+        bumpWorkdirVersion(sessionId);
+        setOpen((o) =>
+          o[sessionId]
+            ? {
+                ...o,
+                [sessionId]: {
+                  ...o[sessionId],
+                  workdir: summary.workdir,
+                  base_workdir: summary.base_workdir,
+                  worktree_branch: summary.worktree_branch,
+                  workdir_is_scratch: summary.workdir_is_scratch,
+                },
+              }
+            : o,
+        );
+        setSummaries((list) => list.map((x) => (x.id === sessionId ? summary : x)));
+        return summary;
+      } finally {
+        bindingWorkdirRef.current.delete(sessionId);
+        bump((n) => n + 1);
+      }
+    },
+    [bumpWorkdirVersion],
+  );
+
   const isAwaitingInput = useCallback(
     (id: string | null): boolean => {
       if (!id || !queueCtl.current!.isRunning(id)) return false;
@@ -1673,6 +1847,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     stop,
     answer,
     remove,
+    retryTurn,
+    forkSession,
+    mergeWorktree,
+    removeWorktree,
     pendingStepUp,
     retryStepUp,
     cancelStepUp,

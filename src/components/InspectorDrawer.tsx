@@ -7,18 +7,33 @@ import {
   type WorkbenchExecResult,
   type WorkbenchFileEntry,
 } from '../api';
+import {
+  buildSplitRows,
+  formatReviewReference,
+  parseUnifiedDiff,
+  type ParsedDiffLine,
+} from '../diffParser';
 import { useI18n } from '../i18n';
 import { acquireAutoUpdateBlocker, useBlockAutoUpdate } from '../update';
 import { Icon } from './Icon';
 
 export type InspectorTab = 'diff' | 'files' | 'terminal';
+type DiffViewMode = 'unified' | 'split';
 
 interface DiffLineComment {
   id: string;
   file: string;
   lineNo: number;
+  side: 'new' | 'old';
   code: string;
   comment: string;
+}
+
+interface CommentTarget {
+  file: string;
+  lineNo: number;
+  side: 'new' | 'old';
+  code: string;
 }
 
 interface TermHistoryEntry {
@@ -51,6 +66,7 @@ export function parentRelDir(dir: string): string | null {
 
 export function InspectorDrawer({
   workdir,
+  worktreeBranch = null,
   worktreePending = false,
   agentBusy = false,
   tab,
@@ -61,10 +77,13 @@ export function InspectorDrawer({
   onSendReviewToAgent,
   onMentionFile,
   onGitCountChange,
+  onMergeWorktree,
+  onRemoveWorktree,
   onToast,
   refreshTrigger,
 }: {
   workdir: string | null;
+  worktreeBranch?: string | null;
   worktreePending?: boolean;
   agentBusy?: boolean;
   tab: InspectorTab;
@@ -75,6 +94,8 @@ export function InspectorDrawer({
   onSendReviewToAgent: (formattedPrompt: string) => Promise<boolean> | boolean;
   onMentionFile: (relPath: string) => void;
   onGitCountChange?: (forWorkdir: string | null, count: number) => void;
+  onMergeWorktree?: (deleteAfter: boolean) => Promise<void>;
+  onRemoveWorktree?: () => Promise<void>;
   onToast: (msg: string) => void;
   refreshTrigger?: number;
 }) {
@@ -96,15 +117,19 @@ export function InspectorDrawer({
   const reviewCommentsByWorkdirRef = useRef<Record<string, DiffLineComment[]>>({});
   const openDocByWorkdirRef = useRef<Record<string, OpenEditorDocument | null>>({});
   const commentingByWorkdirRef = useRef<
-    Record<string, { line: { file: string; idx: number; code: string } | null; draft: string }>
+    Record<string, { line: CommentTarget | null; draft: string }>
   >({});
   const prevWorkdirRef = useRef<string | null>(workdir);
 
   // ---- Git Diff State ----
   const [gitInfo, setGitInfo] = useState<GitStatusInfo | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
+  const [gitActionBusy, setGitActionBusy] = useState(false);
   const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
-  const [commentingLine, setCommentingLine] = useState<{ file: string; idx: number; code: string } | null>(null);
+  const [diffView, setDiffView] = useState<DiffViewMode>('unified');
+  const [commitMsg, setCommitMsg] = useState('');
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [commentingLine, setCommentingLine] = useState<CommentTarget | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
   const [reviewComments, setReviewComments] = useState<DiffLineComment[]>([]);
   const [reviewSending, setReviewSending] = useState(false);
@@ -143,6 +168,8 @@ export function InspectorDrawer({
     fileDirty ||
     hasCachedUnsaved ||
     filesBusy ||
+    gitActionBusy ||
+    commitMsg.trim() !== '' ||
     reviewComments.length > 0 ||
     (commentingLine !== null && commentDraft.trim() !== '') ||
     reviewSending ||
@@ -281,6 +308,8 @@ export function InspectorDrawer({
     }
     syncCachedUnsaved();
     pendingFocusPathRef.current = null;
+    setCommitMsg('');
+    setConfirmDiscardPath(null);
     setTermHistory([]);
   }, [workdir, syncCachedUnsaved]);
 
@@ -343,6 +372,133 @@ export function InspectorDrawer({
     [gitInfo, activeDiffFile],
   );
 
+  const parsedDiffLines = useMemo(
+    () => (selectedDiff ? parseUnifiedDiff(selectedDiff.diff) : []),
+    [selectedDiff],
+  );
+  const splitDiffRows = useMemo(
+    () => (diffView === 'split' ? buildSplitRows(parsedDiffLines) : []),
+    [diffView, parsedDiffLines],
+  );
+
+  const applyGitInfo = useCallback(
+    (targetWorkdir: string, info: GitStatusInfo) => {
+      if (workdirRef.current !== targetWorkdir) return;
+      setGitInfo(info);
+      onGitCountChangeRef.current?.(targetWorkdir, info.is_git ? info.files.length : 0);
+      setActiveDiffFile((cur) => {
+        if (cur && info.files.some((f) => f.path === cur)) return cur;
+        return info.files[0]?.path ?? null;
+      });
+    },
+    [],
+  );
+
+  const stagedCount = useMemo(() => {
+    if (!gitInfo) return 0;
+    if (typeof gitInfo.staged_count === 'number') return gitInfo.staged_count;
+    return gitInfo.files.filter((f) => f.staged).length;
+  }, [gitInfo]);
+
+  const unstagedCount = useMemo(() => {
+    if (!gitInfo) return 0;
+    if (typeof gitInfo.unstaged_count === 'number') return gitInfo.unstaged_count;
+    return gitInfo.files.filter((f) => f.unstaged ?? !f.staged).length;
+  }, [gitInfo]);
+
+  useEffect(() => {
+    if (!confirmDiscardPath) return;
+    const timer = window.setTimeout(() => setConfirmDiscardPath(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDiscardPath]);
+
+  async function handleGitStage(paths?: string[]) {
+    const targetWorkdir = workdir;
+    if (!targetWorkdir || worktreePending || gitActionBusy) return;
+    const release = acquireAutoUpdateBlocker();
+    setGitActionBusy(true);
+    try {
+      const info = await api.workbenchGitStage(targetWorkdir, paths ?? null);
+      applyGitInfo(targetWorkdir, info);
+      setConfirmDiscardPath(null);
+    } catch (e) {
+      if (workdirRef.current === targetWorkdir) onToast(errorText(e, t('common.genericError')));
+    } finally {
+      release();
+      setGitActionBusy(false);
+    }
+  }
+
+  async function handleGitUnstage(paths?: string[]) {
+    const targetWorkdir = workdir;
+    if (!targetWorkdir || worktreePending || gitActionBusy) return;
+    const release = acquireAutoUpdateBlocker();
+    setGitActionBusy(true);
+    try {
+      const info = await api.workbenchGitUnstage(targetWorkdir, paths ?? null);
+      applyGitInfo(targetWorkdir, info);
+      setConfirmDiscardPath(null);
+    } catch (e) {
+      if (workdirRef.current === targetWorkdir) onToast(errorText(e, t('common.genericError')));
+    } finally {
+      release();
+      setGitActionBusy(false);
+    }
+  }
+
+  async function handleGitDiscard(path: string) {
+    const targetWorkdir = workdir;
+    if (!targetWorkdir || worktreePending || gitActionBusy) return;
+    if (confirmDiscardPath !== path) {
+      setConfirmDiscardPath(path);
+      return;
+    }
+    const release = acquireAutoUpdateBlocker();
+    setGitActionBusy(true);
+    setConfirmDiscardPath(null);
+    try {
+      const info = await api.workbenchGitDiscard(targetWorkdir, path);
+      applyGitInfo(targetWorkdir, info);
+      onToast(t('git.discardedToast', { path }));
+    } catch (e) {
+      if (workdirRef.current === targetWorkdir) onToast(errorText(e, t('common.genericError')));
+    } finally {
+      release();
+      setGitActionBusy(false);
+    }
+  }
+
+  async function handleGitCommit(stageAll: boolean) {
+    const targetWorkdir = workdir;
+    const message = commitMsg.trim();
+    if (!targetWorkdir || worktreePending || gitActionBusy || !message) return;
+    const release = acquireAutoUpdateBlocker();
+    setGitActionBusy(true);
+    try {
+      const res = await api.workbenchGitCommit(targetWorkdir, message, stageAll);
+      applyGitInfo(targetWorkdir, res.status);
+      setCommitMsg('');
+      setConfirmDiscardPath(null);
+      onToast(t('git.committedToast', { hash: res.hash }));
+    } catch (e) {
+      if (workdirRef.current === targetWorkdir) onToast(errorText(e, t('common.genericError')));
+    } finally {
+      release();
+      setGitActionBusy(false);
+    }
+  }
+
+  function openLineComment(file: string, line: ParsedDiffLine) {
+    if (!line.commentable || line.anchorLine === null) return;
+    setCommentingLine({
+      file,
+      lineNo: line.anchorLine,
+      side: line.side,
+      code: line.content,
+    });
+    setCommentDraft('');
+  }
+
   function addInlineComment() {
     if (!commentingLine || !commentDraft.trim()) return;
     setReviewComments((prev) => [
@@ -350,7 +506,8 @@ export function InspectorDrawer({
       {
         id: crypto.randomUUID(),
         file: commentingLine.file,
-        lineNo: commentingLine.idx + 1,
+        lineNo: commentingLine.lineNo,
+        side: commentingLine.side,
         code: commentingLine.code,
         comment: commentDraft.trim(),
       },
@@ -367,7 +524,7 @@ export function InspectorDrawer({
     }
     const lines = [t('wb.diffReviewPromptHead'), ''];
     for (const c of reviewComments) {
-      lines.push(`- **\`${c.file}\` (diff line ${c.lineNo})**:`);
+      lines.push(`- **${formatReviewReference(c.file, c.lineNo, c.side)}**:`);
       lines.push(`  \`${c.code.trim() || '(blank)'}\``);
       lines.push(`  > ${c.comment}`);
     }
@@ -548,128 +705,424 @@ export function InspectorDrawer({
         </div>
       </div>
 
-      {/* TAB 1: GIT DIFF VIEWER + ORCA-STYLE LINE COMMENTS */}
+      {/* TAB 1: GIT DIFF VIEWER + REAL LINE NUMBERS + GIT ACTIONS */}
       {tab === 'diff' && (
         <div className="cb-inspector-body">
           {worktreePending ? (
             <p className="cb-inspector-empty">{t('wb.worktreePreparing')}</p>
           ) : !workdir || (gitInfo && !gitInfo.is_git) ? (
             <p className="cb-inspector-empty">{t('wb.diffNotGit')}</p>
-          ) : !gitInfo || gitInfo.files.length === 0 ? (
-            <p className="cb-inspector-empty">{t('wb.diffClean')}</p>
           ) : (
             <>
-              <div className="cb-diff-files">
-                {gitInfo.files.map((f) => (
-                  <button
-                    key={f.path}
-                    type="button"
-                    className={`cb-diff-file-tab ${selectedDiff?.path === f.path ? 'on' : ''}`}
-                    onClick={() => setActiveDiffFile(f.path)}
-                  >
-                    <span className={`cb-diff-status status-${f.status.toLowerCase()}`}>{f.status}</span>
-                    <span className="truncate">{f.path}</span>
-                    <span className="ml-auto shrink-0 font-mono text-[11px]">
-                      {f.additions > 0 && <em className="not-italic text-ok">+{f.additions}</em>}
-                      {f.deletions > 0 && <em className="ml-1 not-italic text-[#dc2626]">-{f.deletions}</em>}
+              {/* Branch & Worktree Action Header */}
+              {gitInfo && (
+                <div className="cb-git-toolbar">
+                  <div className="cb-git-branch-row">
+                    <span className="cb-git-branch-pill" title={gitInfo.branch ?? undefined}>
+                      <Icon name="gitBranch" className="size-3 shrink-0" />
+                      <span className="truncate">{gitInfo.branch || 'HEAD'}</span>
                     </span>
-                  </button>
-                ))}
-              </div>
-
-              {reviewComments.length > 0 && (
-                <div className="cb-diff-review-bar">
-                  <div className="flex flex-wrap gap-1">
-                    {reviewComments.map((c) => (
-                      <span key={c.id} className="cb-review-chip">
-                        {c.file.split(/[\\/]/).pop()}:{c.lineNo}
+                    <div className="ml-auto flex items-center gap-1">
+                      {gitInfo.files.length > 0 && unstagedCount > 0 && (
                         <button
                           type="button"
-                          onClick={() => setReviewComments((l) => l.filter((x) => x.id !== c.id))}
+                          className="cb-git-mini-btn"
+                          disabled={gitActionBusy || agentBusy}
+                          onClick={() => void handleGitStage()}
                         >
-                          <Icon name="close" className="size-2.5" />
+                          {t('git.stageAll')}
                         </button>
-                      </span>
-                    ))}
+                      )}
+                      {gitInfo.files.length > 0 && stagedCount > 0 && (
+                        <button
+                          type="button"
+                          className="cb-git-mini-btn"
+                          disabled={gitActionBusy || agentBusy}
+                          onClick={() => void handleGitUnstage()}
+                        >
+                          {t('git.unstageAll')}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary h-7 w-full text-xs"
-                    disabled={agentBusy || worktreePending || reviewSending}
-                    title={agentBusy ? t('wb.diffAgentBusy') : undefined}
-                    onClick={() => void submitReviewToAgent()}
-                  >
-                    <Icon name="comment" className="size-3.5" />
-                    {t('wb.diffSendReview', { n: reviewComments.length })}
-                  </button>
+
+                  {worktreeBranch && (onMergeWorktree || onRemoveWorktree) && (
+                    <div className="cb-git-worktree-bar">
+                      <span className="truncate text-[11.5px] font-medium text-ink-2">
+                        {t('wb.worktreeActive', { branch: worktreeBranch })}
+                      </span>
+                      <div className="ml-auto flex shrink-0 items-center gap-1">
+                        {onMergeWorktree && (
+                          <button
+                            type="button"
+                            className="cb-git-mini-btn is-accent"
+                            disabled={agentBusy || gitActionBusy || !gitInfo.clean}
+                            onClick={async () => {
+                              setGitActionBusy(true);
+                              try {
+                                await onMergeWorktree(true);
+                              } finally {
+                                setGitActionBusy(false);
+                              }
+                            }}
+                          >
+                            <Icon name="gitMerge" className="size-3" />
+                            <span>{t('git.worktreeMergeClean')}</span>
+                          </button>
+                        )}
+                        {onRemoveWorktree && (
+                          <button
+                            type="button"
+                            className="cb-git-mini-btn"
+                            disabled={agentBusy || gitActionBusy || !gitInfo.clean}
+                            onClick={async () => {
+                              setGitActionBusy(true);
+                              try {
+                                await onRemoveWorktree();
+                              } finally {
+                                setGitActionBusy(false);
+                              }
+                            }}
+                          >
+                            <Icon name="trash" className="size-3" />
+                            <span>{t('git.worktreeRemove')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
-              {selectedDiff && (
-                <div className="cb-diff-scroll">
-                  <div className="px-3 py-1.5 text-[11px] text-ink-3">{t('wb.diffCommentLine')}</div>
-                  <div className="cb-diff-code">
-                    {selectedDiff.diff.split('\n').map((line, idx) => {
-                      const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                      const isDel = line.startsWith('-') && !line.startsWith('---');
-                      const isHunk = line.startsWith('@@');
-                      const isCommenting =
-                        commentingLine?.file === selectedDiff.path && commentingLine.idx === idx;
-                      const existingNotes = reviewComments.filter(
-                        (c) => c.file === selectedDiff.path && c.lineNo === idx + 1,
-                      );
+              {!gitInfo || gitInfo.files.length === 0 ? (
+                <p className="cb-inspector-empty">{t('wb.diffClean')}</p>
+              ) : (
+                <>
+                  {/* Commit Composer */}
+                  <form
+                    className="cb-git-commit-box"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleGitCommit(stagedCount === 0);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="field h-8 flex-1 text-xs"
+                      value={commitMsg}
+                      disabled={gitActionBusy || agentBusy}
+                      placeholder={t('git.commitPlaceholder')}
+                      onChange={(e) => setCommitMsg(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void handleGitCommit(stagedCount === 0);
+                        }
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary h-8 shrink-0 px-2.5 text-xs"
+                      disabled={!commitMsg.trim() || gitActionBusy || agentBusy}
+                    >
+                      <Icon name="gitCommit" className="size-3.5" />
+                      <span>{stagedCount > 0 ? t('git.commit') : t('git.stageAndCommit')}</span>
+                    </button>
+                  </form>
+
+                  <div className="cb-diff-files">
+                    {gitInfo.files.map((f) => {
+                      const isStaged = Boolean(f.staged);
+                      const isUnstaged = f.unstaged !== undefined ? f.unstaged : !isStaged;
+                      const confirmingDiscard = confirmDiscardPath === f.path;
                       return (
-                        <div key={idx}>
-                          <div
-                            className={`cb-diff-line ${isAdd ? 'is-add' : isDel ? 'is-del' : isHunk ? 'is-hunk' : ''}`}
-                            onClick={() => {
-                              setCommentingLine({ file: selectedDiff.path, idx, code: line });
-                              setCommentDraft('');
-                            }}
+                        <div
+                          key={f.path}
+                          className={`cb-diff-file-row ${selectedDiff?.path === f.path ? 'on' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="cb-diff-file-select"
+                            onClick={() => setActiveDiffFile(f.path)}
                           >
-                            <span className="cb-diff-ln">{idx + 1}</span>
-                            <pre className="cb-diff-text">{line || ' '}</pre>
-                          </div>
-                          {existingNotes.map((n) => (
-                            <div key={n.id} className="cb-diff-note">
-                              <Icon name="comment" className="mt-0.5 size-3 shrink-0 text-amber-500" />
-                              <span className="flex-1">{n.comment}</span>
-                            </div>
-                          ))}
-                          {isCommenting && (
-                            <div className="cb-diff-comment-box">
-                              <input
-                                type="text"
-                                className="field h-8 flex-1 text-xs"
-                                autoFocus
-                                value={commentDraft}
-                                placeholder={t('wb.diffCommentPlaceholder', { line: idx + 1 })}
-                                onChange={(e) => setCommentDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                                    e.preventDefault();
-                                    addInlineComment();
-                                  } else if (e.key === 'Escape') {
-                                    setCommentDraft('');
-                                    setCommentingLine(null);
-                                  }
-                                }}
-                              />
+                            <span className={`cb-diff-status status-${f.status.toLowerCase()}`}>{f.status}</span>
+                            <span className="min-w-0 flex-1 truncate">{f.path}</span>
+                            {isStaged && (
+                              <span className="cb-git-stage-tag is-staged">{t('git.staged')}</span>
+                            )}
+                            <span className="shrink-0 font-mono text-[11px]">
+                              {f.additions > 0 && <em className="not-italic text-ok">+{f.additions}</em>}
+                              {f.deletions > 0 && <em className="ml-1 not-italic text-[#dc2626]">-{f.deletions}</em>}
+                            </span>
+                          </button>
+                          <div className="cb-diff-file-actions">
+                            {isUnstaged && (
                               <button
                                 type="button"
-                                className="btn btn-primary h-8 px-2.5 text-xs"
-                                disabled={!commentDraft.trim()}
-                                onClick={addInlineComment}
+                                className="cb-git-icon-btn"
+                                title={t('git.stage')}
+                                aria-label={t('git.stage')}
+                                disabled={gitActionBusy || agentBusy}
+                                onClick={() => void handleGitStage([f.path])}
                               >
-                                {t('wb.diffAddComment')}
+                                <Icon name="plus" className="size-3" />
                               </button>
-                            </div>
-                          )}
+                            )}
+                            {isStaged && (
+                              <button
+                                type="button"
+                                className="cb-git-icon-btn"
+                                title={t('git.unstage')}
+                                aria-label={t('git.unstage')}
+                                disabled={gitActionBusy || agentBusy}
+                                onClick={() => void handleGitUnstage([f.path])}
+                              >
+                                <Icon name="minus" className="size-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={`cb-git-icon-btn ${confirmingDiscard ? 'is-danger-confirm' : 'is-danger'}`}
+                              title={t(confirmingDiscard ? 'git.discardConfirm' : 'git.discard')}
+                              aria-label={t(confirmingDiscard ? 'git.discardConfirm' : 'git.discard')}
+                              disabled={gitActionBusy || agentBusy}
+                              onClick={() => void handleGitDiscard(f.path)}
+                            >
+                              {confirmingDiscard ? (
+                                <span className="px-1 text-[10px] font-semibold">{t('git.discardConfirm')}</span>
+                              ) : (
+                                <Icon name="undo" className="size-3" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
                   </div>
-                </div>
+
+                  {reviewComments.length > 0 && (
+                    <div className="cb-diff-review-bar">
+                      <div className="flex flex-wrap gap-1">
+                        {reviewComments.map((c) => (
+                          <span key={c.id} className="cb-review-chip">
+                            {c.file.split(/[\\/]/).pop()}:{c.lineNo}
+                            {c.side === 'old' ? ' (-)' : ''}
+                            <button
+                              type="button"
+                              onClick={() => setReviewComments((l) => l.filter((x) => x.id !== c.id))}
+                            >
+                              <Icon name="close" className="size-2.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary h-7 w-full text-xs"
+                        disabled={agentBusy || worktreePending || reviewSending}
+                        title={agentBusy ? t('wb.diffAgentBusy') : undefined}
+                        onClick={() => void submitReviewToAgent()}
+                      >
+                        <Icon name="comment" className="size-3.5" />
+                        {t('wb.diffSendReview', { n: reviewComments.length })}
+                      </button>
+                    </div>
+                  )}
+
+                  {selectedDiff && (
+                    <div className="cb-diff-scroll">
+                      <div className="cb-diff-subhead">
+                        <span className="truncate text-[11px] text-ink-3">{t('wb.diffCommentLine')}</span>
+                        <div className="cb-diff-mode-seg" role="group">
+                          <button
+                            type="button"
+                            className={diffView === 'unified' ? 'on' : ''}
+                            title={t('git.diffUnified')}
+                            onClick={() => setDiffView('unified')}
+                          >
+                            <Icon name="alignLeft" className="size-3" />
+                            <span>{t('git.diffUnified')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={diffView === 'split' ? 'on' : ''}
+                            title={t('git.diffSplit')}
+                            onClick={() => setDiffView('split')}
+                          >
+                            <Icon name="columns" className="size-3" />
+                            <span>{t('git.diffSplit')}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {diffView === 'unified' ? (
+                        <div className="cb-diff-code">
+                          {parsedDiffLines.map((line) => {
+                            if (line.kind === 'meta') return null;
+                            const isCommenting =
+                              line.commentable &&
+                              line.anchorLine !== null &&
+                              commentingLine?.file === selectedDiff.path &&
+                              commentingLine.lineNo === line.anchorLine &&
+                              commentingLine.side === line.side;
+                            const existingNotes =
+                              line.commentable && line.anchorLine !== null
+                                ? reviewComments.filter(
+                                    (c) =>
+                                      c.file === selectedDiff.path &&
+                                      c.lineNo === line.anchorLine &&
+                                      c.side === line.side,
+                                  )
+                                : [];
+                            return (
+                              <div key={line.idx}>
+                                <div
+                                  className={`cb-diff-line ${
+                                    line.kind === 'add'
+                                      ? 'is-add'
+                                      : line.kind === 'del'
+                                        ? 'is-del'
+                                        : line.kind === 'hunk'
+                                          ? 'is-hunk'
+                                          : line.kind === 'note'
+                                            ? 'is-note'
+                                            : ''
+                                  } ${line.commentable ? 'is-clickable' : ''}`}
+                                  onClick={() => openLineComment(selectedDiff.path, line)}
+                                >
+                                  <span className="cb-diff-ln cb-diff-ln--old">{line.oldLine ?? ''}</span>
+                                  <span className="cb-diff-ln cb-diff-ln--new">{line.newLine ?? ''}</span>
+                                  <pre className="cb-diff-text">{line.raw || ' '}</pre>
+                                </div>
+                                {existingNotes.map((n) => (
+                                  <div key={n.id} className="cb-diff-note">
+                                    <Icon name="comment" className="mt-0.5 size-3 shrink-0 text-amber-500" />
+                                    <span className="flex-1">{n.comment}</span>
+                                  </div>
+                                ))}
+                                {isCommenting && (
+                                  <div className="cb-diff-comment-box">
+                                    <input
+                                      type="text"
+                                      className="field h-8 flex-1 text-xs"
+                                      autoFocus
+                                      value={commentDraft}
+                                      placeholder={t('wb.diffCommentPlaceholder', { line: line.anchorLine! })}
+                                      onChange={(e) => setCommentDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                          e.preventDefault();
+                                          addInlineComment();
+                                        } else if (e.key === 'Escape') {
+                                          setCommentDraft('');
+                                          setCommentingLine(null);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary h-8 px-2.5 text-xs"
+                                      disabled={!commentDraft.trim()}
+                                      onClick={addInlineComment}
+                                    >
+                                      {t('wb.diffAddComment')}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="cb-diff-code cb-diff-split">
+                          {splitDiffRows.map((row) => {
+                            if (row.kind === 'meta') return null;
+                            if (row.kind === 'hunk' || row.kind === 'note') {
+                              return (
+                                <div key={row.idx} className={`cb-diff-line ${row.kind === 'hunk' ? 'is-hunk' : 'is-note'}`}>
+                                  <pre className="cb-diff-text px-2">{row.raw || ' '}</pre>
+                                </div>
+                              );
+                            }
+                            const left = row.left;
+                            const right = row.right;
+                            const matchComment = (cell: ParsedDiffLine | null) =>
+                              cell &&
+                              cell.commentable &&
+                              cell.anchorLine !== null &&
+                              commentingLine?.file === selectedDiff.path &&
+                              commentingLine.lineNo === cell.anchorLine &&
+                              commentingLine.side === cell.side;
+                            const activeCell = matchComment(right) ? right : matchComment(left) ? left : null;
+                            const rowNotes = reviewComments.filter(
+                              (c) =>
+                                c.file === selectedDiff.path &&
+                                ((left?.anchorLine === c.lineNo && left.side === c.side) ||
+                                  (right?.anchorLine === c.lineNo && right.side === c.side && right !== left)),
+                            );
+                            return (
+                              <div key={row.idx}>
+                                <div className="cb-diff-split-row">
+                                  <div
+                                    className={`cb-diff-split-cell ${left?.kind === 'del' ? 'is-del' : ''} ${left?.commentable ? 'is-clickable' : 'is-empty'}`}
+                                    onClick={() => left && openLineComment(selectedDiff.path, left)}
+                                  >
+                                    <span className="cb-diff-ln">{left?.oldLine ?? ''}</span>
+                                    <pre className="cb-diff-text">{left ? left.content || ' ' : ' '}</pre>
+                                  </div>
+                                  <div
+                                    className={`cb-diff-split-cell ${right?.kind === 'add' ? 'is-add' : ''} ${right?.commentable ? 'is-clickable' : 'is-empty'}`}
+                                    onClick={() => right && openLineComment(selectedDiff.path, right)}
+                                  >
+                                    <span className="cb-diff-ln">{right?.newLine ?? ''}</span>
+                                    <pre className="cb-diff-text">{right ? right.content || ' ' : ' '}</pre>
+                                  </div>
+                                </div>
+                                {rowNotes.map((n) => (
+                                  <div key={n.id} className="cb-diff-note">
+                                    <Icon name="comment" className="mt-0.5 size-3 shrink-0 text-amber-500" />
+                                    <span className="flex-1">
+                                      L{n.lineNo}: {n.comment}
+                                    </span>
+                                  </div>
+                                ))}
+                                {activeCell && (
+                                  <div className="cb-diff-comment-box">
+                                    <input
+                                      type="text"
+                                      className="field h-8 flex-1 text-xs"
+                                      autoFocus
+                                      value={commentDraft}
+                                      placeholder={t('wb.diffCommentPlaceholder', { line: activeCell.anchorLine! })}
+                                      onChange={(e) => setCommentDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                          e.preventDefault();
+                                          addInlineComment();
+                                        } else if (e.key === 'Escape') {
+                                          setCommentDraft('');
+                                          setCommentingLine(null);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary h-8 px-2.5 text-xs"
+                                      disabled={!commentDraft.trim()}
+                                      onClick={addInlineComment}
+                                    >
+                                      {t('wb.diffAddComment')}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}

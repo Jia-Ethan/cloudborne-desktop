@@ -84,6 +84,23 @@ export interface TurnActivity {
   authoritative?: boolean;
 }
 
+export interface TurnUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  reasoning_tokens?: number;
+  context_tokens?: number;
+  cost_usd?: number | null;
+}
+
+export interface WorktreeMergeResult {
+  target_branch?: string | null;
+  merged_branch: string;
+  removed: boolean;
+  summary: SessionSummary;
+}
+
 /** Why a turn failed, so the card can say what to do about it. */
 export type FailureKind = 'balance' | 'auth' | 'rate' | 'runtime' | 'network' | 'other';
 
@@ -105,6 +122,7 @@ export type AgentEvent =
       target?: string | null;
       streamed_chars: number;
     }
+  | { type: 'usage'; usage: TurnUsage }
   | { type: 'steer_consumed'; ids: string[] }
   | { type: 'item'; item: AgentItem }
   /** Streamed text: `field` of item `id` grows by `text`. */
@@ -126,9 +144,13 @@ export interface Turn {
   prompt: string;
   /** Data URLs of attached screenshots, for display only. */
   images: string[];
+  /** The model used for this turn (persisted by backend). */
+  model?: string | null;
   items: AgentItem[];
   status: 'running' | 'done' | 'stopped' | 'failed';
   failure?: { kind: FailureKind; message: string };
+  /** Cumulative token/cache/context/cost usage reported for this turn. */
+  usage?: TurnUsage;
   /** Download progress while the Codex runtime is being fetched. */
   runtime?: number | null;
   /** Client epoch ms when this live turn started (transient). */
@@ -240,6 +262,13 @@ export const agentApi = {
   updateSession: (id: string, patch: SessionPatch) => invoke<SessionSummary>('agent_update_session', { id, patch }),
   setWorkdir: (session: string, workdir: string) => invoke<SessionSummary>('agent_set_workdir', { session, workdir }),
   deleteSession: (id: string) => invoke<void>('agent_delete_session', { id }),
+  truncateTurns: (session: string, keepTurns: number) =>
+    invoke<Session>('agent_truncate_turns', { session, keepTurns }),
+  forkSession: (session: string, throughTurn: number, title?: string | null) =>
+    invoke<Session>('agent_fork_session', { session, throughTurn, title: title ?? null }),
+  mergeWorktree: (session: string, deleteAfter = true) =>
+    invoke<WorktreeMergeResult>('agent_merge_worktree', { session, deleteAfter }),
+  removeWorktree: (session: string) => invoke<SessionSummary>('agent_remove_worktree', { session }),
   /** Starts a turn; returns the session id (new when `session` is null). */
   send: (
     opts: {
@@ -348,6 +377,8 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
     case 'session':
     case 'steer_consumed':
       return turn;
+    case 'usage':
+      return { ...turn, usage: e.usage };
     case 'activity':
       return {
         ...turn,

@@ -2473,9 +2473,14 @@ mod tests {
 
     async fn git_test_repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo"); fs::create_dir(&root).unwrap(); let root = root.canonicalize().unwrap();
+        let root = tmp.path().join("repo"); fs::create_dir(&root).unwrap(); let root = directory(&string(&root)).unwrap();
         checked(git(&root, &["init", "-b", "main"]).await.unwrap()).unwrap();
-        fs::write(root.join("tracked.txt"), "one\n").unwrap(); checked(git(&root, &["add", "."]).await.unwrap()).unwrap(); checked(git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]).await.unwrap()).unwrap();
+        checked(git(&root, &["config", "user.name", "Test"]).await.unwrap()).unwrap();
+        checked(git(&root, &["config", "user.email", "test@example.invalid"]).await.unwrap()).unwrap();
+        checked(git(&root, &["config", "commit.gpgsign", "false"]).await.unwrap()).unwrap();
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        checked(git(&root, &["add", "."]).await.unwrap()).unwrap();
+        checked(git(&root, &["commit", "-m", "initial"]).await.unwrap()).unwrap();
         (tmp, root)
     }
 
@@ -2486,7 +2491,15 @@ mod tests {
         let before = status(&root).await.unwrap(); let new = before.files.iter().find(|f| f.path == "new.txt").unwrap(); assert!(new.untracked && new.unstaged);
         git_stage(&root, None).await.unwrap(); assert!(status(&root).await.unwrap().files.iter().any(|f| f.path == "new.txt" && f.staged)); assert!(!git_stage(&root, Some(&[".env.local".into()])).await.is_ok());
         git_unstage(&root, Some(&["new.txt".into()])).await.unwrap(); fs::remove_file(root.join("tracked.txt")).unwrap(); git_stage(&root, Some(&["tracked.txt".into()])).await.unwrap(); assert!(git_commit(&root, "delete", false).await.is_ok());
-        let unborn = tempfile::tempdir().unwrap(); checked(git(unborn.path(), &["init", "-b", "main"]).await.unwrap()).unwrap(); fs::write(unborn.path().join("new.txt"), "new").unwrap(); git_stage(unborn.path(), None).await.unwrap(); git_unstage(unborn.path(), Some(&["new.txt".into()])).await.unwrap(); let unborn_status = status(unborn.path()).await.unwrap(); assert_eq!(unborn_status.staged_count, 0); assert!(unborn.path().join("new.txt").exists());
+        let unborn = tempfile::tempdir().unwrap();
+        let unborn_root = directory(&string(unborn.path())).unwrap();
+        checked(git(&unborn_root, &["init", "-b", "main"]).await.unwrap()).unwrap();
+        fs::write(unborn_root.join("new.txt"), "new").unwrap();
+        git_stage(&unborn_root, None).await.unwrap();
+        git_unstage(&unborn_root, Some(&["new.txt".into()])).await.unwrap();
+        let unborn_status = status(&unborn_root).await.unwrap();
+        assert_eq!(unborn_status.staged_count, 0);
+        assert!(unborn_root.join("new.txt").exists());
     }
 
     #[cfg(unix)]
@@ -2505,7 +2518,7 @@ mod tests {
         let worktree = directory(&tree.worktree_path).unwrap();
         fs::write(worktree.join("merged.txt"), "merged\n").unwrap();
         checked(git(&worktree, &["add", "-A", "--", "merged.txt"]).await.unwrap()).unwrap();
-        checked(git(&worktree, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "merge"]).await.unwrap()).unwrap();
+        checked(git(&worktree, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "merge"]).await.unwrap()).unwrap();
         let (target, removed) = merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, true).await.unwrap();
         assert_eq!(target.as_deref(), Some("main")); assert!(removed); assert!(!worktree.exists()); assert!(git(&root, &["show-ref", "--verify", &format!("refs/heads/{}", tree.branch)]).await.unwrap().exit_code != 0); assert!(root.join("merged.txt").exists());
 
@@ -2513,8 +2526,8 @@ mod tests {
         assert!(merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, false).await.is_err()); fs::remove_file(dirty.join("dirty.txt")).unwrap(); remove(&dirty).await.unwrap();
 
         let tree = create(&root, Some("conflict")).await.unwrap(); let conflict = directory(&tree.worktree_path).unwrap();
-        fs::write(root.join("tracked.txt"), "base change\n").unwrap(); checked(git(&root, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]).await.unwrap()).unwrap();
-        fs::write(conflict.join("tracked.txt"), "worktree change\n").unwrap(); checked(git(&conflict, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&conflict, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "worktree"]).await.unwrap()).unwrap();
+        fs::write(root.join("tracked.txt"), "base change\n").unwrap(); checked(git(&root, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base"]).await.unwrap()).unwrap();
+        fs::write(conflict.join("tracked.txt"), "worktree change\n").unwrap(); checked(git(&conflict, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&conflict, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "worktree"]).await.unwrap()).unwrap();
         assert!(merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, false).await.is_err()); assert!(git(&root, &["status", "--porcelain"]).await.unwrap().stdout.is_empty()); assert!(git(&root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await.unwrap().exit_code != 0); remove(&conflict).await.unwrap();
     }
     #[cfg(unix)]

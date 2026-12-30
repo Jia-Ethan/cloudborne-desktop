@@ -3,6 +3,7 @@ import { isScratchWorkdir } from '../agent';
 import { api, errorText } from '../api';
 import { useI18n, type MessageKey } from '../i18n';
 import { formatMentionToken } from '../mention';
+import { buildPriceTable, type ModelPricePerMillion } from '../turnUsage';
 import type { Updater } from '../update';
 import type { Agent } from '../useAgent';
 import { Composer } from './Composer';
@@ -11,6 +12,7 @@ import { FloatingMenu } from './FloatingMenu';
 import { Icon, type IconName } from './Icon';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
 import { Logo } from './Logo';
+import { SessionUsageBar } from './SessionUsageBar';
 import { TotpStepUpDialog } from './TotpStepUpDialog';
 import { UpdateButton } from './UpdateButton';
 
@@ -49,8 +51,25 @@ export function WorkbenchView({
   const [focusOpenFile, setFocusOpenFile] = useState<{ seq: number; path: string } | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [gitChangedCount, setGitChangedCount] = useState(0);
+  const [priceTable, setPriceTable] = useState<Map<string, ModelPricePerMillion> | null>(null);
   const toolbarRef = useRef<HTMLElement>(null);
   const folderBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Silently fetch Relay model pricing once per mount for accurate cost estimates in SessionUsageBar.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .modelPlaza()
+      .then((res) => {
+        if (!cancelled) setPriceTable(buildPriceTable(res));
+      })
+      .catch(() => {
+        // Fallback reference prices apply automatically when plaza is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Preserve null workdir on legacy v1 Codex sessions instead of falling back to global picker.
   // For new tasks, toolbar, Inspector, @mentions, and send all share the same effective draft workdir (H01).
@@ -72,6 +91,9 @@ export function WorkbenchView({
   const primaryRunning = agent.isRunning(agent.currentId);
   const primaryBinding = agent.isBindingWorkdir(agent.currentId);
   const primaryBusy = primaryRunning || primaryBinding;
+  const splitRunning = agent.isRunning(agent.splitId);
+  const splitBinding = agent.isBindingWorkdir(agent.splitId);
+  const splitBusy = splitRunning || splitBinding;
   const primaryAwaiting = agent.isAwaitingInput(agent.currentId);
   const splitAwaiting = agent.isAwaitingInput(agent.splitId);
   const worktreePending = agent.isWorktreePending(agent.currentId);
@@ -192,6 +214,71 @@ export function WorkbenchView({
       setInspectorOpen(true);
     }
   }
+
+  const handleRetryTurn = useCallback(
+    async (sessionId: string, slot: 'primary' | 'split', turnIndex: number, prompt?: string) => {
+      try {
+        await agent.retryTurn(sessionId, turnIndex, { prompt, slot });
+      } catch (e) {
+        onToast(errorText(e, t('common.genericError')));
+      }
+    },
+    [agent, onToast, t],
+  );
+
+  const handleForkTurn = useCallback(
+    async (
+      source: NonNullable<typeof session>,
+      slot: 'primary' | 'split',
+      turnIndex: number,
+    ) => {
+      try {
+        const baseTitle = (source.title || t('agent.untitled')).trim();
+        const title = `${baseTitle} (${t('turn.forkSuffix')})`;
+        const forked = await agent.forkSession(source.id, turnIndex, { title, slot });
+        if (forked) {
+          onToast(t('turn.forkedToast', { title: forked.title }));
+        }
+      } catch (e) {
+        onToast(errorText(e, t('common.genericError')));
+      }
+    },
+    [agent, onToast, t],
+  );
+
+  const handleMergeWorktree = useCallback(
+    async (deleteAfter: boolean) => {
+      if (!session?.id) return;
+      try {
+        const res = await agent.mergeWorktree(session.id, deleteAfter);
+        if (res) {
+          onToast(
+            t('git.worktreeMergedToast', {
+              branch: res.merged_branch,
+              target: res.target_branch || 'HEAD',
+            }),
+          );
+          setRefreshTick((n) => n + 1);
+        }
+      } catch (e) {
+        onToast(errorText(e, t('common.genericError')));
+      }
+    },
+    [agent, session?.id, onToast, t],
+  );
+
+  const handleRemoveWorktree = useCallback(async () => {
+    if (!session?.id) return;
+    try {
+      const summary = await agent.removeWorktree(session.id);
+      if (summary) {
+        onToast(t('git.worktreeRemovedToast'));
+        setRefreshTick((n) => n + 1);
+      }
+    } catch (e) {
+      onToast(errorText(e, t('common.genericError')));
+    }
+  }, [agent, session?.id, onToast, t]);
 
   const stepUpModal = agent.pendingStepUp && (
     <TotpStepUpDialog onClose={agent.cancelStepUp} onVerified={agent.retryStepUp} />
@@ -418,14 +505,18 @@ export function WorkbenchView({
               )}
               <Conversation
                 session={session}
+                sessionBusy={primaryBusy}
                 onSignIn={onSignIn}
                 onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
                 onInspectFile={inspectChangedFile}
                 onOpenFile={openReferencedFile}
                 onStop={() => agent.stop(session.id)}
+                onRetryTurn={(idx, prompt) => void handleRetryTurn(session.id, 'primary', idx, prompt)}
+                onForkTurn={(idx) => void handleForkTurn(session, 'primary', idx)}
                 isPrimary
               />
               <div className="composer-dock">
+                <SessionUsageBar session={session} activeModel={agent.model} priceTable={priceTable} />
                 <Composer agent={agent} continuing slot="primary" workdir={realWorkdir} />
               </div>
             </div>
@@ -481,6 +572,7 @@ export function WorkbenchView({
                 </div>
                 <Conversation
                   session={splitSession}
+                  sessionBusy={splitBusy}
                   onSignIn={onSignIn}
                   onAnswer={(req, ans) => agent.answer(req, ans, splitSession.id)}
                   onInspectFile={
@@ -490,9 +582,12 @@ export function WorkbenchView({
                     splitSession.workdir && splitSession.workdir === effectiveWorkdir ? openReferencedFile : undefined
                   }
                   onStop={() => agent.stop(splitSession.id)}
+                  onRetryTurn={(idx, prompt) => void handleRetryTurn(splitSession.id, 'split', idx, prompt)}
+                  onForkTurn={(idx) => void handleForkTurn(splitSession, 'split', idx)}
                   isPrimary={false}
                 />
                 <div className="composer-dock">
+                  <SessionUsageBar session={splitSession} activeModel={agent.splitModel} priceTable={priceTable} />
                   <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} workdir={splitWorkdir} />
                 </div>
               </div>
@@ -504,8 +599,9 @@ export function WorkbenchView({
         {inspectorOpen && (
           <InspectorDrawer
             workdir={worktreePending ? null : effectiveWorkdir}
+            worktreeBranch={session?.worktree_branch ?? null}
             worktreePending={worktreePending}
-            agentBusy={primaryRunning}
+            agentBusy={primaryBusy}
             tab={inspectorTab}
             focusDiffFile={focusDiffFile}
             focusOpenFile={focusOpenFile}
@@ -529,6 +625,8 @@ export function WorkbenchView({
             onGitCountChange={(forDir, count) => {
               if (forDir === effectiveWorkdir) setGitChangedCount(count);
             }}
+            onMergeWorktree={session?.worktree_branch ? handleMergeWorktree : undefined}
+            onRemoveWorktree={session?.worktree_branch ? handleRemoveWorktree : undefined}
             onToast={onToast}
             refreshTrigger={refreshTick}
           />

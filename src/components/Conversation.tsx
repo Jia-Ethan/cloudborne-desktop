@@ -12,6 +12,7 @@ import {
   type Turn,
 } from '../agent';
 import { useI18n, type MessageKey } from '../i18n';
+import { findTranscriptMatches } from '../transcriptSearch';
 import { AgentStatusLine, formatElapsed } from './AgentStatusLine';
 import { Icon, type IconName } from './Icon';
 import { Markdown } from './Markdown';
@@ -786,7 +787,15 @@ function blockKey(block: Block, fallbackIndex: number): string {
   return firstId ? `${block.kind[0]}:${firstId}` : `${block.kind}:${fallbackIndex}`;
 }
 
-function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
+function Failure({
+  turn,
+  onSignIn,
+  onRetry,
+}: {
+  turn: Turn;
+  onSignIn: () => void;
+  onRetry?: () => void;
+}) {
   const { t } = useI18n();
   const [details, setDetails] = useState(false);
   const f = turn.failure!;
@@ -803,6 +812,12 @@ function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
         {f.kind === 'auth' && (
           <button className="btn btn-quiet h-8 px-3 text-[13px]" onClick={onSignIn}>
             {t('fail.signIn')}
+          </button>
+        )}
+        {onRetry && (
+          <button type="button" className="btn btn-quiet h-8 px-3 text-[13px]" onClick={onRetry}>
+            <Icon name="refresh" className="size-3.5" />
+            <span>{t('turn.retry')}</span>
           </button>
         )}
         {f.message && (
@@ -829,24 +844,37 @@ function turnHasFoldables(blocks: Block[], live: boolean): boolean {
 
 const TurnView = memo(function TurnView({
   turn,
+  turnIndex,
+  sessionBusy,
+  searchHighlight,
   onSignIn,
   onAnswer,
   onInspectFile,
   onOpenFile,
   onStop,
+  onRetryTurn,
+  onForkTurn,
   foldSignal,
   onToggleFolds,
 }: {
   turn: Turn;
+  turnIndex: number;
+  sessionBusy: boolean;
+  searchHighlight: 'none' | 'hit' | 'active';
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
   onOpenFile?: (path: string) => void;
   onStop?: () => void;
+  onRetryTurn?: (turnIndex: number, prompt?: string) => void;
+  onForkTurn?: (turnIndex: number) => void;
   foldSignal: FoldSignal;
   onToggleFolds: () => void;
 }) {
   const { t } = useI18n();
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState('');
+
   // Models sometimes send a whitespace-only message before the real one; it would only leave a gap.
   const blocks = useMemo(() => {
     const shown = turn.items.filter((x) => !(x.type === 'agent_message' && !x.text.trim()));
@@ -854,19 +882,122 @@ const TurnView = memo(function TurnView({
   }, [turn.items]);
   const live = turn.status === 'running';
   const hasFolds = useMemo(() => turnHasFoldables(blocks, live), [blocks, live]);
+  const canMutate = !sessionBusy && !live;
+
+  useEffect(() => {
+    if (!canMutate && editing) setEditing(false);
+  }, [canMutate, editing]);
+
+  const startEdit = () => {
+    setEditDraft(turn.prompt);
+    setEditing(true);
+  };
+
+  const commitEdit = () => {
+    const next = editDraft.trim();
+    if (!next && turn.images.length === 0) return;
+    setEditing(false);
+    onRetryTurn?.(turnIndex, next);
+  };
 
   return (
-    <div className="turn">
-      <div className="user-msg">
-        {turn.images.length > 0 && (
-          <div className="user-images">
-            {turn.images.map((src, i) => (
-              <img key={i} src={src} alt="" />
-            ))}
+    <div
+      className={`turn ${searchHighlight === 'active' ? 'is-search-active' : searchHighlight === 'hit' ? 'is-search-hit' : ''}`}
+      data-turn-index={turnIndex}
+    >
+      <div className="cb-user-turn-wrap">
+        <div className={`user-msg ${editing ? 'is-editing' : ''}`}>
+          {turn.images.length > 0 && (
+            <div className="user-images">
+              {turn.images.map((src, i) => (
+                <img key={i} src={src} alt="" />
+              ))}
+            </div>
+          )}
+          {editing ? (
+            <div className="cb-turn-edit-box">
+              <textarea
+                className="cb-turn-edit-input"
+                rows={Math.min(8, Math.max(2, editDraft.split('\n').length))}
+                autoFocus
+                value={editDraft}
+                onChange={(e) => setEditDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditing(false);
+                  } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    commitEdit();
+                  }
+                }}
+              />
+              <div className="cb-turn-edit-actions">
+                <button
+                  type="button"
+                  className="btn btn-quiet h-7 px-2.5 text-xs"
+                  onClick={() => setEditing(false)}
+                >
+                  {t('turn.cancelEdit')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary h-7 px-2.5 text-xs"
+                  disabled={!editDraft.trim() && turn.images.length === 0}
+                  onClick={commitEdit}
+                >
+                  {t('turn.saveRerun')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            turn.prompt && <p>{turn.prompt}</p>
+          )}
+        </div>
+
+        {canMutate && !editing && (onRetryTurn || onForkTurn) && (
+          <div className="cb-turn-actions">
+            {onRetryTurn && (
+              <>
+                <button
+                  type="button"
+                  className="cb-turn-act-btn"
+                  title={t('turn.editRerun')}
+                  aria-label={t('turn.editRerun')}
+                  onClick={startEdit}
+                >
+                  <Icon name="edit" className="size-3.5" />
+                  <span>{t('turn.editRerun')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="cb-turn-act-btn"
+                  title={t('turn.retry')}
+                  aria-label={t('turn.retry')}
+                  onClick={() => onRetryTurn(turnIndex)}
+                >
+                  <Icon name="refresh" className="size-3.5" />
+                  <span>{t('turn.retry')}</span>
+                </button>
+              </>
+            )}
+            {onForkTurn && !turn.local_only && (
+              <button
+                type="button"
+                className="cb-turn-act-btn"
+                title={t('turn.fork')}
+                aria-label={t('turn.fork')}
+                onClick={() => onForkTurn(turnIndex)}
+              >
+                <Icon name="fork" className="size-3.5" />
+                <span>{t('turn.fork')}</span>
+              </button>
+            )}
           </div>
         )}
-        {turn.prompt && <p>{turn.prompt}</p>}
       </div>
+
       {blocks.map((b, i) => (
         <div key={blockKey(b, i)} className="turn-block">
           <BlockView
@@ -894,34 +1025,109 @@ const TurnView = memo(function TurnView({
         />
       )}
       {turn.status === 'stopped' && <p className="text-[13px] text-ink-3">{t('agent.stopped')}</p>}
-      {turn.status === 'failed' && turn.failure && <Failure turn={turn} onSignIn={onSignIn} />}
+      {turn.status === 'failed' && turn.failure && (
+        <Failure
+          turn={turn}
+          onSignIn={onSignIn}
+          onRetry={canMutate && onRetryTurn ? () => onRetryTurn(turnIndex) : undefined}
+        />
+      )}
     </div>
   );
 });
 
+interface CustomHighlightRegistry {
+  set: (name: string, highlight: unknown) => void;
+  delete: (name: string) => void;
+}
+
+let highlightStyleInjected = false;
+function ensureHighlightStyle() {
+  if (highlightStyleInjected || typeof document === 'undefined') return;
+  highlightStyleInjected = true;
+  const style = document.createElement('style');
+  style.dataset.cbHighlight = '1';
+  style.textContent =
+    '::highlight(cb-transcript-find-primary),::highlight(cb-transcript-find-split){background-color:rgb(250 204 21 / 0.42);color:inherit}' +
+    'html[data-theme="dark"] ::highlight(cb-transcript-find-primary),html[data-theme="dark"] ::highlight(cb-transcript-find-split){background-color:rgb(234 179 8 / 0.36);color:inherit}';
+  document.head.appendChild(style);
+}
+
+function paintCssHighlights(container: HTMLElement | null, key: string, rawQuery: string): () => void {
+  const registry = (globalThis as { CSS?: { highlights?: CustomHighlightRegistry } }).CSS?.highlights;
+  const HighlightCtor = (globalThis as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
+  if (!registry || typeof HighlightCtor !== 'function') return () => {};
+  ensureHighlightStyle();
+  const query = rawQuery.trim().toLowerCase();
+  if (!container || !query) {
+    registry.delete(key);
+    return () => registry.delete(key);
+  }
+  const ranges: Range[] = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let node: Node | null;
+  while ((node = walker.nextNode()) && ranges.length < 300) {
+    const val = node.nodeValue;
+    if (!val) continue;
+    const lower = val.toLowerCase();
+    let from = 0;
+    while (from < lower.length && ranges.length < 300) {
+      const idx = lower.indexOf(query, from);
+      if (idx === -1) break;
+      try {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + query.length);
+        ranges.push(range);
+      } catch {
+        break;
+      }
+      from = idx + query.length;
+    }
+  }
+  if (ranges.length > 0) {
+    registry.set(key, new HighlightCtor(...ranges));
+  } else {
+    registry.delete(key);
+  }
+  return () => registry.delete(key);
+}
+
 export function Conversation({
   session,
+  sessionBusy = false,
   onSignIn,
   onAnswer,
   onInspectFile,
   onOpenFile,
   onStop,
+  onRetryTurn,
+  onForkTurn,
   isPrimary = true,
 }: {
   session: Session;
+  sessionBusy?: boolean;
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
   onOpenFile?: (path: string) => void;
   onStop?: () => void;
+  onRetryTurn?: (turnIndex: number, prompt?: string) => void;
+  onForkTurn?: (turnIndex: number) => void;
   isPrimary?: boolean;
 }) {
   const { t } = useI18n();
   const scroller = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const pinned = useRef(true);
   const scrollRaf = useRef<number | null>(null);
   const [showJump, setShowJump] = useState(false);
+
+  // ---- In-Session Cmd/Ctrl+F Search ----
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchIdx, setSearchIdx] = useState(0);
 
   // Stabilize callback references so React.memo(TurnView) skips historical turns during streaming.
   const onSignInRef = useRef(onSignIn);
@@ -934,6 +1140,10 @@ export function Conversation({
   onOpenFileRef.current = onOpenFile;
   const onStopRef = useRef(onStop);
   onStopRef.current = onStop;
+  const onRetryTurnRef = useRef(onRetryTurn);
+  onRetryTurnRef.current = onRetryTurn;
+  const onForkTurnRef = useRef(onForkTurn);
+  onForkTurnRef.current = onForkTurn;
 
   const stableSignIn = useCallback(() => onSignInRef.current(), []);
   const stableAnswer = useCallback<OnAnswer>((req, ans) => onAnswerRef.current(req, ans), []);
@@ -943,14 +1153,66 @@ export function Conversation({
   const stableOpenFile = useCallback((path: string) => onOpenFileRef.current?.(path), []);
   const hasStop = Boolean(onStop);
   const stableStop = useCallback(() => onStopRef.current?.(), []);
+  const hasRetryTurn = Boolean(onRetryTurn);
+  const stableRetryTurn = useCallback(
+    (turnIndex: number, prompt?: string) => onRetryTurnRef.current?.(turnIndex, prompt),
+    [],
+  );
+  const hasForkTurn = Boolean(onForkTurn);
+  const stableForkTurn = useCallback((turnIndex: number) => onForkTurnRef.current?.(turnIndex), []);
 
   const last = session.turns[session.turns.length - 1];
   const isRunning = last?.status === 'running';
+  const effectiveBusy = sessionBusy || isRunning;
   const [foldSignal, setFoldSignal] = useState<FoldSignal>({
     gen: 0,
     open: false,
     sessionId: session.id,
   });
+
+  const searchMatches = useMemo(
+    () => (searchOpen && searchQuery.trim() ? findTranscriptMatches(session, searchQuery) : []),
+    [searchOpen, searchQuery, session],
+  );
+  const clampedSearchIdx = searchMatches.length > 0 ? searchIdx % searchMatches.length : 0;
+  const activeMatch = searchMatches[clampedSearchIdx] ?? null;
+  const matchedTurnSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const m of searchMatches) set.add(m.turnIndex);
+    return set;
+  }, [searchMatches]);
+
+  useEffect(() => {
+    setSearchIdx(0);
+  }, [searchQuery, session.id]);
+
+  useEffect(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchIdx(0);
+  }, [session.id]);
+
+  useEffect(() => {
+    const key = isPrimary ? 'cb-transcript-find-primary' : 'cb-transcript-find-split';
+    return paintCssHighlights(columnRef.current, key, searchOpen ? searchQuery : '');
+  }, [searchOpen, searchQuery, session.turns, isPrimary]);
+
+  useEffect(() => {
+    if (!searchOpen || !activeMatch) return;
+    pinned.current = false;
+    const el = columnRef.current?.querySelector<HTMLElement>(
+      `[data-turn-index="${activeMatch.turnIndex}"]`,
+    );
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [searchOpen, activeMatch]);
+
+  const stepSearch = useCallback(
+    (delta: number) => {
+      if (searchMatches.length === 0) return;
+      setSearchIdx((cur) => (cur + delta + searchMatches.length) % searchMatches.length);
+    },
+    [searchMatches.length],
+  );
 
   const scheduleStickToBottom = useCallback(() => {
     if (!pinned.current) return;
@@ -992,7 +1254,7 @@ export function Conversation({
     );
   }, [session.id]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+O toggles all folds; Esc stops running turn when outside composer & IME.
+  // Global keyboard shortcuts: Cmd/Ctrl+F searches transcript; Cmd/Ctrl+O toggles folds; Esc closes search or stops running turn.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
@@ -1002,6 +1264,17 @@ export function Conversation({
       const inAnyPane = Boolean(active?.closest?.('.cb-wb-pane'));
       if (!inMyPane && !(isPrimary && !inAnyPane)) return;
 
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (document.querySelector('[role="dialog"]')) return;
+        e.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+        return;
+      }
+
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         toggleAllFolds();
@@ -1009,6 +1282,7 @@ export function Conversation({
       }
       if (e.key === 'Escape' && isRunning && onStop) {
         if (document.querySelector('[role="menu"], [role="dialog"]')) return;
+        if (searchOpen) return;
         // Composer handles its own Escape when focused inside it (checking both text & attached images).
         if (active?.closest?.('.composer')) return;
         if (
@@ -1024,7 +1298,7 @@ export function Conversation({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [isPrimary, isRunning, onStop, toggleAllFolds]);
+  }, [isPrimary, isRunning, onStop, searchOpen, toggleAllFolds]);
 
   // Observe column height changes (code blocks, expanded cards, streaming growth) to stay smoothly pinned.
   useEffect(() => {
@@ -1056,6 +1330,70 @@ export function Conversation({
 
   return (
     <div className="conversation-stage">
+      {searchOpen && (
+        <div className="cb-find-bar" role="search">
+          <Icon name="search" className="size-3.5 shrink-0 text-ink-3" />
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="cb-find-input"
+            value={searchQuery}
+            placeholder={t('turn.searchPlaceholder')}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setSearchOpen(false);
+                setSearchQuery('');
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                stepSearch(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          {searchQuery.trim() && (
+            <span className="cb-find-count">
+              {searchMatches.length > 0
+                ? t('turn.searchCount', { current: clampedSearchIdx + 1, total: searchMatches.length })
+                : t('turn.searchNoHit')}
+            </span>
+          )}
+          <button
+            type="button"
+            className="cb-find-btn"
+            disabled={searchMatches.length === 0}
+            title={t('turn.searchPrev')}
+            aria-label={t('turn.searchPrev')}
+            onClick={() => stepSearch(-1)}
+          >
+            <Icon name="chevronUp" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            className="cb-find-btn"
+            disabled={searchMatches.length === 0}
+            title={t('turn.searchNext')}
+            aria-label={t('turn.searchNext')}
+            onClick={() => stepSearch(1)}
+          >
+            <Icon name="chevronDown" className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            className="cb-find-btn"
+            title={t('turn.searchClose')}
+            aria-label={t('turn.searchClose')}
+            onClick={() => {
+              setSearchOpen(false);
+              setSearchQuery('');
+            }}
+          >
+            <Icon name="close" className="size-3.5" />
+          </button>
+        </div>
+      )}
+
       <div
         ref={scroller}
         className="conversation"
@@ -1068,19 +1406,28 @@ export function Conversation({
         }}
       >
         <div ref={columnRef} className="conversation-column">
-          {session.turns.map((turn, i) => (
-            <TurnView
-              key={`${session.id}-${i}`}
-              turn={turn}
-              onSignIn={stableSignIn}
-              onAnswer={stableAnswer}
-              onInspectFile={hasInspectFile ? stableInspectFile : undefined}
-              onOpenFile={hasOpenFile ? stableOpenFile : undefined}
-              onStop={hasStop && i === session.turns.length - 1 ? stableStop : undefined}
-              foldSignal={foldSignal}
-              onToggleFolds={toggleAllFolds}
-            />
-          ))}
+          {session.turns.map((turn, i) => {
+            const searchHighlight: 'none' | 'hit' | 'active' =
+              activeMatch?.turnIndex === i ? 'active' : matchedTurnSet.has(i) ? 'hit' : 'none';
+            return (
+              <TurnView
+                key={`${session.id}-${i}`}
+                turn={turn}
+                turnIndex={i}
+                sessionBusy={effectiveBusy}
+                searchHighlight={searchHighlight}
+                onSignIn={stableSignIn}
+                onAnswer={stableAnswer}
+                onInspectFile={hasInspectFile ? stableInspectFile : undefined}
+                onOpenFile={hasOpenFile ? stableOpenFile : undefined}
+                onStop={hasStop && i === session.turns.length - 1 ? stableStop : undefined}
+                onRetryTurn={hasRetryTurn ? stableRetryTurn : undefined}
+                onForkTurn={hasForkTurn ? stableForkTurn : undefined}
+                foldSignal={foldSignal}
+                onToggleFolds={toggleAllFolds}
+              />
+            );
+          })}
           {last && <div className="h-2" />}
         </div>
       </div>

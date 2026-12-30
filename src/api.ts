@@ -1148,6 +1148,9 @@ export interface NetworkConfig {
 export interface GitFileDiff {
   path: string;
   status: string;
+  staged?: boolean;
+  unstaged?: boolean;
+  untracked?: boolean;
   additions: number;
   deletions: number;
   diff: string;
@@ -1157,8 +1160,17 @@ export interface GitStatusInfo {
   is_git: boolean;
   branch: string | null;
   clean: boolean;
+  staged_count?: number;
+  unstaged_count?: number;
+  has_head?: boolean;
   files: GitFileDiff[];
   summary_diff: string;
+}
+
+export interface GitCommitResult {
+  hash: string;
+  branch: string | null;
+  status: GitStatusInfo;
 }
 
 export interface WorktreeCreated {
@@ -1246,6 +1258,14 @@ export const api = {
   networkConfigSet: (config: NetworkConfig) => invoke<NetworkConfig>('network_config_set', { config }),
   workbenchPickFolder: () => invoke<string | null>('workbench_pick_folder'),
   workbenchGitStatus: (workdir: string) => invoke<GitStatusInfo>('workbench_git_status', { workdir }),
+  workbenchGitStage: (workdir: string, paths?: string[] | null) =>
+    invoke<GitStatusInfo>('workbench_git_stage', { workdir, paths: paths ?? null }),
+  workbenchGitUnstage: (workdir: string, paths?: string[] | null) =>
+    invoke<GitStatusInfo>('workbench_git_unstage', { workdir, paths: paths ?? null }),
+  workbenchGitDiscard: (workdir: string, path: string) =>
+    invoke<GitStatusInfo>('workbench_git_discard', { workdir, path }),
+  workbenchGitCommit: (workdir: string, message: string, stageAll = false) =>
+    invoke<GitCommitResult>('workbench_git_commit', { workdir, message, stageAll }),
   workbenchCreateWorktree: (workdir: string, label?: string | null) =>
     invoke<WorktreeCreated>('workbench_create_worktree', { workdir, label: label ?? null }),
   workbenchRemoveWorktree: (worktreePath: string) =>
