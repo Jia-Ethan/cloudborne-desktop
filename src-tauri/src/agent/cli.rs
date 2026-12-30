@@ -321,7 +321,7 @@ fn configure(
                     "--setting-sources",
                     "user",
                     "--permission-mode",
-                    "acceptEdits",
+                    opts.mode().claude(),
                     "--model",
                     &opts.model,
                 ]);
@@ -349,9 +349,12 @@ fn configure(
                     "--model",
                     &opts.model,
                     "--mode",
-                    "accept-edits",
+                    opts.mode().antigravity(),
                     "--print",
                 ]);
+            if opts.mode() == super::PermissionMode::Full {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             fsx::write_private(
                 &tools::antigravity::settings_path(home),
                 r#"{"modelProvider":"gemini"}"#,
@@ -475,7 +478,7 @@ pub(super) async fn drive(
         let mut group = workbench::ProcessGroup(child.id());
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let write = async {
             stdin.write_all(input.as_bytes()).await?;
             stdin.shutdown().await?;
@@ -645,7 +648,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let owner = store::Owner { account_id: 1, origin: "https://relay.invalid".into() };
-        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images:vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false };
+        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images: vec![], attachments: vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false, compacted_summary:None, compacted_through_turn:None };
         store::save(root.path(), &session).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ch = Channel::new(move |body| { if let tauri::ipc::InvokeResponseBody::Json(raw) = body { let _ = tx.send(raw); } Ok(()) });

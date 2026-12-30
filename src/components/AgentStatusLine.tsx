@@ -264,10 +264,16 @@ export function AgentStatusLine({
         }
         return short ? t('status.subEditing', { target: short }) : t('status.subEditingGeneric');
       case 'exploring':
+        if (tool === 'subagent') {
+          return short ? `${t('subagent.explore')} · ${short}` : t('subagent.running');
+        }
+        if (tool === 'web_search') {
+          return short ? t('status.subSearching', { target: short }) : t('status.subExploring');
+        }
         if (tool === 'web_fetch') {
           return short ? t('status.subFetching', { target: short }) : t('status.subExploring');
         }
-        if (tool === 'read_file' || tool === 'read') {
+        if (tool === 'read_file' || tool === 'read' || tool === 'read_skill' || tool === 'memory_read') {
           return short ? t('status.subReading', { target: short }) : t('status.subExploring');
         }
         if (tool === 'grep') {

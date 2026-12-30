@@ -1,17 +1,43 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import type { AgentModels, Attachment } from '../agent';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import {
+  PERMISSION_MODES,
+  type AgentModels,
+  type Attachment,
+  type PermissionMode,
+  type TextAttachment,
+} from '../agent';
 import { api } from '../api';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import { applyMentionChoice, findMentionAtCaret, type MentionMatch } from '../mention';
-import { MAX_ATTACHMENTS_PER_TURN } from '../steerQueue';
+import {
+  buildSlashOptions,
+  expandSlashPrompt,
+  findSlashAtCaret,
+  type SlashCommandOption,
+  type SlashMatch,
+} from '../slashCommands';
+import { MAX_ATTACHMENTS_PER_TURN, MAX_TEXT_ATTACHMENTS_PER_TURN } from '../steerQueue';
 import type { Agent } from '../useAgent';
+import { CloudborneCodeGlyph } from './CloudborneCodeHero';
 import { FloatingMenu } from './FloatingMenu';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import { Logo, type LogoId } from './Logo';
 import { ModelMenu } from './ModelMenu';
 
-const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES = 128 * 1024;
 const MOD_KEY = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'mdx', 'markdown', 'json', 'jsonc', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf',
+  'csv', 'tsv', 'xml', 'svg', 'html', 'htm', 'css', 'scss', 'less', 'sql', 'graphql', 'proto', 'log',
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'kt', 'swift', 'rb',
+  'php', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'sh', 'zsh', 'bash', 'ps1', 'bat', 'vue', 'svelte',
+  'dockerfile', 'makefile', 'gitignore', 'env', 'example',
+]);
+
+const FILE_ACCEPT =
+  'image/*,.txt,.md,.mdx,.json,.jsonl,.yaml,.yml,.toml,.csv,.tsv,.xml,.log,.ts,.tsx,.js,.jsx,.py,.rs,.go,.java,.kt,.swift,.rb,.c,.cpp,.h,.css,.html,.sql,.sh,.zsh,.vue,.svelte';
 
 const HARNESS_LOGO: Record<string, LogoId> = {
   builtin: 'cloudborne',
@@ -22,14 +48,82 @@ const HARNESS_LOGO: Record<string, LogoId> = {
   pi: 'pi',
 };
 
+const PERMISSION_META: Record<
+  PermissionMode,
+  { icon: IconName; labelKey: MessageKey; shortKey: MessageKey; descKey: MessageKey }
+> = {
+  ask: {
+    icon: 'lock',
+    labelKey: 'perm.ask',
+    shortKey: 'perm.askShort',
+    descKey: 'perm.askDesc',
+  },
+  workspace: {
+    icon: 'shieldCheck',
+    labelKey: 'perm.workspace',
+    shortKey: 'perm.workspaceShort',
+    descKey: 'perm.workspaceDesc',
+  },
+  full: {
+    icon: 'shieldAlert',
+    labelKey: 'perm.full',
+    shortKey: 'perm.fullShort',
+    descKey: 'perm.fullDesc',
+  },
+};
+
+function isLikelyTextFile(file: File): boolean {
+  if (file.type.startsWith('text/')) return true;
+  if (
+    file.type === 'application/json' ||
+    file.type === 'application/xml' ||
+    file.type === 'application/javascript' ||
+    file.type === 'application/typescript' ||
+    file.type === 'application/x-yaml'
+  ) {
+    return true;
+  }
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  if (TEXT_EXTENSIONS.has(ext)) return true;
+  const lower = file.name.toLowerCase();
+  return lower === 'dockerfile' || lower === 'makefile' || lower === 'readme' || lower === 'license';
+}
+
 function readImage(file: File): Promise<Attachment | null> {
-  if (!file.type.startsWith('image/') || file.size > MAX_BYTES) return Promise.resolve(null);
+  if (!file.type.startsWith('image/') || file.size > MAX_IMAGE_BYTES) return Promise.resolve(null);
   return new Promise((resolve) => {
     const r = new FileReader();
     r.onload = () => resolve({ name: file.name || 'image.png', data: String(r.result) });
     r.onerror = () => resolve(null);
     r.readAsDataURL(file);
   });
+}
+
+async function readTextAttachment(file: File): Promise<TextAttachment | 'too_large' | 'binary' | null> {
+  if (!isLikelyTextFile(file)) return 'binary';
+  if (file.size > MAX_TEXT_BYTES) return 'too_large';
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const probeLen = Math.min(bytes.length, 4096);
+    for (let i = 0; i < probeLen; i++) {
+      if (bytes[i] === 0) return 'binary';
+    }
+    const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    return {
+      name: file.name || 'attachment.txt',
+      content,
+      mime: file.type || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatShortBytes(str: string): string {
+  const bytes = new TextEncoder().encode(str).length;
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 /** The draft lives in `agent`, so it survives switching pages and tasks. */
@@ -44,6 +138,10 @@ export function Composer({
   modelsOverride,
   modelOverride,
   onModelChange,
+  onOpenMemory,
+  onCompact,
+  onNewTask,
+  onToast,
 }: {
   agent: Agent;
   continuing: boolean;
@@ -55,8 +153,13 @@ export function Composer({
   modelsOverride?: AgentModels | null;
   modelOverride?: string;
   onModelChange?: (m: string) => void;
+  onOpenMemory?: () => void;
+  onCompact?: () => void;
+  onNewTask?: () => void;
+  onToast?: (msg: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isZh = lang.startsWith('zh');
   const targetSessionId = sessionId !== undefined ? sessionId : slot === 'split' ? agent.splitId : agent.currentId;
   const targetSession =
     slot === 'split'
@@ -75,11 +178,16 @@ export function Composer({
       : agent.setDraft;
 
   const { text: draft, images, workdir: pinnedDraftWorkdir } = currentDraft;
+  const textFiles = currentDraft.files ?? [];
   const setImages = (f: (cur: Attachment[]) => Attachment[]) => updateDraft((d) => ({ ...d, images: f(d.images) }));
+  const setTextFiles = (f: (cur: TextAttachment[]) => TextAttachment[]) =>
+    updateDraft((d) => ({ ...d, files: f(d.files ?? []) }));
+
   // Pin new-task drafts to the directory where `@file` mentions were chosen so another pane's Event::session cannot silently retarget them (H01).
   const composerWorkdir = !targetSessionId && pinnedDraftWorkdir !== undefined ? pinnedDraftWorkdir : workdir;
   const [dropping, setDropping] = useState(false);
   const [harnessMenu, setHarnessMenu] = useState(false);
+  const [permMenu, setPermMenu] = useState(false);
   const [mention, setMention] = useState<MentionMatch | null>(null);
   const [mentionState, setMentionState] = useState<{ key: string | null; files: string[]; loading: boolean }>({
     key: null,
@@ -87,8 +195,11 @@ export function Composer({
     loading: false,
   });
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [slash, setSlash] = useState<SlashMatch | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
   const mentionReqRef = useRef(0);
   const harnessTriggerRef = useRef<HTMLButtonElement>(null);
+  const permTriggerRef = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const running = agent.isRunning(targetSessionId);
@@ -100,6 +211,21 @@ export function Composer({
   const mentionFresh = mentionKey !== null && mentionState.key === mentionKey && !mentionState.loading;
   const mentionLoading = mentionKey !== null && (mentionState.key !== mentionKey || mentionState.loading);
   const mentionFiles = mentionFresh ? mentionState.files : [];
+
+  const slashOpen = Boolean(slash && !mentionOpen);
+  const slashOptions = useMemo(
+    () =>
+      slash
+        ? buildSlashOptions(agent.skills, slash.query, {
+            hasSession: Boolean(targetSessionId && targetSession && targetSession.turns.length > 0),
+          })
+        : [],
+    [slash, agent.skills, targetSessionId, targetSession],
+  );
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slash?.query]);
 
   useEffect(() => {
     if (!mention || !composerWorkdir || !mentionKey) {
@@ -128,12 +254,15 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [mention, composerWorkdir, mentionKey]);
 
-  const syncMention = (nextText: string, caret: number | null) => {
-    if (!composerWorkdir || caret === null) {
+  const syncPopovers = (nextText: string, caret: number | null) => {
+    if (caret === null) {
       setMention(null);
+      setSlash(null);
       return;
     }
-    setMention(findMentionAtCaret(nextText, caret));
+    const foundMention = composerWorkdir ? findMentionAtCaret(nextText, caret) : null;
+    setMention(foundMention);
+    setSlash(foundMention ? null : findSlashAtCaret(nextText, caret));
   };
 
   const pickMention = (relPath: string) => {
@@ -156,6 +285,37 @@ export function Composer({
     });
   };
 
+  const pickSlash = (opt: SlashCommandOption) => {
+    setSlash(null);
+    if (opt.action === 'memory') {
+      updateDraft((d) => ({ ...d, text: '' }));
+      onOpenMemory?.();
+      return;
+    }
+    if (opt.action === 'compact') {
+      updateDraft((d) => ({ ...d, text: '' }));
+      onCompact?.();
+      return;
+    }
+    if (opt.action === 'clear') {
+      updateDraft((d) => ({ ...d, text: '', images: [], files: [] }));
+      onNewTask?.();
+      return;
+    }
+    if (!slash) return;
+    const prefix = `${opt.command} `;
+    const nextText = draft.slice(0, slash.start) + prefix + draft.slice(slash.end);
+    const nextCaret = slash.start + prefix.length;
+    updateDraft((d) => ({ ...d, text: nextText }));
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
   const slotModels = modelsOverride !== undefined ? modelsOverride : slot === 'split' ? agent.splitModels : agent.models;
   const slotModel = modelOverride !== undefined ? modelOverride : slot === 'split' ? agent.splitModel : agent.model;
   const selectSlotModel = onModelChange ?? (slot === 'split' ? agent.setSplitModel : agent.setModel);
@@ -166,40 +326,101 @@ export function Composer({
     targetSummary?.harness ??
     (slot === 'split' ? agent.splitHarness : agent.harness);
 
-  const hasInput = draft.trim() !== '' || images.length > 0;
+  const hasInput = draft.trim() !== '' || images.length > 0 || textFiles.length > 0;
   const canSend = !running && !bindingWorkdir && !!slotModel && hasInput;
   const canSteer = running && !bindingWorkdir && !!targetSessionId && hasInput;
   const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin || h.id === activeHarness);
 
-  const add = async (files: FileList | File[]) => {
-    const read = (await Promise.all([...files].map(readImage))).filter((a): a is Attachment => !!a);
-    setImages((cur) => [...cur, ...read].slice(0, MAX_ATTACHMENTS_PER_TURN));
+  const addFiles = async (fileList: FileList | File[]) => {
+    const incoming = [...fileList];
+    const nextImgs: Attachment[] = [];
+    const nextDocs: TextAttachment[] = [];
+    for (const file of incoming) {
+      if (file.type.startsWith('image/')) {
+        if (file.size > MAX_IMAGE_BYTES) {
+          onToast?.(t('attach.tooLarge', { name: file.name }));
+          continue;
+        }
+        const img = await readImage(file);
+        if (img) nextImgs.push(img);
+      } else {
+        const res = await readTextAttachment(file);
+        if (res === 'too_large') {
+          onToast?.(t('attach.tooLarge', { name: file.name }));
+        } else if (res === 'binary') {
+          onToast?.(t('attach.unsupported', { name: file.name }));
+        } else if (res) {
+          nextDocs.push(res);
+        }
+      }
+    }
+    if (nextImgs.length > 0) {
+      setImages((cur) => [...cur, ...nextImgs].slice(0, MAX_ATTACHMENTS_PER_TURN));
+    }
+    if (nextDocs.length > 0) {
+      setTextFiles((cur) => {
+        const deduped = [...cur];
+        for (const doc of nextDocs) {
+          const idx = deduped.findIndex((x) => x.name === doc.name);
+          if (idx >= 0) deduped[idx] = doc;
+          else deduped.push(doc);
+        }
+        return deduped.slice(0, MAX_TEXT_ATTACHMENTS_PER_TURN);
+      });
+    }
+  };
+
+  const handleActionSlashOnSubmit = (raw: string): boolean => {
+    const cmd = raw.trim().toLowerCase();
+    if (cmd === '/memory' && onOpenMemory) {
+      updateDraft(() => ({ text: '', images: [], files: [] }));
+      onOpenMemory();
+      return true;
+    }
+    if (cmd === '/compact' && onCompact) {
+      updateDraft(() => ({ text: '', images: [], files: [] }));
+      onCompact();
+      return true;
+    }
+    if (cmd === '/clear' && onNewTask) {
+      updateDraft(() => ({ text: '', images: [], files: [] }));
+      onNewTask();
+      return true;
+    }
+    return false;
   };
 
   const submit = () => {
     if (!canSend) return;
-    const promptText = draft.trim();
+    const rawPrompt = draft.trim();
+    if (images.length === 0 && textFiles.length === 0 && handleActionSlashOnSubmit(rawPrompt)) {
+      return;
+    }
+    const { prompt: promptText } = expandSlashPrompt(rawPrompt, agent.skills, lang);
     const promptImages = images;
+    const promptFiles = textFiles;
     const promptWorkdir = pinnedDraftWorkdir;
     const targetWorkdir = composerWorkdir;
-    updateDraft(() => ({ text: '', images: [] }));
+    updateDraft(() => ({ text: '', images: [], files: [] }));
     void agent
       .send(promptText, promptImages, {
         slot,
         sessionId: targetSessionId,
         harness: activeHarness,
         model: slotModel,
+        attachments: promptFiles,
         // Keep new-session execution locked to the exact workdir displayed & used for @mentions (H7, H01).
         ...(!targetSessionId && targetWorkdir !== undefined ? { workdir: targetWorkdir } : {}),
       })
       .then((accepted) => {
         if (!accepted) {
           updateDraft((cur) =>
-            cur.text || cur.images.length
+            cur.text || cur.images.length || (cur.files?.length ?? 0)
               ? cur
               : {
-                  text: promptText,
+                  text: rawPrompt,
                   images: promptImages,
+                  files: promptFiles,
                   ...(promptWorkdir !== undefined ? { workdir: promptWorkdir } : {}),
                 },
           );
@@ -209,18 +430,25 @@ export function Composer({
 
   const submitSteer = (interrupt: boolean) => {
     if (!canSteer) return;
-    const promptText = draft.trim();
+    const rawPrompt = draft.trim();
+    const { prompt: promptText } = expandSlashPrompt(rawPrompt, agent.skills, lang);
     const promptImages = images;
-    updateDraft(() => ({ text: '', images: [] }));
+    const promptFiles = textFiles;
+    updateDraft(() => ({ text: '', images: [], files: [] }));
     void agent
       .steer(promptText, promptImages, {
         slot,
         sessionId: targetSessionId,
         interrupt,
+        attachments: promptFiles,
       })
       .then((accepted) => {
         if (!accepted) {
-          updateDraft((cur) => (cur.text || cur.images.length ? cur : { text: promptText, images: promptImages }));
+          updateDraft((cur) =>
+            cur.text || cur.images.length || (cur.files?.length ?? 0)
+              ? cur
+              : { text: rawPrompt, images: promptImages, files: promptFiles },
+          );
         }
       });
   };
@@ -235,6 +463,7 @@ export function Composer({
       id: 'builtin',
       name: t('wb.harnessBuiltin'),
     };
+  const activePerm = PERMISSION_META[agent.permissionMode];
 
   return (
     <div
@@ -247,7 +476,7 @@ export function Composer({
       onDrop={(e: DragEvent) => {
         e.preventDefault();
         setDropping(false);
-        void add(e.dataTransfer.files);
+        void addFiles(e.dataTransfer.files);
       }}
     >
       {queued.length > 0 && (
@@ -257,7 +486,10 @@ export function Composer({
               <span className="cb-steer-dot" aria-hidden />
               <span className="cb-steer-badge">{t('steer.queuedBadge')}</span>
               <span className="cb-steer-text">
-                {q.prompt || `(${q.images.length} image${q.images.length > 1 ? 's' : ''})`}
+                {q.prompt ||
+                  (q.images.length > 0
+                    ? `(${q.images.length} image${q.images.length > 1 ? 's' : ''})`
+                    : `(${q.attachments?.length ?? 0} file${(q.attachments?.length ?? 0) > 1 ? 's' : ''})`)}
               </span>
               <div className="cb-steer-actions">
                 <button
@@ -289,10 +521,10 @@ export function Composer({
         </div>
       )}
 
-      {images.length > 0 && (
+      {(images.length > 0 || textFiles.length > 0) && (
         <div className="composer-images">
           {images.map((a, i) => (
-            <div key={i} className="composer-thumb">
+            <div key={`img-${i}`} className="composer-thumb">
               <img src={a.data} alt="" />
               <button
                 type="button"
@@ -303,8 +535,24 @@ export function Composer({
               </button>
             </div>
           ))}
+          {textFiles.map((f, i) => (
+            <div key={`doc-${f.name}-${i}`} className="cb-doc-chip" title={f.name}>
+              <Icon name="fileText" className="size-3.5 shrink-0 text-[var(--accent-ink,var(--accent))]" />
+              <span className="max-w-[140px] truncate font-medium">{f.name}</span>
+              <span className="cb-doc-chip-size">{formatShortBytes(f.content)}</span>
+              <button
+                type="button"
+                className="cb-doc-chip-rm"
+                aria-label={t('agent.remove')}
+                onClick={() => setTextFiles((cur) => cur.filter((_, j) => j !== i))}
+              >
+                <Icon name="close" className="size-3" />
+              </button>
+            </div>
+          ))}
         </div>
       )}
+
       {mentionOpen && (
         <div className="cb-mention-menu" role="listbox" aria-label={t('wb.mentionLabel')}>
           <div className="menu-label">{t('wb.mentionLabel')}</div>
@@ -334,6 +582,51 @@ export function Composer({
         </div>
       )}
 
+      {slashOpen && (
+        <div className="cb-mention-menu cb-slash-menu" role="listbox" aria-label={t('slash.label')}>
+          <div className="menu-label">{t('slash.label')}</div>
+          {slashOptions.length === 0 ? (
+            <div className="cb-mention-empty">{t('slash.empty')}</div>
+          ) : (
+            slashOptions.map((opt, idx) => {
+              const title = isZh ? opt.titleZh : opt.titleEn;
+              const desc = isZh ? opt.descZh : opt.descEn;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === slashIndex}
+                  className={`menu-item cb-mention-item cb-slash-item ${idx === slashIndex ? 'is-active' : ''}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pickSlash(opt);
+                  }}
+                  onMouseEnter={() => setSlashIndex(idx)}
+                >
+                  <Icon
+                    name={opt.kind === 'skill' ? 'book' : 'sparkle'}
+                    className="size-3.5 shrink-0 text-[var(--accent-ink,var(--accent))]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[12px] font-semibold text-ink">{opt.command}</span>
+                      {opt.kind === 'builtin' && <span className="text-[11.5px] text-ink-2">{title}</span>}
+                      {opt.skill && (
+                        <span className="cb-slash-source">
+                          {t(`slash.source.${opt.skill.source}` as MessageKey)}
+                        </span>
+                      )}
+                    </div>
+                    {desc && <div className="truncate text-[11px] text-ink-3">{desc}</div>}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+
       <textarea
         ref={textareaRef}
         value={draft}
@@ -351,22 +644,27 @@ export function Composer({
           updateDraft((d) => ({
             ...d,
             text: val,
-            ...(val.trim() === '' && d.images.length === 0 ? { workdir: undefined } : {}),
+            ...(val.trim() === '' && d.images.length === 0 && (d.files?.length ?? 0) === 0
+              ? { workdir: undefined }
+              : {}),
           }));
-          syncMention(val, e.target.selectionStart);
+          syncPopovers(val, e.target.selectionStart);
         }}
-        onClick={(e) => syncMention(draft, e.currentTarget.selectionStart)}
+        onClick={(e) => syncPopovers(draft, e.currentTarget.selectionStart)}
         onKeyUp={(e) => {
           if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
-            syncMention(draft, e.currentTarget.selectionStart);
+            syncPopovers(draft, e.currentTarget.selectionStart);
           }
         }}
-        onBlur={() => setMention(null)}
+        onBlur={() => {
+          setMention(null);
+          setSlash(null);
+        }}
         onPaste={(e: ClipboardEvent) => {
-          const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+          const files = [...e.clipboardData.files];
           if (files.length) {
             e.preventDefault();
-            void add(files);
+            void addFiles(files);
           }
         }}
         onKeyDown={(e) => {
@@ -400,12 +698,36 @@ export function Composer({
               }
             }
           }
-          if (e.key === 'ArrowUp' && draft === '' && images.length === 0 && queued.length > 0) {
+          if (slashOpen) {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setSlash(null);
+              return;
+            }
+            if (slashOptions.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSlashIndex((i) => (i + 1) % slashOptions.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSlashIndex((i) => (i - 1 + slashOptions.length) % slashOptions.length);
+                return;
+              }
+              if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                pickSlash(slashOptions[slashIndex] ?? slashOptions[0]);
+                return;
+              }
+            }
+          }
+          if (e.key === 'ArrowUp' && draft === '' && images.length === 0 && textFiles.length === 0 && queued.length > 0) {
             e.preventDefault();
             void recallSteer();
             return;
           }
-          if (e.key === 'Escape' && running && draft.trim() === '' && images.length === 0) {
+          if (e.key === 'Escape' && running && draft.trim() === '' && images.length === 0 && textFiles.length === 0) {
             e.preventDefault();
             agent.stop(targetSessionId);
             return;
@@ -413,6 +735,7 @@ export function Composer({
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             setMention(null);
+            setSlash(null);
             if (running) submitSteer(true);
             else submit();
             return;
@@ -420,6 +743,7 @@ export function Composer({
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             setMention(null);
+            setSlash(null);
             if (running) submitSteer(false);
             else submit();
           }
@@ -429,8 +753,8 @@ export function Composer({
         <button
           type="button"
           className="icon-button"
-          aria-label={t('agent.attach')}
-          title={t('agent.attach')}
+          aria-label={t('attach.btnTitle')}
+          title={t('attach.btnTitle')}
           onClick={() => fileInput.current?.click()}
         >
           <Icon name="paperclip" className="size-[17px]" />
@@ -438,11 +762,11 @@ export function Composer({
         <input
           ref={fileInput}
           type="file"
-          accept="image/*"
+          accept={FILE_ACCEPT}
           multiple
           hidden
           onChange={(e) => {
-            if (e.target.files) void add(e.target.files);
+            if (e.target.files) void addFiles(e.target.files);
             e.target.value = '';
           }}
         />
@@ -452,13 +776,17 @@ export function Composer({
           <button
             ref={harnessTriggerRef}
             type="button"
-            className="model-trigger"
+            className={`model-trigger ${activeHarness === 'builtin' ? 'cb-harness-builtin' : ''}`}
             aria-haspopup="menu"
             aria-expanded={harnessMenu}
             disabled={running}
             onClick={() => setHarnessMenu((v) => !v)}
           >
-            <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+            {activeHarness === 'builtin' ? (
+              <CloudborneCodeGlyph running={running} className="size-4" />
+            ) : (
+              <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+            )}
             <span className="min-w-0 truncate">
               {activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
             </span>
@@ -489,7 +817,11 @@ export function Composer({
                     setHarnessMenu(false);
                   }}
                 >
-                  <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                  {h.id === 'builtin' ? (
+                    <CloudborneCodeGlyph className="size-4" />
+                  ) : (
+                    <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
+                  )}
                   <span className="flex-1 truncate">
                     {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
                   </span>
@@ -505,6 +837,65 @@ export function Composer({
           modelOverride={slotModel}
           onModelChange={selectSlotModel}
         />
+
+        {/* Three-Tier Agent Permission Picker Pill */}
+        <div className="cb-picker-wrap">
+          <button
+            ref={permTriggerRef}
+            type="button"
+            className={`cb-perm-trigger is-${agent.permissionMode}`}
+            aria-haspopup="menu"
+            aria-expanded={permMenu}
+            aria-label={t('perm.label')}
+            title={t(activePerm.descKey)}
+            onClick={() => setPermMenu((v) => !v)}
+          >
+            <Icon name={activePerm.icon} className="size-3.5 shrink-0" />
+            <span className="cb-perm-label truncate">{t(activePerm.shortKey)}</span>
+            <Icon name="chevronDown" className="size-3 shrink-0 opacity-70" />
+          </button>
+          <FloatingMenu
+            open={permMenu}
+            anchorRef={permTriggerRef}
+            onClose={() => setPermMenu(false)}
+            preferredPlacement="top-start"
+            topSafe={56}
+            maxHeight={320}
+            defaultWidth={276}
+            className="model-menu cb-perm-menu"
+            ariaLabel={t('perm.label')}
+          >
+            <div className="menu-label">{t('perm.label')}</div>
+            {PERMISSION_MODES.map((mode) => {
+              const meta = PERMISSION_META[mode];
+              const selected = agent.permissionMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={`menu-item cb-perm-option is-${mode} ${selected ? 'is-selected' : ''}`}
+                  onClick={() => {
+                    agent.setPermissionMode(mode);
+                    setPermMenu(false);
+                  }}
+                >
+                  <span className="cb-perm-option-icon">
+                    <Icon name={meta.icon} className="size-3.5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="cb-perm-option-title">{t(meta.labelKey)}</div>
+                    <div className="cb-perm-option-desc">{t(meta.descKey)}</div>
+                  </div>
+                  <span className="cb-model-check" aria-hidden>
+                    {selected && <Icon name="check" className="size-3.5" />}
+                  </span>
+                </button>
+              );
+            })}
+          </FloatingMenu>
+        </div>
 
         {(activeHarness === 'builtin' || activeHarness === 'codex') && (
           <button

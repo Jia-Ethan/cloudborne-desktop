@@ -7,15 +7,22 @@ import {
   summarizeSessionUsage,
   type ModelPricePerMillion,
 } from '../turnUsage';
+import { Icon } from './Icon';
 
 export const SessionUsageBar = memo(function SessionUsageBar({
   session,
   activeModel,
   priceTable,
+  compacting = false,
+  canCompact = false,
+  onCompact,
 }: {
   session: Session | null;
   activeModel?: string | null;
   priceTable?: ReadonlyMap<string, ModelPricePerMillion> | null;
+  compacting?: boolean;
+  canCompact?: boolean;
+  onCompact?: () => void;
 }) {
   const { t } = useI18n();
   const summary = useMemo(
@@ -28,6 +35,7 @@ export const SessionUsageBar = memo(function SessionUsageBar({
   const pct = summary.contextPercent;
   const ctxTone = pct >= 88 ? 'is-danger' : pct >= 70 ? 'is-warn' : '';
   const cachePct = summary.cacheHitRate != null ? Math.round(summary.cacheHitRate * 100) : 0;
+  const showCompact = Boolean(onCompact && session && session.turns.length >= 2);
 
   const tooltip = t('usageBar.tooltip', {
     in: formatTokenCount(summary.inputTokens),
@@ -76,12 +84,30 @@ export const SessionUsageBar = memo(function SessionUsageBar({
         )}
       </div>
 
-      {summary.costUsd != null && (
-        <span className="cb-usage-cost">
-          {summary.costExact ? '' : '~'}
-          {formatCostUsd(summary.costUsd)}
-        </span>
-      )}
+      <div className="flex shrink-0 items-center gap-2">
+        {showCompact && (
+          <button
+            type="button"
+            className={`cb-compact-btn ${pct >= 65 ? 'is-suggested' : ''}`}
+            disabled={!canCompact || compacting}
+            title={t('compact.title')}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCompact?.();
+            }}
+          >
+            <Icon name="compress" className={`size-3 ${compacting ? 'animate-spin' : ''}`} />
+            <span>{t(compacting ? 'compact.running' : 'compact.btn')}</span>
+          </button>
+        )}
+
+        {summary.costUsd != null && (
+          <span className="cb-usage-cost">
+            {summary.costExact ? '' : '~'}
+            {formatCostUsd(summary.costUsd)}
+          </span>
+        )}
+      </div>
     </div>
   );
 });

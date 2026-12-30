@@ -65,6 +65,14 @@ export function findTranscriptMatches(session: Session, rawQuery: string): Trans
           text = item.target;
           kind = 'explore';
           break;
+        case 'subagent':
+          text = `${item.task}\n${item.summary ?? ''}`;
+          kind = 'explore';
+          break;
+        case 'web_search':
+          text = `${item.query}\n${(item.results ?? []).map((r) => `${r.title} ${r.snippet ?? ''}`).join('\n')}`;
+          kind = 'explore';
+          break;
         default:
           break;
       }

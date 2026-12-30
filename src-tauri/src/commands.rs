@@ -1554,6 +1554,65 @@ pub async fn agent_update_session(s: State<'_, Session>, id: String, patch: agen
 }
 
 #[tauri::command]
+pub async fn agent_list_skills(workdir: Option<String>) -> Result<Vec<agent::skills::SkillInfo>> {
+    let project = agent::memory::project(&agent::root(), workdir.as_deref())?;
+    tokio::task::spawn_blocking(move || agent::skills::list(project.as_deref()))
+        .await.map_err(|_| Error::Other("Skill scan failed".into()))
+}
+
+#[tauri::command]
+pub async fn agent_memory_get(s: State<'_, Session>, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?;
+    let root = agent::root();
+    let work = agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").snapshot()
+}
+
+#[tauri::command]
+pub async fn agent_memory_save(s: State<'_, Session>, scope: String, workdir: Option<String>, content: String) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?;
+    let root = agent::root();
+    let work = agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").save(&scope,&content)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CompactSessionResult {
+    pub summary: String,
+    pub compacted_turns: usize,
+    pub session: agent::StoredSession,
+}
+
+#[tauri::command]
+pub async fn agent_compact_session(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    session: String,
+) -> Result<CompactSessionResult> {
+    let current = s.current().await;
+    let owner = agent_owner(&current).await?;
+    let stored = agent::store::for_turn(&agent::root(), &session, &owner)?
+        .ok_or_else(|| Error::Other(crate::lang::tr("找不到这个任务", "Task not found").into()))?;
+    let mut options = agent::SendOptions {
+        session: session.clone(),
+        prompt: String::new(),
+        images: vec![],
+        attachments: vec![],
+        model: stored.model.clone().unwrap_or_default(),
+        harness: Some("builtin".into()),
+        workdir: stored.workdir.clone(),
+        use_worktree: None,
+        effort: "low".into(),
+        lang: "en".into(),
+        clarify: Some(false),
+        permission_mode: Some("workspace".into()),
+    };
+    let prep = prepare_agent_turn(&current, owner.clone(), &agent::root(), &mut options).await?;
+    let (summary, compacted_turns, session) = agent::compact_session(&agent::root(), &runs, &owner, &session, &prep, Some(&options.model)).await?;
+    Ok(CompactSessionResult { summary, compacted_turns, session })
+}
+
+#[tauri::command]
 pub async fn agent_set_workdir(
     s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, workdir: String,
 ) -> Result<agent::Summary> {

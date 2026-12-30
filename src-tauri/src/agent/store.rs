@@ -24,6 +24,8 @@ pub struct Turn {
     /// Data URLs of the attached screenshots.
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<super::TextAttachment>,
     /// The selected model for this turn, independent of later session changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -88,6 +90,10 @@ pub struct Session {
     pub model: Option<String>,
     #[serde(default)]
     pub workdir_is_scratch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through_turn: Option<usize>,
 }
 
 impl Session {
@@ -246,6 +252,8 @@ pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Tur
             archived: false,
             workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None,
             workdir_is_scratch: false,
+            compacted_summary: None,
+            compacted_through_turn: None,
         },
     };
     settle_interrupted(&mut session);
@@ -330,6 +338,10 @@ pub fn truncate_turns(root: &Path, id: &str, owner: &Owner, keep_turns: usize) -
         return Err(Error::Other("Invalid turn count".into()));
     }
     s.turns.truncate(keep_turns);
+    if s.compacted_through_turn.is_some_and(|through| keep_turns < through) {
+        s.compacted_summary = None;
+        s.compacted_through_turn = None;
+    }
     s.thread_id = None;
     s.updated_at = chrono::Utc::now().timestamp();
     save(root, &s)?;
@@ -347,6 +359,10 @@ pub fn fork_session(root: &Path, id: &str, owner: &Owner, through_turn: usize, t
     fork.title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| format!("{} (fork)", source.title));
     fork.title = fork.title.chars().take(TITLE_MAX).collect();
     fork.turns.truncate(through_turn + 1);
+    if fork.compacted_through_turn.is_some_and(|through| through_turn + 1 < through) {
+        fork.compacted_summary = None;
+        fork.compacted_through_turn = None;
+    }
     fork.thread_id = None;
     fork.pinned = false;
     fork.archived = false;
@@ -485,7 +501,7 @@ mod tests {
 
     fn session(id: &str, at: i64) -> Session {
         let owner = owner();
-        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false }
+        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None }
     }
 
     #[test]
@@ -516,7 +532,7 @@ mod tests {
             prompt: "it fails".into(),
             model: None,
             workspace_changed: Some(false),
-            images: vec![],
+            images: vec![], attachments: vec![],
             items: vec![serde_json::json!({"type": "agent_message", "text": format!("{} The CODEX provider block was missing.", "x ".repeat(40))})],
             status: "done".into(),
             failure: None,
@@ -550,7 +566,7 @@ mod tests {
         let root = root.path();
         let owner = owner();
         let id = uuid::Uuid::new_v4().to_string();
-        let turn = || Turn { prompt: "private task".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None };
+        let turn = || Turn { prompt: "private task".into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None };
         let mut started = begin_turn(root, &id, "private task".into(), &owner, turn()).unwrap();
         assert_eq!(started.account_id, Some(owner.account_id));
         assert_eq!(started.origin.as_deref(), Some(owner.origin.as_str()));
@@ -627,7 +643,7 @@ mod tests {
         source.thread_id = Some("thread".into());
         source.pinned = true;
         source.archived = true;
-        source.turns = (0..2).map(|i| Turn { prompt: format!("p{i}"), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: if i == 1 { "running".into() } else { "done".into() }, failure: None, usage: None }).collect();
+        source.turns = (0..2).map(|i| Turn { prompt: format!("p{i}"), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: if i == 1 { "running".into() } else { "done".into() }, failure: None, usage: None }).collect();
         save(root.path(), &source).unwrap();
         assert!(truncate_turns(root.path(), &id, &owner, 3).unwrap_err().to_string().contains("Invalid turn count"));
         let fork = fork_session(root.path(), &id, &owner, 0, None).unwrap();
@@ -642,6 +658,26 @@ mod tests {
     }
 
     #[test]
+    fn truncating_or_forking_before_compaction_clears_the_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut source = session(&id, 1);
+        source.turns = (0..4).map(|i| Turn { prompt: format!("p{i}"), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "done".into(), failure: None, usage: None }).collect();
+        source.compacted_summary = Some("Goal\nprivate sk-example".into());
+        source.compacted_through_turn = Some(2);
+        save(root.path(), &source).unwrap();
+
+        let truncated = truncate_turns(root.path(), &id, &owner, 1).unwrap();
+        assert!(truncated.compacted_summary.is_none());
+        assert!(truncated.compacted_through_turn.is_none());
+        save(root.path(), &source).unwrap();
+        let fork = fork_session(root.path(), &id, &owner, 0, None).unwrap();
+        assert!(fork.compacted_summary.is_none());
+        assert!(fork.compacted_through_turn.is_none());
+    }
+
+    #[test]
     fn fork_handles_managed_and_scratch_workdirs() {
         let root = tempfile::tempdir().unwrap();
         let owner = owner();
@@ -650,7 +686,7 @@ mod tests {
         source.workdir = Some("/tmp/cloudborne-worktree".into());
         source.base_workdir = Some("/tmp/base".into());
         source.worktree_branch = Some("cloudborne/cloudborne-task".into());
-        source.turns = vec![Turn { prompt: "p".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None }];
+        source.turns = vec![Turn { prompt: "p".into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None }];
         save(root.path(), &source).unwrap();
         let fork = fork_session(root.path(), &id, &owner, 0, Some("copy".into())).unwrap();
         assert_eq!(fork.workdir.as_deref(), Some("/tmp/base"));

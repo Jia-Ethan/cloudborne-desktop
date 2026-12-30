@@ -81,7 +81,7 @@ pub fn directory(dir: &str) -> Result<PathBuf> {
 pub(crate) fn sensitive(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with(".env")
+        name.starts_with(".env") || name.starts_with("credentials")
             || matches!(
                 name.as_str(),
                 ".ssh"
@@ -99,7 +99,7 @@ pub(crate) fn sensitive(path: &Path) -> bool {
     })
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -152,6 +152,13 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
                 }
             }
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let near = p.parent().and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten()
+                    .take(64).flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !sensitive(Path::new(n)) && !skipped(n)).take(6).collect::<Vec<_>>();
+                return Err(fail(&format!("File not found: {}. Try glob or list_files. Nearby: {}",p.display(),near.join(", "))));
+            }
             Err(e) => return Err(Error::io(&p, e)),
         }
     }
@@ -323,9 +330,9 @@ fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -
     op()
 }
 
-fn with_two_target_locks<T>(root: &Path, from: &str, to: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+fn with_two_target_locks<T>(root: &Path, from: &str, dest_root: &Path, to: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
     let (from_key, from_lock) = target_lock(root, from, false)?;
-    let (to_key, to_lock) = target_lock(root, to, true)?;
+    let (to_key, to_lock) = target_lock(dest_root, to, true)?;
     if from_key == to_key { return Err(fail("Source and destination are the same file")); }
     if from_key < to_key {
         let _first = from_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -494,6 +501,24 @@ fn load_gitignore(root: &Path) -> IgnoreRules {
 fn ignored_by_gitignore(rules: &IgnoreRules, rel: &str) -> bool {
     let path = rel.replace('\\', "/");
     rules.0.iter().any(|rule| rule.is_match(&path))
+}
+
+pub(crate) fn digest_tree(root: &Path, deadline: Instant) -> Vec<String> {
+    let rules = load_gitignore(root);
+    let mut tree = vec![];
+    let mut dirs = vec![String::new()];
+    let cancelled = || Instant::now() >= deadline;
+    while let Some(dir) = dirs.pop() {
+        if cancelled() { break; }
+        let Ok(entries) = list_cancellable(root,&dir,&cancelled) else { continue };
+        for entry in entries {
+            if skipped(&entry.name) || ignored_by_gitignore(&rules,&entry.rel_path) { continue; }
+            if dir.is_empty() && entry.is_dir { dirs.push(entry.rel_path.clone()); }
+            tree.push(format!("{}{}",entry.rel_path,if entry.is_dir { "/" } else { "" }));
+            if tree.len() == 80 { return tree; }
+        }
+    }
+    tree
 }
 
 // list resolves every directory (including an explicit search base) and
@@ -730,22 +755,37 @@ fn check_fetch_route(mode: NetworkMode, url: &reqwest::Url, snapshot: &crate::pr
     Ok(())
 }
 
+fn redirect_target(base:&reqwest::Url, location:&str, hops:usize)->Result<reqwest::Url>{
+    if hops>=3 {return Err(fail("Too many redirects"));}
+    let next=base.join(location).map_err(|_|fail("Invalid redirect URL"))?;
+    if next.scheme()!="https" {return Err(fail("Only HTTPS redirects are allowed"));}
+    Ok(next)
+}
+
 pub async fn web_fetch(url: &str, network: &NetworkConfig) -> Result<String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
+    let mut parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("Only HTTP and HTTPS URLs are allowed")); }
-    check_fetch_route(network.mode, &parsed, &crate::proxy::current())?;
-    let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
-    let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
-    if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &addrs)
-        .timeout(Duration::from_secs(15))
-        .build().map_err(Error::from_reqwest)?;
-    let response = client.get(parsed).send().await.map_err(|e| fail(&e.to_string()))?;
-    if response.status().is_redirection() { return Err(fail("Redirects are not allowed")); }
+    let mut redirects = 0;
+    let response = loop {
+        if !parsed.username().is_empty() || parsed.password().is_some() {return Err(fail("URL credentials are not allowed"));}
+        check_fetch_route(network.mode, &parsed, &crate::proxy::current())?;
+        let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
+        let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
+        if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .timeout(Duration::from_secs(15))
+            .build().map_err(Error::from_reqwest)?;
+        let response = client.get(parsed.clone()).send().await.map_err(|_| fail("Web request failed"))?;
+        if !response.status().is_redirection() {break response;}
+        let location=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok())
+            .ok_or_else(||fail("Missing redirect location"))?;
+        parsed=redirect_target(&parsed,location,redirects)?;
+        redirects+=1;
+    };
     if !response.status().is_success() { return Err(fail(&format!("HTTP {}", response.status()))); }
     if response.content_length().is_some_and(|n| n > 512 * 1024) { return Err(fail("Response body exceeds 512 KiB")); }
     let mut bytes = Vec::new();
@@ -772,6 +812,85 @@ fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
     edit_ex_cancellable(root, rel, edits, &|| false)
 }
 
+fn edit_hint(content: &str, old: &str) -> String {
+    // Match informative lines and tokens, including later lines of the hunk.
+    let mut tokens = HashMap::new();
+    for (i, line) in old.lines().take(64).enumerate() {
+        for word in line.split_whitespace().take(32) {
+            tokens.entry(word).or_insert(i);
+        }
+    }
+    let mut best = (0usize, 0usize);
+    for (i, line) in content.lines().enumerate() {
+        let mut score = 0;
+        let mut offset = 0;
+        for word in line.split_whitespace().take(128) {
+            if let Some(index) = tokens.get(word) {
+                score += word.len();
+                offset = *index;
+            }
+        }
+        score += line.trim().chars().zip(old.trim().chars()).take_while(|(x,y)| x==y).take(80).count();
+        if score > best.0 { best = (score, i.saturating_sub(offset)); }
+    }
+    let start = best.1.saturating_sub(8);
+    let mut hint = format!("Closest line {}:\n", best.1 + 1);
+    for (i, line) in content.lines().enumerate().skip(start).take(best.1 + 9 - start) {
+        hint.push_str(&format!("{}: {}\n", i + 1, line.chars().take(240).collect::<String>()));
+    }
+    hint
+}
+
+fn indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+// Whole lines only. A relaxed edit must still identify exactly one span.
+fn relaxed_edit(content: &str, edit: &EditSpec) -> Result<(std::ops::Range<usize>, String)> {
+    let old = &edit.old_string;
+    if !old.trim().is_empty() {
+        for reindent in [false, true] {
+            let normalize = |text: &str| {
+                let mut out = String::from("\n");
+                for line in text.lines() {
+                    out.push_str(if reindent { line.trim() } else { line.trim_end() });
+                    out.push('\n');
+                }
+                out
+            };
+            let haystack = normalize(content);
+            let needle = normalize(old);
+            let Some(pos) = haystack.find(&needle) else { continue };
+            if haystack[pos+1..].contains(&needle) {
+                return Err(fail(&format!("Multiple matches. Supply more context. {}",edit_hint(content,old))));
+            }
+            let first = haystack[..pos].bytes().filter(|b| *b == b'\n').count();
+            let start: usize = content.split_inclusive('\n').take(first).map(str::len).sum();
+            let len: usize = content[start..].split_inclusive('\n').take(old.lines().count()).map(str::len).sum();
+            let span = &content[start..start+len];
+            let eol = if span.contains("\r\n") { "\r\n" } else { "\n" };
+            if old.ends_with('\n') && !span.ends_with('\n') { continue; }
+            let end = if old.ends_with('\n') { start+len } else { start + span.strip_suffix('\n').unwrap_or(span).trim_end_matches('\r').len() };
+            let base = |text: &str| text.lines().find(|l| !l.trim().is_empty()).map(indent).unwrap_or("").to_owned();
+            let (from,to) = (base(old),base(span));
+            let mut new = String::new();
+            for (i, line) in edit.new_string.lines().enumerate() {
+                if i > 0 { new.push_str(eol); }
+                if reindent && !line.trim().is_empty() {
+                    new.push_str(&to);
+                    new.push_str(line.strip_prefix(&from).unwrap_or(line));
+                } else {
+                    new.push_str(line);
+                }
+                if new.len() > 4*1024*1024 { return Err(fail("Edited file exceeds 4 MiB")); }
+            }
+            if edit.new_string.ends_with('\n') { new.push_str(eol); }
+            return Ok((start..end, new));
+        }
+    }
+    Err(fail(&format!("old_string was not found. {}",edit_hint(content,old))))
+}
+
 pub(crate) fn edit_ex_cancellable(
     root: &Path, rel: &str, edits: &[EditSpec], cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -794,10 +913,16 @@ pub(crate) fn edit_ex_cancellable(
                 content.char_indices().filter(|(i, _)| content[*i..].starts_with(&edit.old_string)).take(2).count()
             };
             if count == 0 {
-                let hint = content.lines().enumerate().find(|(_, line)| line.contains(edit.old_string.split_whitespace().next().unwrap_or(""))).map(|(i, line)| format!(" Closest line {}: {}", i + 1, line.chars().take(160).collect::<String>())).unwrap_or_default();
-                return Err(fail(&format!("old_string was not found.{hint}")));
+                let (span, new) = relaxed_edit(&content, edit)?;
+                if content.len() - span.len() + new.len() > EDIT_LIMIT {
+                    return Err(fail("Edited file exceeds 4 MiB"));
+                }
+                content.replace_range(span, &new);
+                continue;
             }
-            if count > 1 && !edit.replace_all { return Err(fail("Multiple matches. Supply more context or set replace_all")); }
+            if count > 1 && !edit.replace_all {
+                return Err(fail(&format!("Multiple matches. Supply more context or set replace_all. {}", edit_hint(&content,&edit.old_string))));
+            }
             let size = count.checked_mul(edit.old_string.len())
                 .and_then(|removed| content.len().checked_sub(removed))
                 .and_then(|rest| rest.checked_add(count.checked_mul(edit.new_string.len())?));
@@ -823,13 +948,17 @@ pub fn delete_file(root: &Path, rel: &str, cancelled: &dyn Fn() -> bool) -> Resu
 }
 
 pub fn move_file(root: &Path, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    move_between(root, from, root, to, cancelled)
+}
+
+pub(crate) fn move_between(root: &Path, from: &str, dest_root: &Path, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
     check_agent_path(from)?; check_agent_path(to)?;
-    with_two_target_locks(root, from, to, || {
+    with_two_target_locks(root, from, dest_root, to, || {
         check_cancelled(cancelled)?;
         let src = resolve(root, from, false)?;
-        let dst = resolve(root, to, true)?;
+        let dst = resolve(dest_root, to, true)?;
         let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
-        if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
+        if linked(&meta) || !meta.is_file() || dst == dest_root { return Err(fail("Expected regular files")); }
         if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?; }
         check_cancelled(cancelled)?;
         match move_exclusive(&src, &dst) {
@@ -1793,6 +1922,24 @@ mod readonly_tests {
     }
 
     #[test]
+    fn relaxed_edits_keep_indentation_endings_and_reject_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = directory(&tmp.path().to_string_lossy()).unwrap();
+        write(&work,"code.rs","before\r\n    alpha  \r\n    beta\r\nafter\r\n").unwrap();
+        edit(&work,"code.rs","    alpha\n    beta","    one\n    two",false).unwrap();
+        edit(&work,"code.rs","one\ntwo","if ok {\n  work()\n}",false).unwrap();
+        assert_eq!(read(&work,"code.rs").unwrap().content,"before\r\n    if ok {\r\n      work()\r\n    }\r\nafter\r\n");
+        write(&work,"dup"," x \n y\n  x\n  y\n").unwrap();
+        assert!(edit(&work,"dup","x\ny","no",false).unwrap_err().to_string().contains("Multiple"));
+        let lines = (1..=30).map(|n|format!("entry{n}")).collect::<Vec<_>>().join("\n");
+        write(&work,"lines",&lines).unwrap();
+        let err=edit(&work,"lines","entry14 missing","",false).unwrap_err().to_string();
+        assert!(err.contains("6: entry6\n") && err.contains("22: entry22\n") && !err.contains("23: entry23"));
+        let err = read(&work,"missing").unwrap_err().to_string();
+        assert!(err.contains("glob") && err.contains("code.rs"));
+    }
+
+    #[test]
     fn edit_ex_applies_multi_hunks_atomically_and_reports_closest_line() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -1814,6 +1961,12 @@ mod readonly_tests {
 
     #[tokio::test]
     async fn web_fetch_blocks_ssrf_and_exec_streaming_collects_without_panic() {
+        let base=reqwest::Url::parse("https://example.org/a").unwrap();
+        assert!(redirect_target(&base,"/next",2).is_ok());
+        assert!(redirect_target(&base,"/next",3).is_err());
+        assert!(redirect_target(&base,"http://example.org/",0).is_err());
+        let private=redirect_target(&base,"//127.0.0.1/hidden",1).unwrap();
+        assert!(web_fetch(private.as_str(),&NetworkConfig::default()).await.is_err());
         for ip in [
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),

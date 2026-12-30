@@ -279,6 +279,31 @@ export function normalizeQuestionOptions(raw: unknown): { label: string; descrip
 }
 
 /**
+ * Splits a question string into prose + optional fenced code block(s) so
+ * terminal command approval cards render cleanly with a readable monospace block.
+ */
+function parseQuestionBody(raw: string): { kind: 'text' | 'code'; text: string }[] {
+  const parts: { kind: 'text' | 'code'; text: string }[] = [];
+  const fenceRe = /```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = fenceRe.exec(raw)) !== null) {
+    if (m.index > last) {
+      const before = raw.slice(last, m.index).trim();
+      if (before) parts.push({ kind: 'text', text: before });
+    }
+    const code = m[1].replace(/\n$/, '');
+    if (code) parts.push({ kind: 'code', text: code });
+    last = m.index + m[0].length;
+  }
+  if (last < raw.length) {
+    const tail = raw.slice(last).trim();
+    if (tail) parts.push({ kind: 'text', text: tail });
+  }
+  return parts.length > 0 ? parts : [{ kind: 'text', text: raw }];
+}
+
+/**
  * A question the agent stopped to ask. One question is answered with a single
  * click; several are picked first, then sent together. "Other" takes free text.
  */
@@ -348,12 +373,21 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
         const free = picked[q.id] === OTHER || !opts.length;
         const headerText = typeof q.header === 'string' ? q.header.trim() : '';
         const questionText = typeof q.question === 'string' ? q.question : '';
+        const bodyParts = parseQuestionBody(questionText);
         return (
           <div key={q.id} className="ask-q">
-            <p>
-              {headerText && <span className="ask-chip">{headerText}</span>}
-              {questionText}
-            </p>
+            {bodyParts.map((part, pi) =>
+              part.kind === 'code' ? (
+                <pre key={pi} className="ask-code">
+                  <code>{part.text}</code>
+                </pre>
+              ) : (
+                <p key={pi}>
+                  {pi === 0 && headerText && <span className="ask-chip">{headerText}</span>}
+                  {part.text}
+                </p>
+              ),
+            )}
             {!!opts.length && (
               <div className="ask-options" role={qs.length > 1 ? 'radiogroup' : undefined}>
                 {opts.map((o) => {
@@ -700,8 +734,84 @@ const Item = memo(function Item({
       return <QuestionCard item={item} live={live} onAnswer={onAnswer} />;
     case 'steer_message':
       return <SteerBubble item={item} />;
-    case 'web_search':
-      return <Fold icon="search" label={`${t('agent.searched')} · ${item.query}`} foldSignal={foldSignal} />;
+    case 'web_search': {
+      const results = item.results ?? [];
+      if (results.length === 0) {
+        return <Fold icon="search" label={`${t('agent.searched')} · ${item.query}`} foldSignal={foldSignal} />;
+      }
+      return (
+        <Fold
+          icon="globe"
+          label={t('webSearch.results', { query: item.query, n: results.length })}
+          foldSignal={foldSignal}
+        >
+          <ul className="cb-web-results">
+            {results.map((r, idx) => (
+              <li key={idx} className="cb-web-result-row">
+                <button
+                  type="button"
+                  className="cb-web-result-link"
+                  onClick={() => void openUrl(r.url).catch(() => {})}
+                >
+                  <span>{r.title || r.url}</span>
+                  <Icon name="externalLink" className="size-3 shrink-0 opacity-65" />
+                </button>
+                {r.snippet && <p className="cb-web-result-snippet">{r.snippet}</p>}
+              </li>
+            ))}
+          </ul>
+        </Fold>
+      );
+    }
+    case 'subagent': {
+      const roleKey =
+        item.role === 'review'
+          ? 'subagent.review'
+          : item.role === 'plan'
+            ? 'subagent.plan'
+            : 'subagent.explore';
+      const roleLabel = t(roleKey as MessageKey);
+      const running = item.status === 'in_progress';
+      const failed = item.status === 'failed';
+      const label = `${roleLabel} · ${item.task}`;
+      return (
+        <Fold
+          icon="cpu"
+          label={label}
+          running={running}
+          failed={failed}
+          foldSignal={foldSignal}
+        >
+          {item.summary && (
+            <div className="cb-subagent-body">
+              <Markdown text={item.summary} onInspectFile={onOpenFile} />
+            </div>
+          )}
+        </Fold>
+      );
+    }
+    case 'memory_update':
+      return (
+        <div className="cb-memory-pill">
+          <Icon name="brain" className="size-3.5 shrink-0 text-[var(--accent-ink,var(--accent))]" />
+          <b>{t(item.scope === 'project' ? 'memory.updatedProject' : 'memory.updatedGlobal')}</b>
+          {item.summary && <span className="truncate text-ink-3">· {item.summary}</span>}
+        </div>
+      );
+    case 'compaction':
+      return (
+        <Fold
+          icon="compress"
+          label={t('compact.cardLabel', { n: item.compacted_turns })}
+          foldSignal={foldSignal}
+        >
+          {item.summary && (
+            <div className="cb-subagent-body">
+              <Markdown text={item.summary} />
+            </div>
+          )}
+        </Fold>
+      );
     case 'mcp_tool_call':
       return (
         <Fold
@@ -911,6 +1021,16 @@ const TurnView = memo(function TurnView({
             <div className="user-images">
               {turn.images.map((src, i) => (
                 <img key={i} src={src} alt="" />
+              ))}
+            </div>
+          )}
+          {turn.attachments && turn.attachments.length > 0 && (
+            <div className="cb-turn-docs">
+              {turn.attachments.map((doc, i) => (
+                <span key={`${doc.name}-${i}`} className="cb-turn-doc-pill">
+                  <Icon name="fileText" className="size-3 shrink-0" />
+                  <span className="max-w-[180px] truncate">{doc.name}</span>
+                </span>
               ))}
             </div>
           )}

@@ -41,12 +41,12 @@ pub fn initialize_params() -> Value {
 }
 
 /// `thread/start` for a new task, `thread/resume` to continue one.
-pub fn thread_request(thread: Option<&str>, model: &str, cwd: &Path, instructions: &str) -> (&'static str, Value) {
+pub fn thread_request(thread: Option<&str>, model: &str, cwd: &Path, instructions: &str, mode: super::PermissionMode) -> (&'static str, Value) {
     let mut p = json!({
         "model": model,
         "cwd": cwd,
-        "approvalPolicy": "never",
-        "sandbox": "danger-full-access",
+        "approvalPolicy": if mode == super::PermissionMode::Ask { "on-request" } else { "never" },
+        "sandbox": mode.codex_sandbox(),
         "developerInstructions": instructions,
     });
     match thread {
@@ -482,7 +482,7 @@ async fn follow(
     conn.write(&json!({ "method": "initialized" })).await?;
 
     let text = instructions::for_codex(opts, work, prep, session);
-    let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
+    let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text, opts.mode());
     let started = conn.call(method, params, &prep.api_key).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
     if protocol::scrub_with_key(&thread, &prep.api_key) != thread {
@@ -578,7 +578,11 @@ async fn follow(
                 emit_with_key(session, ch, item, &prep.api_key);
                 store::save_if_present(root, session)?;
             } else {
-                // Approvals cannot come up with approvalPolicy "never"; anything else is not ours to answer.
+                // Never grant a request without a supported, exact consent exchange.
+                if matches!(method, "item/commandExecution/requestApproval" | "item/fileChange/requestApproval") {
+                    conn.write(&json!({"id":rpc_id,"result":{"decision":"decline"}})).await?;
+                    continue;
+                }
                 conn.write(&json!({ "id": rpc_id, "error": { "code": -32601, "message": format!("{method} is not supported by Cloudborne") } })).await?;
             }
             continue;
@@ -993,19 +997,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None, gateway_session: None };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false };
+        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None };
         store::save(root.path(), &session).unwrap();
         let opts = |prompt: &str| SendOptions {
             session: id.clone(),
             prompt: prompt.into(),
-            images: vec![],
+            images: vec![], attachments: vec![],
             model: "gpt-5.6-sol".into(),
             effort: "low".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None, clarify: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
-            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
+            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
         };
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
 
@@ -1096,13 +1100,13 @@ mod tests {
         let opts = SendOptions {
             session: id,
             prompt: prompt.into(),
-            images: vec![],
+            images: vec![], attachments: vec![],
             model: env("CLOUDBORNE_TEST_MODEL"),
             effort: "medium".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None, clarify: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
         };
-        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
+        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel::<Answer>();
         let seen = events.clone();
@@ -1141,10 +1145,15 @@ mod tests {
 
     #[test]
     fn requests_have_the_shapes_app_server_expects() {
-        let (m, p) = thread_request(None, "gpt-x", Path::new("/home/u"), "be nice");
+        for (mode, policy) in [(super::super::PermissionMode::Ask, "on-request"), (super::super::PermissionMode::Workspace,"never")] {
+            let (_, p) = thread_request(None, "test", Path::new("."), "", mode);
+            assert_eq!(p["approvalPolicy"], policy);
+            assert_eq!(p["sandbox"], "workspace-write");
+        }
+        let (m, p) = thread_request(None, "gpt-x", Path::new("/home/u"), "be nice", super::super::PermissionMode::Full);
         assert_eq!(m, "thread/start");
         assert_eq!(p, json!({"model": "gpt-x", "cwd": "/home/u", "approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": "be nice"}));
-        let (m, p) = thread_request(Some("th"), "gpt-x", Path::new("/home/u"), "be nice");
+        let (m, p) = thread_request(Some("th"), "gpt-x", Path::new("/home/u"), "be nice", super::super::PermissionMode::Full);
         assert_eq!(m, "thread/resume");
         assert_eq!(p["threadId"], "th");
 

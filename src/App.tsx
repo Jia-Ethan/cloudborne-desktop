@@ -148,7 +148,7 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [about, setAbout] = useState(false);
 
-  const [view, setView] = useState<View>('home');
+  const [view, setView] = useState<View>('task');
   const [agentHubTab, setAgentHubTab] = useState<AgentHubTab>('keys');
   const [walletUsageSection, setWalletUsageSection] = useState<WalletUsageSection>('wallet');
   const [walletInitialTab, setWalletInitialTab] = useState<WalletTab | null>(null);
@@ -336,7 +336,7 @@ export function App() {
   const lotteryStatus = useCallback((s: LotteryStatus) => {
     setLotteryOn(s.enabled);
     setChests(s.enabled ? s.chests : 0);
-    if (!s.enabled) setView((v) => (v === 'lottery' ? 'home' : v));
+    if (!s.enabled) setView((v) => (v === 'lottery' ? 'task' : v));
   }, []);
 
   const checkLottery = useCallback(() => {
@@ -354,7 +354,7 @@ export function App() {
       meFetchGuard.current.invalidate();
       membershipFetchGuard.current.invalidate();
       setUser(u);
-      setView('home');
+      setView('task');
       setWalletUsageSection('wallet');
       setWalletInitialTab(null);
       setAgentHubTab('keys');

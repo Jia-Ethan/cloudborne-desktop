@@ -4,10 +4,16 @@
 
 mod appserver;
 mod builtin;
+mod guardrails;
 mod cli;
 mod protocol;
+mod permissions;
+mod search;
+use permissions::PermissionMode;
 pub mod catalog;
 mod instructions;
+pub mod skills;
+pub mod memory;
 mod runtime;
 pub mod store;
 
@@ -38,6 +44,14 @@ pub struct Attachment {
     pub data: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextAttachment {
+    pub name: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SteerOptions {
     pub session: String,
@@ -45,6 +59,8 @@ pub struct SteerOptions {
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<Attachment>,
+    #[serde(default)]
+    pub attachments: Vec<TextAttachment>,
     #[serde(default)]
     pub interrupt: bool,
 }
@@ -61,6 +77,8 @@ pub struct SendOptions {
     #[serde(default)]
     pub images: Vec<Attachment>,
     #[serde(default)]
+    pub attachments: Vec<TextAttachment>,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub harness: Option<String>,
@@ -74,6 +92,8 @@ pub struct SendOptions {
     pub lang: String,
     #[serde(default)]
     pub clarify: Option<bool>,
+    #[serde(default, alias = "permissionMode")]
+    pub permission_mode: Option<String>,
 }
 
 type RunKey = (store::Owner, String);
@@ -113,6 +133,7 @@ struct RunState {
     turns: HashMap<RunKey, RunningTurn>,
     mutating: HashSet<RunKey>,
     exec_approvals: HashSet<RunKey>,
+    file_edit_approvals: HashSet<RunKey>,
     auto_updating: bool,
 }
 
@@ -190,6 +211,7 @@ impl Runs {
 
     pub fn clear_owner(&self, owner: &store::Owner) {
         let mut state = self.state();
+        state.file_edit_approvals.retain(|(account, _)| account != owner);
         state.exec_approvals.retain(|(account, _)| account != owner);
         // Keep each reservation until its worker exits. Taking the stop sender
         // also prevents a late confirmation from restoring the approval.
@@ -248,6 +270,19 @@ impl Reservation {
 
     fn is_stopped(&self) -> bool {
         self.runs.state().turns.get(&self.key).is_none_or(|turn| turn.stop.is_none())
+    }
+
+    fn edits_allowed(&self) -> bool {
+        self.runs.state().file_edit_approvals.contains(&self.key)
+    }
+
+    fn allow_task_edits(&self) -> bool {
+        let mut state = self.runs.state();
+        if !state.turns.get(&self.key).is_some_and(|t| t.stop.is_some()) {
+            return false;
+        }
+        state.file_edit_approvals.insert(self.key.clone());
+        true
     }
 
     fn exec_allowed(&self) -> bool {
@@ -417,6 +452,95 @@ fn is_retry_notice(msg: &str) -> bool {
     msg.starts_with("Reconnecting...")
 }
 
+pub async fn compact_session(
+    root: &Path,
+    runs: &Runs,
+    owner: &store::Owner,
+    id: &str,
+    prep: &Prepared,
+    model: Option<&str>,
+) -> Result<(String, usize, store::Session)> {
+    let _change = runs.try_begin_workdir_change(owner, id)?;
+    let mut session = store::for_turn(root, id, owner)?.ok_or_else(|| Error::Other(tr("找不到这个任务", "Task not found").into()))?;
+    let compacted_turns = session.turns.len().saturating_sub(2);
+    if compacted_turns == 0 || session.compacted_through_turn.is_some_and(|through| through >= compacted_turns) {
+        return Ok((session.compacted_summary.clone().unwrap_or_default(), 0, session));
+    }
+
+    const SOURCE_LIMIT: usize = 64 * 1024;
+    let start = session.compacted_through_turn.unwrap_or(0).min(compacted_turns);
+    let mut source = String::new();
+    if let Some(prev) = session.compacted_summary.as_deref() {
+        source.push_str("Previous summary:\n");
+        source.push_str(&protocol::scrub(prev));
+        source.push('\n');
+    }
+    for turn in session.turns.iter().take(compacted_turns).skip(start) {
+        if source.len() >= SOURCE_LIMIT { break; }
+        source.push_str("Goal: ");
+        source.push_str(&protocol::scrub(&turn.prompt));
+        source.push('\n');
+        for item in &turn.items {
+            if source.len() >= SOURCE_LIMIT { break; }
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                source.push_str(&protocol::scrub(text));
+                source.push('\n');
+            }
+            if let Some(path) = item.pointer("/changes/0/path").and_then(Value::as_str) {
+                source.push_str("Modified file: ");
+                source.push_str(&protocol::scrub(path));
+                source.push('\n');
+            }
+        }
+    }
+    if source.len() > SOURCE_LIMIT {
+        source.truncate(source.floor_char_boundary(SOURCE_LIMIT));
+    }
+    let fallback = format!(
+        "Goal\n{}\nDecisions\nPreserve the completed work recorded above.\nModified Files\nSee the recorded file changes above.\nCurrent State\nEarlier turns were compacted while the latest two remain visible.\nNext Steps\nContinue from the newest turn and verify any pending work.",
+        source.lines().find(|line| line.starts_with("Goal: ")).unwrap_or("Goal: continue the task").trim_start_matches("Goal: ")
+    );
+    let resolved_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| session.model.as_deref().filter(|m| !m.trim().is_empty()))
+        .unwrap_or_default()
+        .to_owned();
+    let opts = SendOptions {
+        session: id.to_owned(), prompt: format!(
+            "Summarize these earlier coding turns into exactly five concise sections named Goal, Decisions, Modified Files, Current State, Next Steps. Omit secrets.\n{source}"
+        ),
+        images: vec![], attachments: vec![], model: resolved_model,
+        harness: Some("builtin".into()), workdir: session.workdir.clone(), use_worktree: None,
+        effort: "low".into(), lang: "en".into(), clarify: Some(false), permission_mode: Some("workspace".into()),
+    };
+    let summary = if opts.model.is_empty() {
+        fallback
+    } else {
+        let wire = protocol::Wire::for_vendor(&prep.vendor);
+        let channel = Channel::new(|_| Ok(()));
+        let mut activity = protocol::Activity::new(&channel);
+        let history = vec![serde_json::json!({"role":"user","content":opts.prompt})];
+        match wire.stream_scoped(prep, &opts, &history, "Return only the requested five-section summary.", protocol::ToolScope::None, &mut activity, |_, _| {}).await {
+            Ok(reply) if !reply.text.trim().is_empty() => protocol::scrub_with_key(&reply.text, &prep.api_key),
+            _ => fallback,
+        }
+    };
+    let summary = protocol::scrub_with_key(&summary, &prep.api_key);
+    session.compacted_summary = Some(summary.clone());
+    session.compacted_through_turn = Some(compacted_turns);
+    if let Some(last) = session.turns.last_mut() {
+        last.items.push(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "type": "compaction",
+            "compacted_turns": compacted_turns,
+            "summary": summary,
+        }));
+    }
+    store::save_if_present(root, &session)?;
+    Ok((summary, compacted_turns, session))
+}
+
 #[derive(Clone)]
 pub struct Prepared {
     pub network: crate::station::NetworkConfig,
@@ -506,7 +630,9 @@ pub async fn run_turn(registered: Registered, opts: SendOptions, prep: Prepared,
 
 async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
+    opts.attachments = protocol::clean_attachments(&opts.attachments,&prep.api_key)?;
     let turn = store::Turn {
+        attachments: opts.attachments.clone(),
         prompt: protocol::scrub_with_key(&opts.prompt, &prep.api_key),
         model: Some(opts.model.clone()),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
@@ -537,6 +663,9 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         let work = prepare_work(&root, &mut opts, &mut session).await;
         let _ = ch.send(Event::session_at(&root, &session));
         work?;
+        if opts.harness.as_deref().is_some_and(|h|h!="builtin") {
+            opts.prompt = protocol::with_attachments(&opts.prompt,&opts.attachments);
+        }
         match opts.harness.as_deref().unwrap_or("builtin") {
             "builtin" => builtin::drive_at(&root, &opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
             "codex" => {
@@ -714,7 +843,8 @@ async fn drive_exec(
     cmd.arg("exec")
         .arg("--json")
         .arg("--skip-git-repo-check")
-        .arg("--dangerously-bypass-approvals-and-sandbox")
+        .args(["--sandbox", opts.mode().codex_sandbox()])
+        .args(["-c", if opts.mode() == PermissionMode::Ask { "approval_policy=\"on-request\"" } else { "approval_policy=\"never\"" }])
         .arg("--cd")
         .arg(&work)
         .arg("--model")
@@ -854,8 +984,9 @@ fn signal_stop(turn: Option<&mut RunningTurn>) {
     }
 }
 
-pub fn steer(runs: &Runs, owner: store::Owner, options: SteerOptions) -> Result<SteerResult> {
-    if options.prompt.trim().is_empty() && options.images.is_empty() {
+pub fn steer(runs: &Runs, owner: store::Owner, mut options: SteerOptions) -> Result<SteerResult> {
+    options.attachments = protocol::clean_attachments(&options.attachments,"")?;
+    if options.prompt.trim().is_empty() && options.images.is_empty() && options.attachments.is_empty() {
         return Err(Error::Other(tr("请输入消息或添加图片", "Enter a message or attach an image").into()));
     }
     for image in &options.images {
@@ -898,6 +1029,7 @@ async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) ->
         let mut state = runs.state();
         let removed = store::delete(root, &id, &owner)?;
         let key = (owner, id);
+        state.file_edit_approvals.remove(&key);
         state.exec_approvals.remove(&key);
         let worker = state.turns.get_mut(&key).filter(|turn| turn.deleted.is_none()).map(|turn| {
             let (tx, rx) = oneshot::channel();
@@ -1171,8 +1303,10 @@ mod tests {
         let mut unaffected = [start(&other, "active"), start(&elsewhere, "active")];
         assert!(start(&owner, "finished").reservation.allow_task_exec());
         assert!(active.reservation.allow_task_exec());
+        assert!(active.reservation.allow_task_edits());
         for turn in &unaffected {
             assert!(turn.reservation.allow_task_exec());
+            assert!(turn.reservation.allow_task_edits());
         }
 
         let clear = |account_id| runs.clear_owner(&store::Owner { account_id, ..owner.clone() });
@@ -1180,12 +1314,15 @@ mod tests {
         for turn in [&mut active, &mut pending] {
             assert!(turn.stop.try_recv().is_ok());
             assert!(!turn.reservation.exec_allowed());
+            assert!(!turn.reservation.edits_allowed());
             assert!(!turn.reservation.allow_task_exec());
+            assert!(!turn.reservation.allow_task_edits());
         }
         assert!(answer(&runs, owner.clone(), "pending".into(), "late".into(), BTreeMap::new()).await.is_err());
         for turn in &mut unaffected {
             assert!(matches!(turn.stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
             assert!(turn.reservation.exec_allowed());
+            assert!(turn.reservation.edits_allowed());
         }
         drop((active, pending));
         sign_in(&station, 3).await;
@@ -1195,6 +1332,7 @@ mod tests {
         assert_eq!(station.remove(4, clear).await.unwrap(), Some(3));
         assert!(unaffected[0].stop.try_recv().is_ok());
         assert!(!unaffected[0].reservation.exec_allowed());
+        assert!(!unaffected[0].reservation.edits_allowed());
         assert!(unaffected[1].reservation.exec_allowed());
         assert_eq!(seen.await.unwrap().len(), 2);
     }
@@ -1431,5 +1569,36 @@ mod tests {
     fn titles_are_first_line_and_short() {
         assert_eq!(title_of("  fix it\nmore"), "fix it");
         assert_eq!(title_of(&"字".repeat(50)).chars().count(), 41);
+    }
+
+    #[tokio::test]
+    async fn compact_session_checks_owner_busy_state_and_redacts_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = store::Owner { account_id: 7, origin: "https://relay.example".into() };
+        let other = store::Owner { account_id: 8, ..owner.clone() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let turn = |prompt: &str| store::Turn {
+            prompt: prompt.into(), images: vec![], attachments: vec![], model: None,
+            workspace_changed: Some(false),
+            items: vec![serde_json::json!({"type":"agent_message","text":"changed sk-secret"})],
+            status: "done".into(), failure: None, usage: None,
+        };
+        let mut session = store::begin_turn(root.path(), &id, "compact".into(), &owner, turn("first")).unwrap();
+        session.turns.push(turn("second"));
+        session.turns.push(turn("current"));
+        store::save_if_present(root.path(), &session).unwrap();
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-secret".into(), owner: owner.clone(), agent_pat: None, gateway_session: None };
+        let runs = Runs::default();
+        assert!(compact_session(root.path(), &runs, &other, &id, &prep, None).await.is_err());
+        let active = reserve(Arc::new(runs), &owner, &id).unwrap();
+        assert!(compact_session(root.path(), active.reservation.runs.as_ref(), &owner, &id, &prep, None).await.is_err());
+        drop(active);
+        let runs = Runs::default();
+        let (summary, count, compacted) = compact_session(root.path(), &runs, &owner, &id, &prep, None).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(summary.contains("Goal") && summary.contains("Next Steps"));
+        assert!(!summary.contains("sk-secret") && !summary.contains("sk-["));
+        assert_eq!(compacted.turns.len(), 3);
+        assert_eq!(compacted.compacted_through_turn, Some(1));
     }
 }
