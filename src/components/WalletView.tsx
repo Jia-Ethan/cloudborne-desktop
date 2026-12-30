@@ -5,6 +5,8 @@ import {
   errorCode,
   errorText,
   type CreateOrderResult,
+  type GiftCard,
+  type GiftCardTheme,
   type PaymentCheckoutInfo,
   type PaymentOrder,
   type PublicSettings,
@@ -32,8 +34,17 @@ import {
   isPaymentOrderExpired,
   shouldRefreshOrdersAfterResumeError,
 } from '../paymentAccess';
+import {
+  GIFT_CARD_GREETING_PRESETS,
+  PURCHASABLE_GIFT_CARD_THEMES,
+  buildGiftCardShareUrl,
+  exportGiftCardPosterPng,
+  getGiftCardThemeSpec,
+} from '../utils/giftCards';
 import { CreditReserveCard, shouldShowCreditReserve } from './CreditReserveCard';
 import { Dialog } from './Dialog';
+import { GiftCardShareModal } from './GiftCardShareModal';
+import { GiftCardVisual } from './GiftCardVisual';
 import { Icon } from './Icon';
 import { RedeemView } from './RedeemView';
 import { when } from './WinnerSheet';
@@ -41,6 +52,7 @@ import { when } from './WinnerSheet';
 export type WalletTab = 'recharge' | 'redeem' | 'orders';
 
 const PRESET_AMOUNTS = [100, 500, 1000, 2000, 5000, 10000];
+const GIFT_PRESET_AMOUNTS = [20, 50, 100, 200, 500, 1000];
 const PREFERRED_DEFAULT_AMOUNT = 500;
 const ORDERS_PAGE_SIZE = 15;
 const REFUND_SCAN_PAGE_SIZE = 100;
@@ -97,6 +109,7 @@ export function WalletView({
 
   const tabTouchedRef = useRef(Boolean(initialTab));
   const [resumedOrder, setResumedOrder] = useState<CreateOrderResult | null>(null);
+  const [rechargeInitialMode, setRechargeInitialMode] = useState<'balance' | 'gift_card'>('balance');
   const [tab, setTab] = useState<WalletTab>(() => {
     if (initialTab && (initialTab !== 'orders' || canViewOrders)) return initialTab;
     return canOnlineRecharge ? 'recharge' : 'redeem';
@@ -178,11 +191,14 @@ export function WalletView({
             orderTracker={orderTracker}
             resumedOrder={resumedOrder}
             onResumedOrderConsumed={clearResumedOrder}
+            initialMode={rechargeInitialMode}
+            onModeSync={setRechargeInitialMode}
             isZh={isZh}
             onSwitchToGlobal={onSwitchToGlobal}
             onOpenMembership={onOpenMembership}
             onPaid={onBalanceChanged}
             onViewOrders={() => selectTab('orders')}
+            onViewGiftWallet={() => selectTab('redeem')}
             onToast={onToast}
           />
         )}
@@ -192,6 +208,14 @@ export function WalletView({
             balance={user.balance}
             embedded
             hideTransfer={isCnMirror || isPartnerManaged}
+            onBuyGiftCard={
+              canOnlineRecharge
+                ? () => {
+                    setRechargeInitialMode('gift_card');
+                    selectTab('recharge');
+                  }
+                : undefined
+            }
             onRedeemed={() => void onBalanceChanged()}
             onToast={onToast}
           />
@@ -222,11 +246,14 @@ function RechargePane({
   orderTracker,
   resumedOrder,
   onResumedOrderConsumed,
+  initialMode,
+  onModeSync,
   isZh,
   onSwitchToGlobal,
   onOpenMembership,
   onPaid,
   onViewOrders,
+  onViewGiftWallet,
   onToast,
 }: {
   user: User;
@@ -239,25 +266,67 @@ function RechargePane({
   orderTracker: PaymentOrderTracker;
   resumedOrder: CreateOrderResult | null;
   onResumedOrderConsumed: () => void;
+  initialMode: 'balance' | 'gift_card';
+  onModeSync: (mode: 'balance' | 'gift_card') => void;
   isZh: boolean;
   onSwitchToGlobal?: () => void;
   onOpenMembership: () => void;
   onPaid: () => Promise<void> | void;
   onViewOrders: () => void;
+  onViewGiftWallet: () => void;
   onToast: (msg: string) => void;
 }) {
   const { t } = useI18n();
+  const [orderMode, setOrderMode] = useState<'balance' | 'gift_card'>(initialMode);
+  const [giftTheme, setGiftTheme] = useState<GiftCardTheme>('cinnabar');
+  const [giftGreeting, setGiftGreeting] = useState('');
+  const [giftSenderName, setGiftSenderName] = useState(() => user.username || '');
+  const [relayOrigin, setRelayOrigin] = useState('');
+  const [exportingPoster, setExportingPoster] = useState(false);
+
   const [checkout, setCheckout] = useState<PaymentCheckoutInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [amountInput, setAmountInput] = useState(String(PREFERRED_DEFAULT_AMOUNT));
+  const [amountInput, setAmountInput] = useState(() => (initialMode === 'gift_card' ? '100' : String(PREFERRED_DEFAULT_AMOUNT)));
   const [selectedMethod, setSelectedMethod] = useState('alipay');
   const [submitting, setSubmitting] = useState(false);
 
   // Active pending order flow with generation & in-flight guards (prevents stale responses clobbering newer orders)
   const [pendingOrder, setPendingOrder] = useState<CreateOrderResult | null>(() => resumedOrder);
   const [pendingStatus, setPendingStatus] = useState<string>('PENDING');
-  const [orderDone, setOrderDone] = useState<{ amount: number; credited: number } | null>(null);
+  const [orderDone, setOrderDone] = useState<{ amount: number; credited: number; orderType: string; giftCard?: GiftCard | null } | null>(null);
+
+  useEffect(() => {
+    setOrderMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .relayOrigin()
+      .then((o) => {
+        if (alive && o) setRelayOrigin(o);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  function switchOrderMode(next: 'balance' | 'gift_card') {
+    setOrderMode(next);
+    onModeSync(next);
+    setError('');
+    const current = Number(amountInput);
+    const list = next === 'gift_card' ? GIFT_PRESET_AMOUNTS : PRESET_AMOUNTS;
+    if (!Number.isFinite(current) || current <= 0) {
+      setAmountInput(String(next === 'gift_card' ? 100 : PREFERRED_DEFAULT_AMOUNT));
+    } else if (next === 'gift_card' && current === PREFERRED_DEFAULT_AMOUNT) {
+      setAmountInput('100');
+    } else if (next === 'balance' && !list.includes(current) && current === 100) {
+      setAmountInput(String(PREFERRED_DEFAULT_AMOUNT));
+    }
+  }
   const [verifying, setVerifying] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -428,10 +497,11 @@ function RechargePane({
           if (!mountedRef.current || orderGenRef.current !== doneGen) return;
           const finalPay = order.pay_amount > 0 ? order.pay_amount : targetOrder.pay_amount;
           const finalCredit = order.amount > 0 ? order.amount : targetOrder.amount;
-          setOrderDone({ amount: finalPay, credited: finalCredit });
+          const finalType = order.order_type || targetOrder.order_type || 'balance';
+          setOrderDone({ amount: finalPay, credited: finalCredit, orderType: finalType, giftCard: order.gift_card ?? null });
           setPendingOrder(null);
           setPendingStatus('PENDING');
-          onToast(t('pay.completedTitle'));
+          onToast(finalType === 'gift_card' ? (isZh ? '礼品卡已签发' : 'Gift card minted') : t('pay.completedTitle'));
         } else if (order.status === 'PAID' || order.status === 'RECHARGING') {
           orderTracker.markSettled(targetOrder.order_id);
           if (!mountedRef.current || orderGenRef.current !== myGen) return;
@@ -482,12 +552,18 @@ function RechargePane({
     try {
       // Rust fills `return_url` from the active station's origin synchronously, avoiding
       // any pre-request async window across tab switches or unmounts.
-      const result = await api.paymentCreateOrder({
+      const payload: Record<string, unknown> = {
         amount: parsedAmount,
         payment_type: selectedMethod,
-        order_type: 'balance',
+        order_type: orderMode,
         is_mobile: false,
-      });
+      };
+      if (orderMode === 'gift_card') {
+        payload.gift_theme = giftTheme;
+        if (giftGreeting.trim()) payload.gift_greeting = giftGreeting.trim();
+        if (giftSenderName.trim()) payload.gift_sender_name = giftSenderName.trim();
+      }
+      const result = await api.paymentCreateOrder(payload);
       if (!mountedRef.current || orderGenRef.current !== submitGen) return;
       orderGenRef.current += 1;
       setPendingOrder(result);
@@ -528,13 +604,16 @@ function RechargePane({
         if (!mountedRef.current || orderGenRef.current !== myGen) return;
         if (outcome === 'completed') {
           orderGenRef.current += 1;
+          const finalType = verified?.order_type || targetOrder.order_type || 'balance';
           setOrderDone({
             amount: verified && verified.pay_amount > 0 ? verified.pay_amount : targetOrder.pay_amount,
             credited: verified && verified.amount > 0 ? verified.amount : targetOrder.amount,
+            orderType: finalType,
+            giftCard: verified?.gift_card ?? null,
           });
           setPendingOrder(null);
           setPendingStatus('PENDING');
-          onToast(t('pay.completedTitle'));
+          onToast(finalType === 'gift_card' ? (isZh ? '礼品卡已签发' : 'Gift card minted') : t('pay.completedTitle'));
           return;
         }
         if (outcome === 'failed') {
@@ -579,6 +658,87 @@ function RechargePane({
   }
 
   if (orderDone) {
+    const gc = orderDone.giftCard;
+    if (orderDone.orderType === 'gift_card' && gc) {
+      const doneShareUrl = buildGiftCardShareUrl(gc.share_token, relayOrigin);
+      const spec = getGiftCardThemeSpec(gc.theme);
+      return (
+        <section className="card settings-section rise items-center py-7" style={{ '--i': 1 } as CSSProperties}>
+          <div className="flex size-11 items-center justify-center rounded-full bg-ok/15 text-ok">
+            <Icon name="gift" className="size-5" />
+          </div>
+          <h2 className="text-[18px] font-bold">{isZh ? '栖云礼笺已签发' : 'Gift Card Minted'}</h2>
+          <p className="text-[13px] text-ink-2 text-center">
+            {isZh
+              ? '本单累计充值金额已计入你的会员进度。轻点礼卡可翻转查看卡密，或一键分享给好友拆封。'
+              : 'Qualified recharge has been credited to your membership. Flip the card to view its code or share the unboxing link.'}
+          </p>
+          <div
+            className={`w-full max-w-[400px] rounded-2xl p-4 ${
+              spec.isDarkStage ? 'bg-[#121216]' : 'bg-[#F4F0E8] dark:bg-black/30'
+            }`}
+          >
+            <GiftCardVisual
+              theme={gc.theme}
+              value={gc.value}
+              greeting={gc.greeting}
+              senderName={gc.sender_name}
+              code={gc.code}
+              source={gc.source}
+              expiresAt={gc.expires_at}
+              size="md"
+              flippable
+            />
+          </div>
+          <div className="mt-1 flex flex-wrap justify-center gap-2">
+            {doneShareUrl && (
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(doneShareUrl).catch(() => {});
+                  onToast(isZh ? '礼笺专属链接已复制' : 'Gift link copied');
+                }}
+              >
+                <Icon name="externalLink" className="size-4" />
+                {isZh ? '复制礼笺链接' : 'Copy Gift Link'}
+              </button>
+            )}
+            <button
+              className="btn btn-quiet"
+              disabled={exportingPoster}
+              onClick={async () => {
+                setExportingPoster(true);
+                try {
+                  const blob = await exportGiftCardPosterPng(gc, { isZh, shareUrl: doneShareUrl });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `cloudborne-gift-${gc.code || gc.id}.png`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  URL.revokeObjectURL(url);
+                  onToast(isZh ? '高清礼卡海报已保存' : 'Gift poster saved');
+                } catch {
+                  onToast(isZh ? '导出海报失败' : 'Export failed');
+                } finally {
+                  setExportingPoster(false);
+                }
+              }}
+            >
+              <Icon name="download" className="size-4" />
+              {exportingPoster ? t('common.wait') : isZh ? '保存高清礼图' : 'Save Poster PNG'}
+            </button>
+            <button className="btn btn-quiet" onClick={onViewGiftWallet}>
+              {isZh ? '前往我的礼卡夹' : 'My Gift Cards'}
+            </button>
+            <button className="btn btn-quiet" onClick={() => setOrderDone(null)}>
+              {isZh ? '再买一张' : 'Buy Another'}
+            </button>
+          </div>
+        </section>
+      );
+    }
     return (
       <section className="card settings-section rise text-center items-center py-8" style={{ '--i': 1 } as CSSProperties}>
         <div className="flex size-12 items-center justify-center rounded-full bg-ok/15 text-ok">
@@ -728,13 +888,129 @@ function RechargePane({
     );
   }
 
+  const activePresets = orderMode === 'gift_card' ? GIFT_PRESET_AMOUNTS : PRESET_AMOUNTS;
+
   return (
     <div className="pay-layout rise" style={{ '--i': 1 } as CSSProperties}>
       <div className="card settings-section">
+        {/* Mode Switcher: Balance Top-Up vs Buy Gift Card */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-line">
+          <div className="seg seg-sm" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={orderMode === 'balance'}
+              className={orderMode === 'balance' ? 'on' : ''}
+              onClick={() => switchOrderMode('balance')}
+            >
+              {isZh ? '余额充值' : 'Balance Top-Up'}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={orderMode === 'gift_card'}
+              className={orderMode === 'gift_card' ? 'on' : ''}
+              onClick={() => switchOrderMode('gift_card')}
+            >
+              <Icon name="gift" className="mr-1 inline size-3.5" />
+              {isZh ? '购买礼品卡' : 'Buy Gift Card'}
+            </button>
+          </div>
+          {orderMode === 'gift_card' && (
+            <span className="text-[11.5px] text-ink-3">
+              {isZh ? '栖云礼笺 · 累充计入购买人' : 'Song craft · Counts toward buyer tier'}
+            </span>
+          )}
+        </div>
+
+        {/* Gift Card Theme & Greeting Customization */}
+        {orderMode === 'gift_card' && (
+          <div className="space-y-3 border-b border-line pb-4">
+            <div>
+              <h2 className="mb-2 text-[13.5px] font-semibold text-ink-2">
+                {isZh ? '选择礼卡卡面（宋器五大雅色）' : 'Choose Card Face'}
+              </h2>
+              <div className="grid grid-cols-5 gap-2">
+                {PURCHASABLE_GIFT_CARD_THEMES.map((th) => {
+                  const on = giftTheme === th.id;
+                  return (
+                    <button
+                      key={th.id}
+                      type="button"
+                      onClick={() => setGiftTheme(th.id)}
+                      className={`flex flex-col items-center gap-1.5 rounded-xl border p-2 text-center transition-all ${
+                        on ? 'border-accent bg-accent/10 shadow-sm' : 'border-line hover:border-ink-3'
+                      }`}
+                    >
+                      <span
+                        className="h-6 w-full rounded-md border"
+                        style={{
+                          background: th.swatchGradient,
+                          borderColor: th.swatchBorder || 'rgba(0,0,0,0.14)',
+                        }}
+                      />
+                      <span className="text-[11px] font-semibold leading-tight truncate w-full">
+                        {isZh ? th.nameZh.split('·')[0].trim() : th.nameEn.split(' ')[0]}
+                      </span>
+                      <span className="text-[10px] text-ink-3 truncate w-full">
+                        {isZh ? th.occasionZh : th.occasionEn}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <label className="form-row sm:col-span-2">
+                <span>{isZh ? '写一句赠礼寄语（可选，付后亦可修改）' : 'Personal Greeting (optional)'}</span>
+                <input
+                  className="field"
+                  maxLength={120}
+                  value={giftGreeting}
+                  placeholder={
+                    isZh
+                      ? getGiftCardThemeSpec(giftTheme).defaultWishZh
+                      : getGiftCardThemeSpec(giftTheme).defaultWishEn
+                  }
+                  onChange={(e) => setGiftGreeting(e.target.value)}
+                />
+              </label>
+              <div className="flex flex-wrap gap-1.5 sm:col-span-2">
+                {GIFT_CARD_GREETING_PRESETS.map((preset) => (
+                  <button
+                    key={preset.labelEn}
+                    type="button"
+                    className="rounded-full bg-quiet px-2.5 py-0.5 text-[11px] text-ink-2 hover:text-ink"
+                    onClick={() => {
+                      setGiftGreeting(isZh ? preset.textZh : preset.textEn);
+                      setGiftTheme(preset.recommendedTheme);
+                    }}
+                  >
+                    {isZh ? preset.labelZh : preset.labelEn}
+                  </button>
+                ))}
+              </div>
+              <label className="form-row sm:col-span-2">
+                <span>{isZh ? '署名人（展示在礼笺落款）' : 'From (shown on gift card)'}</span>
+                <input
+                  className="field"
+                  maxLength={40}
+                  value={giftSenderName}
+                  placeholder={user.username || (isZh ? '你的昵称' : 'Your name')}
+                  onChange={(e) => setGiftSenderName(e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
         <div className="space-y-3">
-          <h2 className="text-[14px] font-semibold text-ink-2">{t('pay.selectAmount')}</h2>
+          <h2 className="text-[14px] font-semibold text-ink-2">
+            {orderMode === 'gift_card' ? (isZh ? '选择礼品卡面值' : 'Select Gift Card Value') : t('pay.selectAmount')}
+          </h2>
           <div className="pay-presets">
-            {PRESET_AMOUNTS.map((amt) => {
+            {activePresets.map((amt) => {
               const disabled = (minAmount > 0 && amt < minAmount) || (maxAmount > 0 && amt > maxAmount);
               const active = parsedAmount === amt;
               return (
@@ -793,9 +1069,26 @@ function RechargePane({
 
       <aside className="card pay-summary">
         <div className="flex items-center justify-between text-xs text-ink-3">
-          <span>{t('pay.summary')}</span>
+          <span>{orderMode === 'gift_card' ? (isZh ? '实时礼笺预览' : 'Live Gift Card Preview') : t('pay.summary')}</span>
           <span className="truncate font-medium text-ink-2">{user.username || user.email}</span>
         </div>
+
+        {orderMode === 'gift_card' && (
+          <div
+            className={`rounded-2xl p-3 ${
+              getGiftCardThemeSpec(giftTheme).isDarkStage ? 'bg-[#121216]' : 'bg-[#F4F0E8] dark:bg-black/30'
+            }`}
+          >
+            <GiftCardVisual
+              theme={giftTheme}
+              value={creditedUsd > 0 ? creditedUsd : 100}
+              greeting={giftGreeting}
+              senderName={giftSenderName}
+              source="purchase"
+              size="sm"
+            />
+          </div>
+        )}
 
         {tierPreview && (
           <div
@@ -845,13 +1138,22 @@ function RechargePane({
 
         <dl className="grid gap-2 border-y border-line py-3 text-[13px] tabular-nums">
           <div className="flex justify-between">
-            <dt className="text-ink-3">{t('pay.creditAmount')}</dt>
+            <dt className="text-ink-3">
+              {orderMode === 'gift_card' ? (isZh ? '礼品卡面值' : 'Gift Card Value') : t('pay.creditAmount')}
+            </dt>
             <dd className="font-semibold text-ok">{parsedAmount > 0 ? dollars(creditedUsd) : '—'}</dd>
           </div>
-          <div className="flex justify-between">
-            <dt className="text-ink-3">{t('pay.projectedBalance')}</dt>
-            <dd>{parsedAmount > 0 ? dollars(projectedBalance) : '—'}</dd>
-          </div>
+          {orderMode === 'balance' ? (
+            <div className="flex justify-between">
+              <dt className="text-ink-3">{t('pay.projectedBalance')}</dt>
+              <dd>{parsedAmount > 0 ? dollars(projectedBalance) : '—'}</dd>
+            </div>
+          ) : (
+            <div className="flex justify-between">
+              <dt className="text-ink-3">{isZh ? '有效期' : 'Expiry'}</dt>
+              <dd>{isZh ? '永不过期 · 支持转赠' : 'No expiry · Transferable'}</dd>
+            </div>
+          )}
           <div className="flex justify-between">
             <dt className="text-ink-3">{t('pay.fee')}</dt>
             <dd className={feeRate <= 0 ? 'text-ok' : ''}>{feeRate > 0 ? (parsedAmount > 0 ? cny(feeAmount) : '—') : t('pay.feeFree')}</dd>
@@ -863,7 +1165,13 @@ function RechargePane({
         </dl>
 
         <button type="button" className="pay-submit-btn w-full tabular-nums" disabled={!canSubmit} onClick={submitOrder}>
-          {submitting ? t('common.wait') : t('pay.submit', { amount: parsedAmount > 0 ? cny(totalPay) : '' })}
+          {submitting
+            ? t('common.wait')
+            : orderMode === 'gift_card'
+              ? isZh
+                ? `支付 ${parsedAmount > 0 ? cny(totalPay) : ''} 签发礼笺`
+                : `Pay ${parsedAmount > 0 ? cny(totalPay) : ''} for Gift Card`
+              : t('pay.submit', { amount: parsedAmount > 0 ? cny(totalPay) : '' })}
         </button>
 
         {checkout.refund_fee_rate && checkout.refund_fee_rate > 0 ? (
@@ -900,6 +1208,9 @@ function OrdersPane({
   const [refundTarget, setRefundTarget] = useState<PaymentOrder | null>(null);
   const [refundReason, setRefundReason] = useState('');
   const [refundBusy, setRefundBusy] = useState(false);
+  const [selectedGiftCard, setSelectedGiftCard] = useState<GiftCard | null>(null);
+  const { lang } = useI18n();
+  const isZh = lang.startsWith('zh');
   const listGenRef = useRef(0);
   const filterRef = useRef(filter);
   const pageTrackerRef = useRef(new OrderPageTracker());
@@ -1191,6 +1502,11 @@ function OrdersPane({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <b className="font-mono text-[12.5px]">{o.out_trade_no || '—'}</b>
+                    {o.order_type === 'gift_card' && (
+                      <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-accent">
+                        {isZh ? '礼品卡' : 'Gift Card'}
+                      </span>
+                    )}
                     <span className="rounded bg-quiet px-1.5 py-0.5 text-[11px] font-medium text-ink-2">{statusText(o.status)}</span>
                   </div>
                   <span className="text-xs text-ink-3">
@@ -1202,6 +1518,15 @@ function OrdersPane({
                     <b>{cny(o.pay_amount)}</b>
                     <span className="text-[11px] text-ink-3">{dollars(o.amount)}</span>
                   </div>
+                  {o.status === 'COMPLETED' && o.gift_card && (
+                    <button
+                      className="btn btn-primary h-7 px-2.5 text-xs"
+                      onClick={() => setSelectedGiftCard(o.gift_card!)}
+                    >
+                      <Icon name="gift" className="size-3.5" />
+                      {isZh ? '查看礼卡' : 'View Card'}
+                    </button>
+                  )}
                   {(o.status === 'PENDING' || o.status === 'PAID' || o.status === 'RECHARGING') && (
                     <>
                       {!settled && canResumePaymentOrder(o, nowMs, canOnlineRecharge) && (
@@ -1297,6 +1622,22 @@ function OrdersPane({
             </label>
           </div>
         </Dialog>
+      )}
+      {selectedGiftCard && (
+        <GiftCardShareModal
+          card={selectedGiftCard}
+          owned
+          onClose={() => setSelectedGiftCard(null)}
+          onUpdated={(updated) => {
+            setSelectedGiftCard(updated);
+            reloadCurrent();
+          }}
+          onClaimed={() => {
+            void onBalanceChanged();
+            reloadCurrent();
+          }}
+          onToast={onToast}
+        />
       )}
     </section>
   );

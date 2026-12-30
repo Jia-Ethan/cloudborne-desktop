@@ -94,9 +94,10 @@ describe('paymentAccess (Global & CN direct payment parity with Relay .206)', ()
 describe('payment order resume, launch & cancel helpers', () => {
   const now = Date.parse('2026-12-15T12:00:00Z');
 
-  it('allows resuming only non-expired PENDING balance orders with can_resume=true when top-up is enabled', () => {
+  it('allows resuming only non-expired PENDING balance or gift_card orders with can_resume=true when top-up is enabled', () => {
     const resumable = { status: 'PENDING', can_resume: true, expires_at: '2026-12-15T12:15:00Z', order_type: 'balance' };
     expect(canResumePaymentOrder(resumable, now, true)).toBe(true);
+    expect(canResumePaymentOrder({ ...resumable, order_type: 'gift_card' }, now, true)).toBe(true);
     expect(canResumePaymentOrder({ ...resumable, order_type: '' }, now, true)).toBe(true);
     expect(canResumePaymentOrder({ ...resumable, order_type: 'subscription' }, now, true)).toBe(false);
     expect(canResumePaymentOrder(resumable, now, false)).toBe(false);

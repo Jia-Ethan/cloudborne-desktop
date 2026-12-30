@@ -149,6 +149,8 @@ function Details({ draw }: { draw: Draw }) {
   if (cap !== null) rows.push([t('admin.lottery.cap'), cap > 0 ? dollars(cap) : t('admin.lottery.noCap')]);
   const hours = num('hours');
   if (hours !== null) rows.push([t('admin.lottery.hours'), t('lottery.hours', { n: hours })]);
+  if (typeof d.gift_card_code === 'string' && d.gift_card_code) rows.push([t('lottery.giftCardLabel'), d.gift_card_code]);
+  if (typeof d.gift_theme === 'string' && d.gift_theme) rows.push([t('admin.lottery.giftTheme'), d.gift_theme]);
   if (typeof d.expires_at === 'string') rows.push([t('admin.win.expires'), when(d.expires_at)]);
   rows.push([t('admin.lottery.value'), dollars(draw.value)]);
   return (

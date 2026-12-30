@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { api, errorText, type ChestSource, type LotteryStatus, type Perk } from '../api';
+import { api, errorText, type ChestSource, type GiftCard, type LotteryStatus, type Perk } from '../api';
 import { useI18n, type T } from '../i18n';
 import {
   RARITIES,
@@ -17,8 +17,10 @@ import {
 import { lotterySfx, setLotterySoundOn, useLotterySoundOn, warmLotterySound } from '../lottery/lotterySound';
 import { getGlitterDataUrl } from '../lottery/tearGeometry';
 import { LatestSeqGuard } from '../paymentAccess';
+import { giftCardFromDraw } from '../utils/giftCards';
 import { Dialog } from './Dialog';
 import { FoilPack, type FoilPackHandle, type PackHandoff, type PackIdleState, type PackOpenResult } from './FoilPack';
+import { GiftCardShareModal } from './GiftCardShareModal';
 import { Icon } from './Icon';
 import { PackPortal } from './PackPortal';
 import { GuaranteeTag, PrizeText } from './Prize';
@@ -57,7 +59,19 @@ export function LotteryView({
   const [buying, setBuying] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [poolOpen, setPoolOpen] = useState(false);
+  const [activeGiftCard, setActiveGiftCard] = useState<GiftCard | null>(null);
+  const [notice, setNotice] = useState('');
   const [boundaryRetry, setBoundaryRetry] = useState(0);
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const id = setTimeout(() => setNotice(''), 3500);
+    return () => clearTimeout(id);
+  }, [notice]);
   const packRef = useRef<FoilPackHandle>(null);
   const alive = useRef(true);
   const fallbackGuardRef = useRef(new LatestSeqGuard());
@@ -263,6 +277,12 @@ export function LotteryView({
     <div className="main-scroll">
       <div className={`main-column ${portalOpen ? 'pk-behind-portal' : ''}`}>
         {error && <div className="usage-error rise">{error}</div>}
+        {notice && (
+          <div className="card rise mb-2 flex items-center gap-2 border-ok/30 bg-ok/10 px-3.5 py-2 text-[13px] font-medium text-ok">
+            <Icon name="check" className="size-4" />
+            <span>{notice}</span>
+          </div>
+        )}
 
         {/* Minimalist Single-Screen 3D Foil Pack Stage */}
         <section className={`pk-stage cb-pk-minimal rise state-${packState}`} style={{ '--i': 0 } as CSSProperties}>
@@ -395,19 +415,32 @@ export function LotteryView({
               <h2>{t('lottery.today')}</h2>
             </div>
             <div className="lot-results">
-              {[...s.today].reverse().map((d) => (
-                <div key={d.id} className={`lot-result r-${d.rarity}`}>
-                  <i />
-                  <span className="truncate">
-                    {d.name} <GuaranteeTag draw={d} />
-                  </span>
-                  <SourceTag source={d.source} pool={d.pool} />
-                  <b>
-                    <PrizeText draw={d} />
-                  </b>
-                  <time>{new Date(d.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
-                </div>
-              ))}
+              {[...s.today].reverse().map((d) => {
+                const gc = giftCardFromDraw(d);
+                return (
+                  <div key={d.id} className={`lot-result r-${d.rarity}`}>
+                    <i />
+                    <span className="truncate">
+                      {d.name} <GuaranteeTag draw={d} />
+                    </span>
+                    <SourceTag source={d.source} pool={d.pool} />
+                    <b className="inline-flex items-center gap-2">
+                      <PrizeText draw={d} />
+                      {gc && (
+                        <button
+                          type="button"
+                          className="btn btn-quiet h-6 px-2 text-[11px]"
+                          onClick={() => setActiveGiftCard(gc)}
+                        >
+                          <Icon name="gift" className="size-3" />
+                          {t('lottery.giftCardManage')}
+                        </button>
+                      )}
+                    </b>
+                    <time>{new Date(d.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}
@@ -450,7 +483,22 @@ export function LotteryView({
           onResultAccepted={handleResultAccepted}
           onRefresh={handlePortalRefresh}
           onBalance={onBalance}
+          onOpenGiftCard={(card) => setActiveGiftCard(card)}
           onClose={() => setPortalHandoff(null)}
+        />
+      )}
+
+      {activeGiftCard && (
+        <GiftCardShareModal
+          card={activeGiftCard}
+          owned
+          onClose={() => setActiveGiftCard(null)}
+          onUpdated={(updated) => setActiveGiftCard(updated)}
+          onClaimed={() => {
+            onBalance();
+            void load({ keepError: true });
+          }}
+          onToast={showNotice}
         />
       )}
     </div>

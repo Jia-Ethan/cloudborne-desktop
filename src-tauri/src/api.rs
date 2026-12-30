@@ -375,24 +375,26 @@ fn friendly(env: &Envelope) -> String {
         Some("INVALID_CREDENTIALS") => bad_credentials().into(),
         Some("USER_NOT_ACTIVE") | Some("USER_DISABLED") => tr("这个账号已被停用", "This account has been disabled").into(),
         Some("INVALID_TOTP_CODE") | Some("TOTP_INVALID") => tr("验证码不正确", "That code is not correct").into(),
-        Some("REDEEM_CODE_NOT_FOUND") => tr("兑换码不存在，请检查后重试", "That code does not exist. Check it and try again.").into(),
-        Some("REDEEM_CODE_USED") => tr("这个兑换码已经用过了", "That code has already been used").into(),
-        Some("REDEEM_CODE_EXPIRED") => tr("这个兑换码已过期", "That code has expired").into(),
+        Some("REDEEM_CODE_NOT_FOUND") | Some("GIFT_CARD_NOT_FOUND") => tr("礼品卡或兑换码不存在，请检查后重试", "That gift card or code does not exist. Check it and try again.").into(),
+        Some("REDEEM_CODE_USED") | Some("GIFT_CARD_ALREADY_CLAIMED") => tr("这张礼品卡已经被领取过了", "That gift card has already been claimed").into(),
+        Some("REDEEM_CODE_EXPIRED") | Some("GIFT_CARD_EXPIRED") => tr("这张礼品卡已过期", "That gift card has expired").into(),
         Some("REDEEM_RATE_LIMITED") => tr("尝试次数太多，请稍后再试", "Too many attempts. Try again later.").into(),
-        Some("REDEEM_CODE_LOCKED") => tr("这个兑换码正在处理，请稍后再试", "That code is being processed. Try again in a moment.").into(),
-        Some("REDEEM_CODE_UNSUPPORTED_TYPE") => tr("这个兑换码不能在这里使用", "That code cannot be used here").into(),
-        Some("LOTTERY_DISABLED") => tr("宝箱活动未开启", "The chest event is off").into(),
-        Some("LOTTERY_NOT_ACTIVE") => tr("不在活动时间内", "The chest event is not running right now").into(),
-        Some("LOTTERY_NO_CHESTS") | Some("LOTTERY_NO_DRAWS") => tr("没有可开启的宝箱", "You have no chests to open").into(),
-        Some("LOTTERY_BUY_DISABLED") => tr("现在不能购买宝箱", "Chests cannot be bought right now").into(),
+        Some("REDEEM_CODE_LOCKED") => tr("这张礼品卡正在处理，请稍后再试", "That gift card is being processed. Try again in a moment.").into(),
+        Some("REDEEM_CODE_UNSUPPORTED_TYPE") => tr("这张礼品卡不能在这里使用", "That code cannot be used here").into(),
+        Some("GIFT_CARD_THEME_INVALID") => tr("所选礼品卡面样式不可购买", "The selected gift card theme is not available for purchase").into(),
+        Some("GIFT_CARD_ALREADY_REDEEMED") => tr("该订单签发的礼品卡已被领取，无法退款", "The gift card for this order has already been claimed and cannot be refunded").into(),
+        Some("LOTTERY_DISABLED") => tr("卡包活动未开启", "The card pack event is off").into(),
+        Some("LOTTERY_NOT_ACTIVE") => tr("不在活动时间内", "The card pack event is not running right now").into(),
+        Some("LOTTERY_NO_CHESTS") | Some("LOTTERY_NO_DRAWS") => tr("没有可撕开的卡包", "You have no packs to open").into(),
+        Some("LOTTERY_BUY_DISABLED") => tr("现在不能购买卡包", "Packs cannot be bought right now").into(),
         Some("LOTTERY_BUY_LIMIT") => tr("已达到今日购买上限", "You have reached today's purchase limit").into(),
         Some("LOTTERY_INSUFFICIENT_BALANCE") => tr("余额不足，无法购买", "Not enough balance to buy").into(),
         Some("LOTTERY_BUY_SOLD_OUT") => match env.message.chars().filter(char::is_ascii_digit).collect::<String>() {
-            n if n.is_empty() || n == "0" => tr("今日宝箱已售罄", "Chests are sold out for today").into(),
-            n => tr_fmt!("今日仅剩 {n} 个可购买", "Only {n} left to buy today"),
+            n if n.is_empty() || n == "0" => tr("今日卡包已售罄", "Packs are sold out for today").into(),
+            n => tr_fmt!("今日仅剩 {n} 包可购买", "Only {n} pack(s) left to buy today"),
         },
-        Some("LOTTERY_CHEST_FULL") => tr("宝箱已满，先开启一些再购买", "Your chests are full. Open some before buying more.").into(),
-        Some("LOTTERY_INVALID_COUNT") => tr("宝箱数量不正确", "That number of chests is not allowed").into(),
+        Some("LOTTERY_CHEST_FULL") => tr("卡包已满，先撕开一些再购买", "Your packs are full. Open some before buying more.").into(),
+        Some("LOTTERY_INVALID_COUNT") => tr("卡包数量不正确", "That number of packs is not allowed").into(),
         Some("TRANSFER_INVALID_AMOUNT") => tr("转账金额至少 $10，最多两位小数", "Transfer at least $10, with at most two decimals").into(),
         Some("TRANSFER_PASSWORD_REQUIRED") => tr("请输入登录密码", "Enter your password").into(),
         Some("TRANSFER_PASSWORD_INCORRECT") => tr("登录密码不正确", "That password is not correct").into(),
@@ -1842,26 +1844,26 @@ mod tests {
     fn lottery_errors_are_worded() {
         let e: Envelope =
             serde_json::from_str(r#"{"code":409,"message":"x","reason":"LOTTERY_NO_CHESTS"}"#).unwrap();
-        assert_eq!(friendly(&e), "没有可开启的宝箱");
+        assert_eq!(friendly(&e), "没有可撕开的卡包");
         let e: Envelope =
             serde_json::from_str(r#"{"code":409,"message":"x","reason":"LOTTERY_INSUFFICIENT_BALANCE"}"#).unwrap();
         assert_eq!(friendly(&e), "余额不足，无法购买");
         let e: Envelope =
-            serde_json::from_str(r#"{"code":409,"message":"今日仅剩 3 个可购买","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
-        assert_eq!(friendly(&e), "今日仅剩 3 个可购买");
+            serde_json::from_str(r#"{"code":409,"message":"今日仅剩 3 包可购买","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
+        assert_eq!(friendly(&e), "今日仅剩 3 包可购买");
         let e: Envelope =
-            serde_json::from_str(r#"{"code":409,"message":"今日宝箱已售罄","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
-        assert_eq!(friendly(&e), "今日宝箱已售罄");
+            serde_json::from_str(r#"{"code":409,"message":"今日卡包已售罄","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
+        assert_eq!(friendly(&e), "今日卡包已售罄");
     }
 
     #[test]
     fn redeem_errors_are_worded() {
         let e: Envelope =
             serde_json::from_str(r#"{"code":409,"message":"redeem code already used","reason":"REDEEM_CODE_USED"}"#).unwrap();
-        assert_eq!(friendly(&e), "这个兑换码已经用过了");
+        assert_eq!(friendly(&e), "这张礼品卡已经被领取过了");
         let e: Envelope =
             serde_json::from_str(r#"{"code":404,"message":"redeem code not found","reason":"REDEEM_CODE_NOT_FOUND"}"#).unwrap();
-        assert_eq!(friendly(&e), "兑换码不存在，请检查后重试");
+        assert_eq!(friendly(&e), "礼品卡或兑换码不存在，请检查后重试");
     }
 
     #[test]

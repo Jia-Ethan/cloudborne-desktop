@@ -64,13 +64,17 @@ export function isBalanceOrderType(orderType: string | null | undefined): boolea
   return !orderType || orderType === 'balance';
 }
 
+export function isDesktopCheckoutOrderType(orderType: string | null | undefined): boolean {
+  return !orderType || orderType === 'balance' || orderType === 'gift_card';
+}
+
 export function canResumePaymentOrder(
   order: Pick<PaymentOrder, 'status' | 'can_resume' | 'expires_at' | 'order_type'>,
   nowMs = Date.now(),
   canOnlineRecharge = true,
 ): boolean {
   if (!canOnlineRecharge) return false;
-  if (!isBalanceOrderType(order.order_type)) return false;
+  if (!isDesktopCheckoutOrderType(order.order_type)) return false;
   if (order.status !== 'PENDING') return false;
   if (order.can_resume !== true) return false;
   if (isPaymentOrderExpired(order.expires_at, nowMs)) return false;
@@ -95,7 +99,7 @@ export function decideResumeLaunch(
   if (isPaymentOrderExpired(result.expires_at || fallbackExpiresAt, nowMs)) {
     return { kind: 'expired' };
   }
-  if (!isBalanceOrderType(result.order_type)) {
+  if (!isDesktopCheckoutOrderType(result.order_type)) {
     return { kind: 'web_only' };
   }
   const url = (result.pay_url || '').trim();

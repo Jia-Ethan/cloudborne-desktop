@@ -3,6 +3,7 @@ import type { Draw, Rarity } from '../api';
 import { useI18n } from '../i18n';
 import { dollars, headline, zheVars } from '../lottery';
 import { matchVendorLogo } from '../lottery/packThemes';
+import { formatGiftCardAmount, getGiftCardThemeSpec } from '../utils/giftCards';
 import { Logo } from './Logo';
 import { Mark } from './Mark';
 import { GuaranteeTag, RarityTag } from './Prize';
@@ -189,6 +190,8 @@ function cardSubtitle(draw: Draw, t: ReturnType<typeof useI18n>['t']): string {
       return t('lottery.validFor', { n: h.hours });
     case 'pack':
       return h.group ? `${h.group} · ${t('lottery.hours', { n: h.hours })}` : t('lottery.validFor', { n: h.hours });
+    case 'gift_card':
+      return h.validityDays > 0 ? t('lottery.giftCardValidDays', { days: h.validityDays }) : t('lottery.giftCardNoExpiry');
     case 'again':
       return t('lottery.againSub');
     case 'concurrency':
@@ -220,6 +223,28 @@ function PrizeEmblem({ draw, vendor }: { draw: Draw; vendor: ReturnType<typeof m
         <span className="pk-emblem-disc">
           {vendor ? <Logo id={vendor} className="pk-emblem-vendor" /> : <Mark className="pk-emblem-mark" />}
         </span>
+      </div>
+    );
+  }
+
+  if (h.kind === 'gift_card') {
+    const spec = getGiftCardThemeSpec(h.theme);
+    return (
+      <div className="pk-emblem pk-emblem-giftcard">
+        <div
+          className="pk-emblem-giftcard__plate"
+          style={{
+            background: spec.swatchGradient,
+            color: spec.posterInk,
+          }}
+        >
+          <span className="pk-emblem-giftcard__tag" style={{ color: spec.posterAccent }}>
+            ✦ {spec.sealTop}{spec.sealBottom}
+          </span>
+          <span className="pk-emblem-giftcard__val" style={{ color: spec.posterInk }}>
+            ${formatGiftCardAmount(h.value)}
+          </span>
+        </div>
       </div>
     );
   }
@@ -423,6 +448,14 @@ function CardHeadline({ draw, revealed }: { draw: Draw; revealed: boolean }) {
     return (
       <div className="pk-amount">
         <SlotDigits text={t('lottery.zhe', zheVars(h.zhe))} active={revealed} slow={slow} />
+      </div>
+    );
+  }
+  if (h.kind === 'gift_card') {
+    return (
+      <div className="pk-amount pk-amount-pack">
+        <SlotDigits text={dollars(h.value)} active={revealed} slow={slow} />
+        <span className="pk-gift-pill">{t('lottery.giftCardTransferable')}</span>
       </div>
     );
   }

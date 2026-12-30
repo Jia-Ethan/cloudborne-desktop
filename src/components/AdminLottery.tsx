@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
-import { api, errorText, type AdminGroup, type Draw, type LotterySettings, type LotterySummary, type Prize, type Rarity } from '../api';
+import { api, errorText, type AdminGroup, type Draw, type GiftCardTheme, type LotterySettings, type LotterySummary, type Prize, type Rarity } from '../api';
 import { useI18n } from '../i18n';
+import { GIFT_CARD_THEMES } from '../utils/giftCards';
 import {
   GUARANTEE_DEFAULTS,
   KINDS,
@@ -685,7 +686,8 @@ function newId(prizes: Prize[]): string {
 
 /** Per-kind parameters. Percent kinds show % and store fractions. */
 function Params({ p, groups, onChange }: { p: Prize; groups: AdminGroup[]; onChange: (p: Prize) => void }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isZh = lang.startsWith('zh');
   const set = (k: keyof Prize, v: number) => onChange({ ...p, [k]: v });
   const cap = (
     <Tagged label={t('admin.lottery.cap')}>
@@ -766,6 +768,34 @@ function Params({ p, groups, onChange }: { p: Prize; groups: AdminGroup[]; onCha
         </div>
       );
     }
+    case 'gift_card':
+      return (
+        <div className="prize-params">
+          <Tagged label={t('admin.lottery.giftValue')}>
+            <Num value={p.amount ?? 0} prefix="$" onChange={(v) => set('amount', v)} />
+          </Tagged>
+          <Tagged label={t('admin.lottery.giftTheme')}>
+            <select
+              className="field"
+              value={p.gift_theme ?? 'pearl'}
+              onChange={(e) => onChange({ ...p, gift_theme: e.target.value as GiftCardTheme })}
+            >
+              {GIFT_CARD_THEMES.map((th) => (
+                <option key={th.id} value={th.id}>
+                  {isZh ? th.nameZh : th.nameEn}
+                </option>
+              ))}
+            </select>
+          </Tagged>
+          <Tagged label={t('admin.lottery.giftValidityDays')}>
+            <Num
+              value={p.validity_days ?? 30}
+              suffix={isZh ? '天' : 'd'}
+              onChange={(v) => set('validity_days', Math.max(0, Math.round(v)))}
+            />
+          </Tagged>
+        </div>
+      );
     case 'concurrency':
       return (
         <div className="prize-params">
