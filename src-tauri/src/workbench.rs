@@ -152,6 +152,13 @@ fn resolve(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
                 }
             }
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let near = p.parent().and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten()
+                    .take(64).flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !sensitive(Path::new(n)) && !skipped(n)).take(6).collect::<Vec<_>>();
+                return Err(fail(&format!("File not found: {}. Try glob or list_files. Nearby: {}",p.display(),near.join(", "))));
+            }
             Err(e) => return Err(Error::io(&p, e)),
         }
     }
@@ -772,6 +779,85 @@ fn edit_ex(root: &Path, rel: &str, edits: &[EditSpec]) -> Result<()> {
     edit_ex_cancellable(root, rel, edits, &|| false)
 }
 
+fn edit_hint(content: &str, old: &str) -> String {
+    // Match informative lines and tokens, including later lines of the hunk.
+    let mut tokens = HashMap::new();
+    for (i, line) in old.lines().take(64).enumerate() {
+        for word in line.split_whitespace().take(32) {
+            tokens.entry(word).or_insert(i);
+        }
+    }
+    let mut best = (0usize, 0usize);
+    for (i, line) in content.lines().enumerate() {
+        let mut score = 0;
+        let mut offset = 0;
+        for word in line.split_whitespace().take(128) {
+            if let Some(index) = tokens.get(word) {
+                score += word.len();
+                offset = *index;
+            }
+        }
+        score += line.trim().chars().zip(old.trim().chars()).take_while(|(x,y)| x==y).take(80).count();
+        if score > best.0 { best = (score, i.saturating_sub(offset)); }
+    }
+    let start = best.1.saturating_sub(8);
+    let mut hint = format!("Closest line {}:\n", best.1 + 1);
+    for (i, line) in content.lines().enumerate().skip(start).take(best.1 + 9 - start) {
+        hint.push_str(&format!("{}: {}\n", i + 1, line.chars().take(240).collect::<String>()));
+    }
+    hint
+}
+
+fn indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+// Whole lines only. A relaxed edit must still identify exactly one span.
+fn relaxed_edit(content: &str, edit: &EditSpec) -> Result<(std::ops::Range<usize>, String)> {
+    let old = &edit.old_string;
+    if !old.trim().is_empty() {
+        for reindent in [false, true] {
+            let normalize = |text: &str| {
+                let mut out = String::from("\n");
+                for line in text.lines() {
+                    out.push_str(if reindent { line.trim() } else { line.trim_end() });
+                    out.push('\n');
+                }
+                out
+            };
+            let haystack = normalize(content);
+            let needle = normalize(old);
+            let Some(pos) = haystack.find(&needle) else { continue };
+            if haystack[pos+1..].contains(&needle) {
+                return Err(fail(&format!("Multiple matches. Supply more context. {}",edit_hint(content,old))));
+            }
+            let first = haystack[..pos].bytes().filter(|b| *b == b'\n').count();
+            let start: usize = content.split_inclusive('\n').take(first).map(str::len).sum();
+            let len: usize = content[start..].split_inclusive('\n').take(old.lines().count()).map(str::len).sum();
+            let span = &content[start..start+len];
+            let eol = if span.contains("\r\n") { "\r\n" } else { "\n" };
+            if old.ends_with('\n') && !span.ends_with('\n') { continue; }
+            let end = if old.ends_with('\n') { start+len } else { start + span.strip_suffix('\n').unwrap_or(span).trim_end_matches('\r').len() };
+            let base = |text: &str| text.lines().find(|l| !l.trim().is_empty()).map(indent).unwrap_or("").to_owned();
+            let (from,to) = (base(old),base(span));
+            let mut new = String::new();
+            for (i, line) in edit.new_string.lines().enumerate() {
+                if i > 0 { new.push_str(eol); }
+                if reindent && !line.trim().is_empty() {
+                    new.push_str(&to);
+                    new.push_str(line.strip_prefix(&from).unwrap_or(line));
+                } else {
+                    new.push_str(line);
+                }
+                if new.len() > 4*1024*1024 { return Err(fail("Edited file exceeds 4 MiB")); }
+            }
+            if edit.new_string.ends_with('\n') { new.push_str(eol); }
+            return Ok((start..end, new));
+        }
+    }
+    Err(fail(&format!("old_string was not found. {}",edit_hint(content,old))))
+}
+
 pub(crate) fn edit_ex_cancellable(
     root: &Path, rel: &str, edits: &[EditSpec], cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -794,10 +880,16 @@ pub(crate) fn edit_ex_cancellable(
                 content.char_indices().filter(|(i, _)| content[*i..].starts_with(&edit.old_string)).take(2).count()
             };
             if count == 0 {
-                let hint = content.lines().enumerate().find(|(_, line)| line.contains(edit.old_string.split_whitespace().next().unwrap_or(""))).map(|(i, line)| format!(" Closest line {}: {}", i + 1, line.chars().take(160).collect::<String>())).unwrap_or_default();
-                return Err(fail(&format!("old_string was not found.{hint}")));
+                let (span, new) = relaxed_edit(&content, edit)?;
+                if content.len() - span.len() + new.len() > EDIT_LIMIT {
+                    return Err(fail("Edited file exceeds 4 MiB"));
+                }
+                content.replace_range(span, &new);
+                continue;
             }
-            if count > 1 && !edit.replace_all { return Err(fail("Multiple matches. Supply more context or set replace_all")); }
+            if count > 1 && !edit.replace_all {
+                return Err(fail(&format!("Multiple matches. Supply more context or set replace_all. {}", edit_hint(&content,&edit.old_string))));
+            }
             let size = count.checked_mul(edit.old_string.len())
                 .and_then(|removed| content.len().checked_sub(removed))
                 .and_then(|rest| rest.checked_add(count.checked_mul(edit.new_string.len())?));
@@ -1794,6 +1886,24 @@ mod readonly_tests {
         copy_exclusive(&src, &copy, &|| false).unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "source data");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn relaxed_edits_keep_indentation_endings_and_reject_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = directory(&tmp.path().to_string_lossy()).unwrap();
+        write(&work,"code.rs","before\r\n    alpha  \r\n    beta\r\nafter\r\n").unwrap();
+        edit(&work,"code.rs","    alpha\n    beta","    one\n    two",false).unwrap();
+        edit(&work,"code.rs","one\ntwo","if ok {\n  work()\n}",false).unwrap();
+        assert_eq!(read(&work,"code.rs").unwrap().content,"before\r\n    if ok {\r\n      work()\r\n    }\r\nafter\r\n");
+        write(&work,"dup"," x \n y\n  x\n  y\n").unwrap();
+        assert!(edit(&work,"dup","x\ny","no",false).unwrap_err().to_string().contains("Multiple"));
+        let lines = (1..=30).map(|n|format!("entry{n}")).collect::<Vec<_>>().join("\n");
+        write(&work,"lines",&lines).unwrap();
+        let err=edit(&work,"lines","entry14 missing","",false).unwrap_err().to_string();
+        assert!(err.contains("6: entry6\n") && err.contains("22: entry22\n") && !err.contains("23: entry23"));
+        let err = read(&work,"missing").unwrap_err().to_string();
+        assert!(err.contains("glob") && err.contains("code.rs"));
     }
 
     #[test]

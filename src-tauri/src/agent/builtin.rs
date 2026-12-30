@@ -101,6 +101,28 @@ fn window_json(mut window: workbench::LineWindow) -> String {
     }
 }
 
+fn arguments(name: &str, raw: &str) -> Result<Value> {
+    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object).ok_or_else(|| {
+        let required = match name {
+            "write_file" => "path, content",
+            "edit_file" => "path, old_string, new_string or edits",
+            "move_file" => "path, destination",
+            "exec" | "run_command" | "exec_command" => "command",
+            "web_fetch" => "url",
+            "grep" | "web_search" => "query",
+            "glob" => "pattern",
+            "subagent" => "role, task",
+            "read_skill" => "id",
+            "memory_write" => "scope, content",
+            "request_user_input" => "questions",
+            "todo_write" => "items",
+            "memory_read" | "list_files" | "set_workspace" => "none",
+            _ => "path",
+        };
+        Error::Other(format!("Invalid JSON arguments for {name}. Send a JSON object. Required fields: {required}"))
+    })
+}
+
 fn optional_line(args: &Value, name: &str) -> Result<Option<usize>> {
     args.get(name).map(|v| {
         v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
@@ -198,7 +220,7 @@ impl Turn<'_> {
     async fn readonly_tool_at(
         work: PathBuf, prompt: String, mode: PermissionMode, name: String, args_text: String,
     ) -> Result<String> {
-        let args: Value = serde_json::from_str(&args_text).map_err(|_| fail("Invalid tool arguments"))?;
+        let args: Value = arguments(&name,&args_text)?;
         // Dropping this future on stop/steer closes the receiver even if the
         // blocking worker is already running and cannot be aborted by Tokio.
         let (tx, _cancel_on_drop) = oneshot::channel::<()>();
@@ -404,7 +426,7 @@ impl Turn<'_> {
             return Ok("Direct execution mode is active: choose the most reasonable default and proceed without asking the user".into());
         }
         let args: Value =
-            serde_json::from_str(&call.args).map_err(|_| fail("Invalid tool arguments"))?;
+            arguments(&call.name,&call.args)?;
         let id = uid();
         match call.name.as_str() {
             "web_fetch" => {
@@ -810,7 +832,7 @@ impl Turn<'_> {
                     for (call, output) in batch.iter().zip(outputs) {
                         self.record_readonly(call, output.is_ok());
                         let output = output.unwrap_or_else(|e| format!("Tool error: {e}"));
-                        results.push(bounded(output));
+                        results.push(bounded(protocol::scrub_with_key(&output, &self.api_key)));
                     }
                     continue;
                 }
@@ -821,7 +843,7 @@ impl Turn<'_> {
                     .tool(call)
                     .await
                     .unwrap_or_else(|e| format!("Tool error: {e}"));
-                results.push(bounded(output));
+                results.push(bounded(protocol::scrub_with_key(&output, &self.api_key)));
             }
             if tool_rounds == 56 {
                 if let Some(last) = results.last_mut() {
