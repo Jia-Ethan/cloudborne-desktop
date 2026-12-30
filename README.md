@@ -190,18 +190,14 @@ v2.0.6 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windo
 
 方案和边界见 [`docs/PLAN.md`](docs/PLAN.md)。
 
-## 新任务
+## 新任务（多智能体编程工作台）
 
-做法参照 TeamoRouter：每一轮起一个 `codex app-server`（stdio 上的 JSON 行），握手后开或接着线程、开始这一轮，把它推来的事件画成对话；回答和思考摘要逐字推送。v0.9.27 及以前用 `codex exec --json`，现在设环境变量 `CLOUDBORNE_AGENT_RUNNER=exec` 还能切回去。代码在 `src-tauri/src/agent/`（`appserver.rs` 是这一套）。
+`v2.0.0` 起升级为多智能体编程工作台，代码在 `src-tauri/src/agent/` 与 `src-tauri/src/workbench.rs`，支持按分栏独立运行内置 **Cloudborne Code**（默认，零外部 CLI 依赖）以及本机 Claude Code、Codex、反重力（`agy`）、DSH、Pi：
 
-- 运行环境：客户端自带一份 Codex CLI（`runtime.rs` 里固定版本），第一次用时从 npm 下载对应平台的包，先走 npmmirror，失败再走 npmjs，按写死的 sha512 校验后解压到应用数据目录 `agent/codex/<版本>/`，不依赖、也不改用户自己装的 Codex。macOS 包约 140 MB。
-- Codex 的 home 是应用数据目录里的 `agent/codex-home/`，只配了中转站一个 provider，关掉了更新检查、统计、反馈和 memories；用户的 `~/.codex` 和它的历史不受影响。工作目录是用户主目录，在配置里标成不信任：否则 Codex 会把 `~/.codex/config.toml` 当成项目配置叠加进来（v0.9.27 的问题）。
-- 权限：完全访问，不弹确认（`approvalPolicy: never`、`sandbox: danger-full-access`）。提示词（`instructions.rs`）要求改文件前先备份、不完整显示密钥、删数据或要管理员权限前先问。
-- 思考：Codex 自带的模型表给所有 GPT 模型都关了思考摘要，所以每轮在 `turn/start` 里带 `summary: "auto"`。
-- 提问：配置里开了 `default_mode_request_user_input`，模型在普通模式下也能调 `request_user_input`（这个开关在 Codex 里还在开发，升级 Codex 时要重测）。客户端收到 `item/tool/requestUserInput` 后显示问题卡片，用户的回答经 `agent_answer` 回给 Codex，同一轮接着做。停止时先发 `turn/interrupt`，3 秒没停就结束进程。
-- 密钥：在账号第一个可用的 OpenAI 分组里建一把 `Cloudborne Desktop · Agent`，通过环境变量交给 Codex，不写进文件。模型列表来自这把密钥的 `/v1/models`，去掉 codex、image、audio 类模型。
-- 对话：后续轮次用 `thread/resume` 接着上一轮。界面上的历史存在 `agent/sessions/<id>.json`，事件按 exec 的格式存，旧任务照常显示；置顶、封存和改过的标题也记在这个文件里，正在跑的任务改名不会被覆盖。搜索（`agent_search`）读这些文件，匹配标题、提问和回答。
-- 失败分类：余额不足（402 / quota）、登录失效（401）、请求太多（429）、网络、运行环境，各自给出提示和按钮。
+- **内置 Cloudborne Code（`builtin.rs` / `protocol.rs` / `instructions.rs`）**：支持 Chat Completions / Responses / Messages 三协议（含 Anthropic 自适应思考 `display: "summarized"`、Gemini `/v1/messages` 思考预算、Grok `summary: "auto"` 与跨块 `<think>` 流式拆分，完成后自动折叠为「思考了 Ns · 摘要」），提供工作区自知与 `set_workspace` 原地换绑、`@file` 引用、并行只读探索、局部编辑/原子移动/确认删除/SSRF 联网/流式 `exec`（敏感写/删/命令显式确认）、运行中补充队列、上下文/Token/费用条、真实行号统一/分栏 Diff 与 Git/Worktree 闭环，以及任意回合重跑/分叉与会话内 `⌘F` 检索。
+- **Claude Code（`cli.rs`）**：以 `--output-format stream-json --verbose --include-partial-messages` 接入实时流式思考、回复与工具事件，并按会话隔离 `CLAUDE_CONFIG_DIR` 支持原生 `--resume` 续聊；反重力 / DSH / Pi 同步采用 UTF-8 增量流与脱敏 `stderr` 报错。
+- **自带 Codex（`appserver.rs` / `runtime.rs`）**：每轮启动固定版本的 `codex app-server`（stdio JSON 行，设 `CLOUDBORNE_AGENT_RUNNER=exec` 可回退 `codex exec --json`）。首次使用时从 npmmirror / npmjs 下载并按 sha512 校验解压至应用数据目录 `agent/codex/<版本>/`（macOS 约 140 MB）；独立 `agent/codex-home/` 关闭更新检查、统计、反馈与 memories 并将工作目录标为 `untrusted`（防止叠加用户 `~/.codex/config.toml`）；每轮带 `summary: "auto"`，开启 `default_mode_request_user_input` 支持普通模式提问卡片（`agent_answer` 同轮续跑），停止时先发 `turn/interrupt`、3 秒未停则结束进程；兼容 v1 历史 Codex 会话线程续接。
+- **密钥与会话存储**：优先复用全模型通用 Key（Omni Key），否则在开始首轮时懒加载对应分组的 `Cloudborne Desktop · Agent`（模型发现阶段严格只读不建 Key），通过环境变量传入执行器不落盘。会话按 `<account_id + origin>` 隔离存于 `agent/sessions/<id>.json`（含置顶、封存、标题与用量记录），支持全局 `agent_search` 与失败分类提示（402 / 401 / 429 / 网络 / 运行环境）。
 
 ## 连接时改了什么
 
@@ -232,7 +228,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 - `CLOUDBORNE_HOME=<目录>`：所有配置读写都改到这个目录，测试时不碰自己的真实配置。
-- `CLOUDBORNE_ORIGIN=<地址>`：换中转站地址，默认 `https://api.cloudborne.cn`（设置后会禁用应用内国际站/大陆站热切换并按域名哈希隔离凭据）；未单独配置管理端地址时，管理接口也回退到这个地址。公告配图按编译期 CSP 允许 `https://api.cloudborne.cn` 与 `https://cn.cloudborne.cn`，其他自定义地址图片不显示、文字照常。
+- `CLOUDBORNE_ORIGIN=<地址>`：覆盖默认中转站地址（未设置时全新安装默认大陆站 `https://cn.cloudborne.cn`，老用户升级保留国际站 `https://api.cloudborne.cn`；设置后会禁用应用内双站热切换并按域名哈希隔离凭据）；未单独配置管理端地址时，管理接口也回退到这个地址。公告配图按编译期 CSP 允许 `https://api.cloudborne.cn` 与 `https://cn.cloudborne.cn`，其他自定义地址图片不显示、文字照常。
 - `CLOUDBORNE_ADMIN_ORIGIN` / `CLOUDBORNE_CF_ACCESS_CLIENT_ID` / `CLOUDBORNE_CF_ACCESS_CLIENT_SECRET`：覆盖本机管理端地址与 Cloudflare Access Service Token 凭据（优先级高于本机凭据存储中的 `admin` 配置）。
 - `cargo run --example roundtrip`（配合 `CLOUDBORNE_HOME`）：对每个工具各做一次连接和断开。
 - 新任务有两个默认跳过的测试，升级 Codex 后要跑：`drives_turns_against_a_mock_upstream` 用 `CLOUDBORNE_TEST_CODEX`（Codex 可执行文件）和 `CLOUDBORNE_TEST_UPSTREAM`（本地假上游，要求见测试注释）跑完提问、回答和停止；`live_turn_through_the_relay` 另加 `CLOUDBORNE_TEST_KEY`、`CLOUDBORNE_TEST_MODEL`，走真实中转站，会扣费，只用限额的临时密钥。
