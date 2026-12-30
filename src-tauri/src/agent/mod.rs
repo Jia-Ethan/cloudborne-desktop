@@ -8,6 +8,7 @@ mod guardrails;
 mod cli;
 mod protocol;
 mod permissions;
+mod search;
 use permissions::PermissionMode;
 pub mod catalog;
 mod instructions;

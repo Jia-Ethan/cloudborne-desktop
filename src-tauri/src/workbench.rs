@@ -755,22 +755,37 @@ fn check_fetch_route(mode: NetworkMode, url: &reqwest::Url, snapshot: &crate::pr
     Ok(())
 }
 
+fn redirect_target(base:&reqwest::Url, location:&str, hops:usize)->Result<reqwest::Url>{
+    if hops>=3 {return Err(fail("Too many redirects"));}
+    let next=base.join(location).map_err(|_|fail("Invalid redirect URL"))?;
+    if next.scheme()!="https" {return Err(fail("Only HTTPS redirects are allowed"));}
+    Ok(next)
+}
+
 pub async fn web_fetch(url: &str, network: &NetworkConfig) -> Result<String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
+    let mut parsed = reqwest::Url::parse(url).map_err(|_| fail("Invalid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") { return Err(fail("Only HTTP and HTTPS URLs are allowed")); }
-    check_fetch_route(network.mode, &parsed, &crate::proxy::current())?;
-    let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
-    let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
-    if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &addrs)
-        .timeout(Duration::from_secs(15))
-        .build().map_err(Error::from_reqwest)?;
-    let response = client.get(parsed).send().await.map_err(|e| fail(&e.to_string()))?;
-    if response.status().is_redirection() { return Err(fail("Redirects are not allowed")); }
+    let mut redirects = 0;
+    let response = loop {
+        if !parsed.username().is_empty() || parsed.password().is_some() {return Err(fail("URL credentials are not allowed"));}
+        check_fetch_route(network.mode, &parsed, &crate::proxy::current())?;
+        let host = parsed.host_str().ok_or_else(|| fail("URL has no host"))?.to_owned();
+        let port = parsed.port_or_known_default().ok_or_else(|| fail("URL has no port"))?;
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await.map_err(|_| fail("Could not resolve URL host"))?.collect();
+        if addrs.is_empty() || addrs.iter().any(|addr| blocked_ip(addr.ip())) { return Err(fail("URL resolves to a private or local address")); }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .timeout(Duration::from_secs(15))
+            .build().map_err(Error::from_reqwest)?;
+        let response = client.get(parsed.clone()).send().await.map_err(|_| fail("Web request failed"))?;
+        if !response.status().is_redirection() {break response;}
+        let location=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok())
+            .ok_or_else(||fail("Missing redirect location"))?;
+        parsed=redirect_target(&parsed,location,redirects)?;
+        redirects+=1;
+    };
     if !response.status().is_success() { return Err(fail(&format!("HTTP {}", response.status()))); }
     if response.content_length().is_some_and(|n| n > 512 * 1024) { return Err(fail("Response body exceeds 512 KiB")); }
     let mut bytes = Vec::new();
@@ -1946,6 +1961,12 @@ mod readonly_tests {
 
     #[tokio::test]
     async fn web_fetch_blocks_ssrf_and_exec_streaming_collects_without_panic() {
+        let base=reqwest::Url::parse("https://example.org/a").unwrap();
+        assert!(redirect_target(&base,"/next",2).is_ok());
+        assert!(redirect_target(&base,"/next",3).is_err());
+        assert!(redirect_target(&base,"http://example.org/",0).is_err());
+        let private=redirect_target(&base,"//127.0.0.1/hidden",1).unwrap();
+        assert!(web_fetch(private.as_str(),&NetworkConfig::default()).await.is_err());
         for ip in [
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),

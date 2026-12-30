@@ -543,6 +543,27 @@ impl Turn<'_> {
                 self.emit(json!({"id":id,"type":"memory_update","scope":scope,"summary":summary}));
                 return Ok("Memory saved".into());
             }
+            "web_search" => {
+                let query = args["query"].as_str().map(str::trim).filter(|s|!s.is_empty() && s.len()<=2048)
+                    .ok_or_else(||fail("Expected a non-empty query up to 2048 bytes"))?;
+                let query=protocol::scrub_with_key(query,&self.api_key);
+                let limit=match args.get("limit") {
+                    None => 5,
+                    Some(v)=>v.as_u64().filter(|n|(1..=8).contains(n)).ok_or_else(||fail("Use a limit from 1 to 8"))? as usize,
+                };
+                if !self.confirm_web(&query).await? {return Ok("User declined web access".into());}
+                self.activity.tool("web_search",Some(&query));
+                let results = tokio::select! {
+                    biased;
+                    updates=self.reservation.interrupted()=>{
+                        self.interrupted=updates;
+                        return Err(fail("Search interrupted"));
+                    }
+                    result=super::search::search(&self.prep.http,&query,limit)=>result?,
+                };
+                self.emit(json!({"id":id,"type":"web_search","query":query,"results":results}));
+                return Ok(records(results));
+            }
             "web_fetch" => {
                 let url = args["url"].as_str().ok_or_else(|| fail("Missing URL"))?;
                 if !self.confirm_web(url).await? { return Ok("User declined web access".into()); }
@@ -2261,7 +2282,7 @@ mod tests {
             let instruction_text = instructions.as_str().or_else(|| instructions[0]["text"].as_str()).unwrap();
             assert!(instruction_text.contains("Make reasonable assumptions"));
             let tools = request["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 16);
+            assert_eq!(tools.len(), 17);
             assert!(tools.iter().all(|tool| tool["name"] != "request_user_input"));
             assert!(tools.iter().any(|tool| tool["name"] == "exec"));
             assert_eq!(session.turns[0].items[usize::from(vendor != "openai")]["kind"], "list");
