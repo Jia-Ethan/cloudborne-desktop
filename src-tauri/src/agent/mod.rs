@@ -6,6 +6,8 @@ mod appserver;
 mod builtin;
 mod cli;
 mod protocol;
+mod permissions;
+use permissions::PermissionMode;
 pub mod catalog;
 mod instructions;
 mod runtime;
@@ -74,6 +76,8 @@ pub struct SendOptions {
     pub lang: String,
     #[serde(default)]
     pub clarify: Option<bool>,
+    #[serde(default, alias = "permissionMode")]
+    pub permission_mode: Option<String>,
 }
 
 type RunKey = (store::Owner, String);
@@ -113,6 +117,7 @@ struct RunState {
     turns: HashMap<RunKey, RunningTurn>,
     mutating: HashSet<RunKey>,
     exec_approvals: HashSet<RunKey>,
+    file_edit_approvals: HashSet<RunKey>,
     auto_updating: bool,
 }
 
@@ -190,6 +195,7 @@ impl Runs {
 
     pub fn clear_owner(&self, owner: &store::Owner) {
         let mut state = self.state();
+        state.file_edit_approvals.retain(|(account, _)| account != owner);
         state.exec_approvals.retain(|(account, _)| account != owner);
         // Keep each reservation until its worker exits. Taking the stop sender
         // also prevents a late confirmation from restoring the approval.
@@ -248,6 +254,19 @@ impl Reservation {
 
     fn is_stopped(&self) -> bool {
         self.runs.state().turns.get(&self.key).is_none_or(|turn| turn.stop.is_none())
+    }
+
+    fn edits_allowed(&self) -> bool {
+        self.runs.state().file_edit_approvals.contains(&self.key)
+    }
+
+    fn allow_task_edits(&self) -> bool {
+        let mut state = self.runs.state();
+        if !state.turns.get(&self.key).is_some_and(|t| t.stop.is_some()) {
+            return false;
+        }
+        state.file_edit_approvals.insert(self.key.clone());
+        true
     }
 
     fn exec_allowed(&self) -> bool {
@@ -714,7 +733,8 @@ async fn drive_exec(
     cmd.arg("exec")
         .arg("--json")
         .arg("--skip-git-repo-check")
-        .arg("--dangerously-bypass-approvals-and-sandbox")
+        .args(["--sandbox", opts.mode().codex_sandbox()])
+        .args(["-c", if opts.mode() == PermissionMode::Ask { "approval_policy=\"on-request\"" } else { "approval_policy=\"never\"" }])
         .arg("--cd")
         .arg(&work)
         .arg("--model")
@@ -898,6 +918,7 @@ async fn delete_at(root: &Path, runs: &Runs, owner: store::Owner, id: String) ->
         let mut state = runs.state();
         let removed = store::delete(root, &id, &owner)?;
         let key = (owner, id);
+        state.file_edit_approvals.remove(&key);
         state.exec_approvals.remove(&key);
         let worker = state.turns.get_mut(&key).filter(|turn| turn.deleted.is_none()).map(|turn| {
             let (tx, rx) = oneshot::channel();
@@ -1171,8 +1192,10 @@ mod tests {
         let mut unaffected = [start(&other, "active"), start(&elsewhere, "active")];
         assert!(start(&owner, "finished").reservation.allow_task_exec());
         assert!(active.reservation.allow_task_exec());
+        assert!(active.reservation.allow_task_edits());
         for turn in &unaffected {
             assert!(turn.reservation.allow_task_exec());
+            assert!(turn.reservation.allow_task_edits());
         }
 
         let clear = |account_id| runs.clear_owner(&store::Owner { account_id, ..owner.clone() });
@@ -1180,12 +1203,15 @@ mod tests {
         for turn in [&mut active, &mut pending] {
             assert!(turn.stop.try_recv().is_ok());
             assert!(!turn.reservation.exec_allowed());
+            assert!(!turn.reservation.edits_allowed());
             assert!(!turn.reservation.allow_task_exec());
+            assert!(!turn.reservation.allow_task_edits());
         }
         assert!(answer(&runs, owner.clone(), "pending".into(), "late".into(), BTreeMap::new()).await.is_err());
         for turn in &mut unaffected {
             assert!(matches!(turn.stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
             assert!(turn.reservation.exec_allowed());
+            assert!(turn.reservation.edits_allowed());
         }
         drop((active, pending));
         sign_in(&station, 3).await;
@@ -1195,6 +1221,7 @@ mod tests {
         assert_eq!(station.remove(4, clear).await.unwrap(), Some(3));
         assert!(unaffected[0].stop.try_recv().is_ok());
         assert!(!unaffected[0].reservation.exec_allowed());
+        assert!(!unaffected[0].reservation.edits_allowed());
         assert!(unaffected[1].reservation.exec_allowed());
         assert_eq!(seen.await.unwrap().len(), 2);
     }

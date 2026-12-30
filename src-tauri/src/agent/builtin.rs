@@ -1,7 +1,7 @@
 use super::{
     appserver::{self, Answer, DeltaStreams},
     protocol::{self, todo_result, Activity, Call, Wire},
-    instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
+    permissions::{risk, Risk}, PermissionMode, instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
 };
 use crate::{
     error::{Error, Result},
@@ -110,8 +110,16 @@ fn optional_line(args: &Value, name: &str) -> Result<Option<usize>> {
 
 // Only an exact absolute reference in the current user's prompt can grant
 // access outside the root. Tool output and previous turns never grant it.
+#[cfg(test)]
 fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
-    let p = Path::new(path);
+    resolve_target(PermissionMode::Workspace, root, user, path)
+}
+
+fn resolve_target(mode: PermissionMode, root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
+    let expanded = if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        crate::tools::home_dir().join(path.get(2..).unwrap_or(""))
+    } else { PathBuf::from(path) };
+    let p = expanded.as_path();
     if sensitive(p) || p.components().any(|c| c == Component::ParentDir) {
         return Err(fail("Restricted project path"));
     }
@@ -139,8 +147,20 @@ fn target(root: &Path, user: &str, path: &str) -> Result<(PathBuf, String)> {
         };
         candidate == path && (tail.is_empty() || tail.starts_with(char::is_whitespace))
     });
+    if mode == PermissionMode::Full {
+        // Keep new path components relative to a verified existing ancestor.
+        let mut parent = p;
+        while !parent.is_dir() {
+            parent = parent.parent().ok_or_else(|| fail("Missing parent"))?;
+        }
+        let canonical = workbench::project_root(parent)?;
+        if sensitive(&canonical) || parent.ancestors().any(|a| a.is_symlink()) {
+            return Err(fail("Restricted external path or linked directory"));
+        }
+        return Ok((canonical, p.strip_prefix(parent).unwrap().to_string_lossy().into()));
+    }
     if !exact || p.is_symlink() || p.is_dir() {
-        return Err(fail("Path outside project"));
+        return Err(fail("Path outside project. Use set_workspace or explicitly name the absolute file in the current prompt under this permission mode"));
     }
     let parent = p.parent().ok_or_else(|| fail("Missing parent"))?;
     let name = p.file_name().ok_or_else(|| fail("Missing filename"))?;
@@ -172,17 +192,13 @@ impl Turn<'_> {
     }
 
     fn readonly(name: &str) -> bool {
-        matches!(name, "list_files" | "glob" | "grep" | "read_file" | "web_fetch")
+        matches!(name, "list_files" | "glob" | "grep" | "read_file")
     }
 
     async fn readonly_tool_at(
-        work: PathBuf, prompt: String, network: crate::station::NetworkConfig, name: String, args_text: String,
+        work: PathBuf, prompt: String, mode: PermissionMode, name: String, args_text: String,
     ) -> Result<String> {
         let args: Value = serde_json::from_str(&args_text).map_err(|_| fail("Invalid tool arguments"))?;
-        if name == "web_fetch" {
-            let url = args["url"].as_str().ok_or_else(|| fail("Missing URL"))?;
-            return workbench::web_fetch(url, &network).await;
-        }
         // Dropping this future on stop/steer closes the receiver even if the
         // blocking worker is already running and cannot be aborted by Tokio.
         let (tx, _cancel_on_drop) = oneshot::channel::<()>();
@@ -194,7 +210,7 @@ impl Turn<'_> {
                 ("list_files" | "glob" | "grep", None) => "",
                 _ => required("path")?,
             };
-            let (base, rel) = target(&work, &prompt, path)?;
+            let (base, rel) = resolve_target(mode, &work, &prompt, path)?;
             match name.as_str() {
                 "list_files" => Ok(records(workbench::list_cancellable(&base, &rel, &cancelled)?.into_iter().take(500))),
                 "glob" => Ok(records(workbench::glob_cancellable(&base, &rel, required("pattern")?, &cancelled)?)),
@@ -297,7 +313,33 @@ impl Turn<'_> {
         Ok(choices[..choices.len() - 1].iter().position(|option| option["label"] == *answer))
     }
 
+    async fn confirm_edit(&mut self, path: &str, destination: Option<&str>) -> Result<bool> {
+        if self.opts.mode() != PermissionMode::Ask || self.reservation.edits_allowed() { return Ok(true); }
+        let display = destination.map_or_else(|| path.to_owned(), |dst| format!("{path} → {dst}"));
+        let (header, question, once, task, cancel) = if self.opts.lang.starts_with("zh") {
+            ("编辑文件", format!("允许修改 {display} 吗？"), "允许本次", "本任务允许编辑", "取消")
+        } else {
+            ("Edit file", format!("Allow changes to {display}?"), "Allow once", "Allow edits for this task", "Cancel")
+        };
+        Ok(match self.approval("edit", header, question, json!([{"label":once},{"label":task},{"label":cancel}])).await? {
+            Some(0) => true,
+            Some(1) => self.reservation.allow_task_edits(),
+            _ => false,
+        })
+    }
+
+    async fn confirm_web(&mut self, target: &str) -> Result<bool> {
+        if self.opts.mode() != PermissionMode::Ask { return Ok(true); }
+        let (header, question, once, cancel) = if self.opts.lang.starts_with("zh") {
+            ("访问网络", format!("允许联网请求 {target} 吗？"), "允许本次", "取消")
+        } else {
+            ("Web access", format!("Allow a web request for {target}?"), "Allow once", "Cancel")
+        };
+        Ok(self.approval("web", header, question, json!([{"label":once},{"label":cancel}])).await? == Some(0))
+    }
+
     async fn confirm_delete(&mut self, path: &Path) -> Result<bool> {
+        if self.opts.mode() != PermissionMode::Ask { return Ok(true); }
         let (header, question, yes, no) = if self.opts.lang.starts_with("zh") {
             ("删除文件", format!("确认删除 {} 吗？", path.display()), "确认删除", "取消")
         } else {
@@ -307,7 +349,13 @@ impl Turn<'_> {
     }
 
     async fn confirm_exec(&mut self, cmd: &str, dir: &Path) -> Result<bool> {
-        if self.reservation.exec_allowed() {
+        let risk = risk(cmd);
+        let mode = self.opts.mode();
+        if risk != Risk::Wipe && match mode {
+            PermissionMode::Full => true,
+            PermissionMode::Workspace => risk == Risk::Normal,
+            PermissionMode::Ask => self.reservation.exec_allowed(),
+        } {
             return Ok(true);
         }
         // Reject commands whose credential redaction would collapse line breaks
@@ -317,7 +365,11 @@ impl Turn<'_> {
             return Err(fail("Command cannot be safely displayed for approval; rephrase without raw credentials across line breaks"));
         }
         let work = dir.display();
-        let (header, question, options) = if self.opts.lang.starts_with("zh") {
+        let shell = if cfg!(windows) { "powershell" } else { "sh" };
+        let mut fence = "```".to_owned();
+        while cmd.contains(&fence) { fence.push('`'); }
+        let cmd = format!("\n{fence}{shell}\n{cmd}\n{fence}");
+        let (header, question, mut options) = if self.opts.lang.starts_with("zh") {
             ("终端命令", format!("允许在 {work} 中以你的账户权限运行这条命令吗？\n{cmd}"), json!([
                 {"label":"运行本次","description":"仅允许执行这一条命令"},
                 {"label":"本任务始终允许","description":"当前任务内后续命令不再重复询问"},
@@ -330,6 +382,9 @@ impl Turn<'_> {
                 {"label":"Cancel","description":"Do not run"}
             ]))
         };
+        if risk == Risk::Wipe || mode != PermissionMode::Ask {
+            options.as_array_mut().unwrap().remove(1);
+        }
         Ok(match self.approval("run", header, question, options).await? {
             Some(0) => true,
             Some(1) => self.reservation.allow_task_exec(),
@@ -341,7 +396,7 @@ impl Turn<'_> {
         self.check_running()?;
         if Self::readonly(&call.name) {
             let output = Self::readonly_tool_at(self.work.clone(), self.opts.prompt.clone(),
-                self.prep.network.clone(), call.name.clone(), call.args.clone()).await;
+                self.opts.mode(), call.name.clone(), call.args.clone()).await;
             self.record_readonly(call, output.is_ok());
             return output;
         }
@@ -352,6 +407,20 @@ impl Turn<'_> {
             serde_json::from_str(&call.args).map_err(|_| fail("Invalid tool arguments"))?;
         let id = uid();
         match call.name.as_str() {
+            "web_fetch" => {
+                let url = args["url"].as_str().ok_or_else(|| fail("Missing URL"))?;
+                if !self.confirm_web(url).await? { return Ok("User declined web access".into()); }
+                let result = tokio::select! {
+                    biased;
+                    updates = self.reservation.interrupted() => {
+                        self.interrupted = updates;
+                        return Err(fail("Request interrupted"));
+                    }
+                    result = workbench::web_fetch(url, &self.prep.network) => result?,
+                };
+                self.record_readonly(call, true);
+                return Ok(result);
+            }
             "request_user_input" => return Ok(self.ask(args, false).await?.to_string()),
             "exec" | "run_command" | "exec_command" => {
                 let cmd = args["command"]
@@ -359,7 +428,8 @@ impl Turn<'_> {
                     .or_else(|| args["cmd"].as_str())
                     .ok_or_else(|| fail("Missing command"))?;
                 let cwd = args.get("cwd").map(|v| v.as_str().ok_or_else(|| fail("Expected a relative cwd"))).transpose()?;
-                let dir = workbench::exec_directory(&self.work, cwd)?;
+                let (base, rel) = resolve_target(self.opts.mode(), &self.work, &self.opts.prompt, cwd.unwrap_or_default())?;
+                let dir = workbench::exec_directory(&base, Some(&rel))?;
                 // Only answers to our own command prompt can grant shell access.
                 if !self.confirm_exec(cmd, &dir).await? {
                     return Ok("User declined command".into());
@@ -439,7 +509,7 @@ impl Turn<'_> {
                         {"label":"Cancel", "description":"Keep the current workspace"}
                     ]))
                 };
-                if self.approval("workspace", &header, question, options).await? != Some(0) {
+                if self.opts.mode() != PermissionMode::Full && self.approval("workspace", &header, question, options).await? != Some(0) {
                     return Ok("User cancelled workspace switch".into());
                 }
                 let selected = match requested {
@@ -477,12 +547,13 @@ impl Turn<'_> {
         };
         let path = required("path")?;
         self.activity.tool(&call.name, Some(path));
-        let (base, rel) = target(&self.work, &self.opts.prompt, path)?;
+        let (base, rel) = resolve_target(self.opts.mode(), &self.work, &self.opts.prompt, path)?;
         self.check_running()?;
         let reservation = self.reservation;
         let cancelled = || reservation.is_stopped();
         match call.name.as_str() {
             "edit_file" | "write_file" => {
+                if !self.confirm_edit(path, None).await? { return Ok("User declined edit".into()); }
                 let before_file = workbench::read_limited(&base, &rel, 512 * 1024).ok();
                 let diff_allowed = before_file.as_ref().is_none_or(|file| !file.truncated);
                 let before = before_file
@@ -528,10 +599,14 @@ impl Turn<'_> {
             }
             "move_file" => {
                 let destination = required("destination")?;
-                let (dst_base, dst_rel) = target(&self.work, &self.opts.prompt, destination)?;
-                if dst_base != base { return Err(fail("Move destination must stay in the same project")); }
+                let (dst_base, dst_rel) = resolve_target(self.opts.mode(), &self.work, &self.opts.prompt, destination)?;
+                if !self.confirm_edit(path, Some(destination)).await? { return Ok("User declined edit".into()); }
                 self.check_running()?;
-                workbench::move_file(&base, &rel, &dst_rel, &cancelled)?;
+                if base == dst_base {
+                    workbench::move_file(&base, &rel, &dst_rel, &cancelled)?;
+                } else {
+                    workbench::move_between(&base, &rel, &dst_base, &dst_rel, &cancelled)?;
+                }
                 self.emit(json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path},{"kind":"add","path":destination}]}));
                 return Ok("Moved".into());
             }
@@ -712,13 +787,12 @@ impl Turn<'_> {
                     let batch = &calls[start..index];
                     let work = self.work.clone();
                     let prompt = self.opts.prompt.clone();
-                    let network = self.prep.network.clone();
+                    let mode = self.opts.mode();
                     let batch_args: Vec<(String, String)> = batch.iter().map(|call| (call.name.clone(), call.args.clone())).collect();
                     let batch_fut = stream::iter(batch_args.into_iter().map(move |(name, args)| {
                         let work = work.clone();
                         let prompt = prompt.clone();
-                        let network = network.clone();
-                        Self::readonly_tool_at(work, prompt, network, name, args)
+                        Self::readonly_tool_at(work, prompt, mode, name, args)
                     }))
                     .buffered(6)
                     .collect::<Vec<_>>();
@@ -1275,7 +1349,8 @@ mod tests {
     async fn command_approval_scrubs_every_echo_and_never_persists_consent() {
         let tmp = tempfile::tempdir().unwrap();
         let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
-        let (mut session, opts, mut prep) = test_session(&root, String::new(), "openai");
+        let (mut session, mut opts, mut prep) = test_session(&root, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         prep.api_key = "cb_dt_LITERAL".into();
         let (tx, answers) = mpsc::unbounded_channel();
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -1325,7 +1400,8 @@ mod tests {
     async fn command_approval_preserves_shell_operators_and_rejects_multiline_bearer_hiding() {
         let tmp = tempfile::tempdir().unwrap();
         let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
-        let (mut session, opts, mut prep) = test_session(&root, String::new(), "openai");
+        let (mut session, mut opts, mut prep) = test_session(&root, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         prep.api_key = "cb_dt_LITERAL".into();
         let (tx, answers) = mpsc::unbounded_channel();
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -1505,7 +1581,8 @@ mod tests {
         let child = root.join("sub folder");
         std::fs::create_dir(&child).unwrap();
         std::fs::write(child.join("marker.txt"), "inside").unwrap();
-        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let (mut session, mut opts, prep) = test_session(&root, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         let (tx, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
             let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
@@ -1583,14 +1660,15 @@ mod tests {
     async fn every_shell_string_prompts_and_other_or_old_labels_never_approve() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let (mut session, mut opts, prep) = test_session(&root, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         let (tx, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
             let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
             let event: Value = serde_json::from_str(&raw).unwrap();
             let item = &event["item"];
             if item["status"] == "pending" {
-                let label = if item["questions"][0]["question"].as_str().unwrap().ends_with("pwd") { "Run" } else { "Other" };
+                let label = if item["questions"][0]["question"].as_str().unwrap().ends_with("\npwd\n```") { "Run" } else { "Other" };
                 tx.send((item["request"].as_str().unwrap().into(),
                     BTreeMap::from([("run".into(), vec![label.into()])]))).unwrap();
             }
@@ -1633,7 +1711,8 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("next")).unwrap();
         workbench::write(&root, "retain.txt", "initial").unwrap();
-        let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
+        let (mut session, mut opts, prep) = test_session(&root, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         let active = reservation(&opts, &prep);
         assert!(active.allow_task_exec());
         let (tx, answers) = mpsc::unbounded_channel();
@@ -1686,6 +1765,7 @@ mod tests {
             ("en", "Terminal", "Run once", "Allow for this task", "Cancel"),
         ] {
             let (mut session, mut opts, prep) = test_session(&root, String::new(), "openai");
+            opts.permission_mode = Some("ask".into());
             opts.lang = lang.into();
             opts.clarify = Some(false);
             let runs = SharedRuns::default();
@@ -1699,7 +1779,7 @@ mod tests {
                 if item["status"] == "pending" {
                     let q = &item["questions"][0];
                     assert_eq!(q["header"], header);
-                    assert!(q["question"].as_str().unwrap().ends_with("\necho hello"));
+                    assert!(q["question"].as_str().unwrap().ends_with("\necho hello\n```"));
                     let options = q["options"].as_array().unwrap();
                     assert_eq!(options.iter().map(|o| o["label"].as_str().unwrap()).collect::<Vec<_>>(), [once, task, cancel]);
                     let answer = responses.lock().unwrap().next().expect("asked after approval");
@@ -1715,11 +1795,14 @@ mod tests {
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
                 assert!(!turn.reservation.exec_allowed());
+                assert!(!turn.reservation.edits_allowed());
             }
             assert!(turn.tool(&command("exec_command")).await.unwrap().contains("hello"));
             assert!(!turn.reservation.exec_allowed());
+            assert!(!turn.reservation.edits_allowed());
             assert!(turn.tool(&command("exec")).await.unwrap().contains("hello"));
             assert!(turn.reservation.exec_allowed());
+            assert!(!turn.reservation.edits_allowed());
             assert!(turn.tool(&command("run_command")).await.unwrap().contains("hello"));
             assert!(turn.session.turns[0].items.iter()
                 .filter(|item| item["type"] == "question")
@@ -1751,6 +1834,7 @@ mod tests {
         let runs = SharedRuns::default();
         let mut active = reserve(runs.clone(), &prep.owner, &opts.session).unwrap();
         assert!(active.reservation.allow_task_exec());
+        assert!(active.reservation.allow_task_edits());
         active.reservation.begin_builtin();
         assert!(steer(&runs, prep.owner.clone(), update(&opts.session, "queued", false)).unwrap().accepted);
         let deletion = super::super::delete_at(dir.path(), &runs, prep.owner.clone(), opts.session.clone());
@@ -1759,7 +1843,9 @@ mod tests {
             assert!(runs.state().turns[&active.reservation.key].steers.is_empty());
             assert!(!steer(&runs, prep.owner.clone(), update(&opts.session, "late", true)).unwrap().accepted);
             assert!(!active.reservation.exec_allowed());
+            assert!(!active.reservation.edits_allowed());
             assert!(!active.reservation.allow_task_exec());
+            assert!(!active.reservation.allow_task_edits());
             drop(active);
         };
         let (deleted, _) = tokio::join!(deletion, worker);
@@ -2030,6 +2116,29 @@ mod tests {
         seen.await.unwrap();
     }
     #[test]
+    fn full_expands_external_paths_but_never_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let work = dir.join("repo");
+        std::fs::create_dir(&work).unwrap();
+        let path = dir.join("folder/report.md");
+        let resolve = |mode, path: &Path| resolve_target(mode, &work, "", path.to_str().unwrap());
+        assert!(resolve(PermissionMode::Workspace, &path).is_err());
+        let (base, rel) = resolve(PermissionMode::Full, &path).unwrap();
+        workbench::write(&base,&rel,"ok").unwrap();
+        assert_eq!(workbench::read(&base,&rel).unwrap().content,"ok");
+        let (base, rel) = resolve(PermissionMode::Full, &dir).unwrap();
+        assert_eq!(workbench::exec_directory(&base,Some(&rel)).unwrap(),dir);
+        for name in ["credentials.backup","auth.json",".env.dev",".aws/config","keys/file",".npmrc",".netrc",".cloudborne-desktop/log"] {
+            assert!(resolve(PermissionMode::Full, &dir.join(name)).is_err());
+        }
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(dir.join("folder"),dir.join("link")).unwrap();
+            assert!(resolve(PermissionMode::Full, &dir.join("link/report.md")).is_err());
+        }
+    }
+
+    #[test]
     fn explicit_reference_is_exact_and_does_not_extend_to_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let h = dir.path().canonicalize().unwrap();
@@ -2072,6 +2181,7 @@ mod tests {
         std::fs::create_dir(work_b.join(".cloudborne-desktop")).unwrap();
 
         let (mut session, mut opts, prep) = test_session(&work_a, String::new(), "openai");
+        opts.permission_mode = Some("ask".into());
         opts.lang = "zh-CN".into();
         session.account_id = Some(prep.owner.account_id);
         session.origin = Some(prep.owner.origin.clone());
@@ -2087,7 +2197,7 @@ mod tests {
                 let req = event["item"]["request"].as_str().unwrap().to_owned();
                 let q = &event["item"]["questions"][0];
                 let id = q["id"].as_str().unwrap();
-                let label = match id { "delete" => "确认删除", "workspace" => "确认切换", _ => unreachable!() };
+                let label = match id { "edit" => "允许本次", "delete" => "确认删除", "workspace" => "确认切换", _ => unreachable!() };
                 assert_eq!(q["options"][0]["label"], label);
                 tx.send((req, BTreeMap::from([(id.into(), vec![label.into()])]))).unwrap();
             }
@@ -2138,7 +2248,7 @@ mod tests {
         let disk = store::load_visible(&root_store, &opts.session, &prep.owner).unwrap();
         let approvals: Vec<_> = disk.turns[0].items.iter().filter(|i| i["type"] == "question").collect();
         assert_eq!(disk.turns[0].workspace_changed, Some(true));
-        assert_eq!(approvals.len(), 2);
+        assert_eq!(approvals.len(), 3);
         assert!(approvals.iter().all(|item| item["status"] == "answered" && item.get("answers").is_none()));
         assert_eq!(turn.work, work_b);
         assert_eq!(turn.session.workdir.as_deref(), Some(work_b.to_string_lossy().as_ref()));
@@ -2175,7 +2285,8 @@ mod tests {
                 json!({"type":"response.completed"}),
             ]),
         ]).await;
-        let (mut session, opts, prep) = test_session(&root, origin, "openai");
+        let (mut session, mut opts, prep) = test_session(&root, origin, "openai");
+        opts.permission_mode = Some("ask".into());
         let (_tx, stop) = oneshot::channel();
         let (tx, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
@@ -2183,7 +2294,7 @@ mod tests {
             let event: Value = serde_json::from_str(&raw).unwrap();
             let item = &event["item"];
             if item["status"] == "pending" {
-                assert!(item["questions"][0]["question"].as_str().unwrap().ends_with("pwd"));
+                assert!(item["questions"][0]["question"].as_str().unwrap().ends_with("\npwd\n```"));
                 tx.send((item["request"].as_str().unwrap().into(),
                     BTreeMap::from([("run".into(), vec!["Run once".into()])]))).unwrap();
             }

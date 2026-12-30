@@ -321,7 +321,7 @@ fn configure(
                     "--setting-sources",
                     "user",
                     "--permission-mode",
-                    "acceptEdits",
+                    opts.mode().claude(),
                     "--model",
                     &opts.model,
                 ]);
@@ -349,9 +349,12 @@ fn configure(
                     "--model",
                     &opts.model,
                     "--mode",
-                    "accept-edits",
+                    opts.mode().antigravity(),
                     "--print",
                 ]);
+            if opts.mode() == super::PermissionMode::Full {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             fsx::write_private(
                 &tools::antigravity::settings_path(home),
                 r#"{"modelProvider":"gemini"}"#,

@@ -81,7 +81,7 @@ pub fn directory(dir: &str) -> Result<PathBuf> {
 pub(crate) fn sensitive(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with(".env")
+        name.starts_with(".env") || name.starts_with("credentials")
             || matches!(
                 name.as_str(),
                 ".ssh"
@@ -323,9 +323,9 @@ fn with_target_lock<T>(root: &Path, rel: &str, op: impl FnOnce() -> Result<T>) -
     op()
 }
 
-fn with_two_target_locks<T>(root: &Path, from: &str, to: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
+fn with_two_target_locks<T>(root: &Path, from: &str, dest_root: &Path, to: &str, op: impl FnOnce() -> Result<T>) -> Result<T> {
     let (from_key, from_lock) = target_lock(root, from, false)?;
-    let (to_key, to_lock) = target_lock(root, to, true)?;
+    let (to_key, to_lock) = target_lock(dest_root, to, true)?;
     if from_key == to_key { return Err(fail("Source and destination are the same file")); }
     if from_key < to_key {
         let _first = from_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -823,13 +823,17 @@ pub fn delete_file(root: &Path, rel: &str, cancelled: &dyn Fn() -> bool) -> Resu
 }
 
 pub fn move_file(root: &Path, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    move_between(root, from, root, to, cancelled)
+}
+
+pub(crate) fn move_between(root: &Path, from: &str, dest_root: &Path, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
     check_agent_path(from)?; check_agent_path(to)?;
-    with_two_target_locks(root, from, to, || {
+    with_two_target_locks(root, from, dest_root, to, || {
         check_cancelled(cancelled)?;
         let src = resolve(root, from, false)?;
-        let dst = resolve(root, to, true)?;
+        let dst = resolve(dest_root, to, true)?;
         let meta = fs::symlink_metadata(&src).map_err(|e| Error::io(&src, e))?;
-        if linked(&meta) || !meta.is_file() || dst == root { return Err(fail("Expected regular files")); }
+        if linked(&meta) || !meta.is_file() || dst == dest_root { return Err(fail("Expected regular files")); }
         if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?; }
         check_cancelled(cancelled)?;
         match move_exclusive(&src, &dst) {

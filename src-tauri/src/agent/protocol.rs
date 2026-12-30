@@ -96,8 +96,8 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
             json!({"path":path,"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","required":["old_string","new_string"],"properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}}}}),
             vec!["path"]),
         ("write_file","Create or replace a project text file",json!({"path":path,"content":{"type":"string"}}),vec!["path","content"]),
-        ("exec","Run a terminal command in the project with user confirmation",json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":5,"maximum":600},"cwd":{"type":"string","description":"Optional relative project subdirectory"}}),vec!["command"]),
-        ("delete_file","Delete one project file after confirmation",json!({"path":path}),vec!["path"]),
+        ("exec","Run a terminal command in the project subject to the active permission mode",json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":5,"maximum":600},"cwd":{"type":"string","description":"Optional relative project subdirectory"}}),vec!["command"]),
+        ("delete_file","Delete one file under the active permission mode",json!({"path":path}),vec!["path"]),
         ("move_file","Move one project file to another project path",json!({"path":path,"destination":path}),vec!["path","destination"]),
         ("todo_write","Replace the task checklist",json!({"items":{"type":"array","items":{"type":"object","required":["text","completed"],"properties":{"text":{"type":"string"},"completed":{"type":"boolean"}}}},"todos":{"type":"array","items":{"type":"object"}}}),vec!["items"]),
         ("web_fetch","Fetch public HTTP or HTTPS content as plain text",json!({"url":{"type":"string"}}),vec!["url"]),
@@ -320,7 +320,9 @@ fn previous_reply(turn: &store::Turn) -> String {
                         || matches!((id.as_str(), s(&q["header"])),
                             ("run", "Terminal" | "终端命令")
                             | ("workspace", "Workspace" | "工作区")
-                            | ("delete", "Delete file" | "删除文件"))) {
+                            | ("delete", "Delete file" | "删除文件")
+                            | ("edit", "Edit file" | "编辑文件")
+                            | ("web", "Web access" | "访问网络"))) {
                         continue;
                     }
                     let label = question.and_then(|q| q["question"].as_str()).unwrap_or(id);
