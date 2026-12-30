@@ -10,6 +10,8 @@ mod permissions;
 use permissions::PermissionMode;
 pub mod catalog;
 mod instructions;
+pub mod skills;
+pub mod memory;
 mod runtime;
 pub mod store;
 

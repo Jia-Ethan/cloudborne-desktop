@@ -99,7 +99,7 @@ pub(crate) fn sensitive(path: &Path) -> bool {
     })
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

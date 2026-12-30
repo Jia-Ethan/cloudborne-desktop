@@ -85,6 +85,9 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
         }}
     });
     [
+        ("read_skill","Read instructions for a discovered skill by id",json!({"id":{"type":"string"}}),vec!["id"]),
+        ("memory_read","Read stored preferences and project conventions",json!({"scope":{"type":"string","enum":["global","project"]}}),vec![]),
+        ("memory_write","Replace one memory scope with durable user preferences or conventions. Read first, preserve relevant notes and omit secrets.",json!({"scope":{"type":"string","enum":["global","project"]},"content":{"type":"string"}}),vec!["scope","content"]),
         ("list_files","List one project directory",json!({"path":path}),vec![]),
         ("glob","Find up to 200 sorted project-relative file paths recursively. Use *, ? or ** for directories. Match the pattern relative to path or a bare filename pattern at any depth.",
             json!({"pattern":{"type":"string"},"path":path}),vec!["pattern"]),
@@ -475,7 +478,7 @@ impl<'a> Activity<'a> {
             "edit_file" | "write_file" | "delete_file" | "move_file" => "editing",
             "exec" | "run_command" | "exec_command" => "command",
             "request_user_input" | "set_workspace" => "asking",
-            "todo_write" => "thinking",
+            "todo_write" | "memory_write" => "thinking",
             _ => "exploring",
         };
         let target = target.map(|v| {
@@ -2139,8 +2142,9 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(tools.len(), 13);
+            assert_eq!(tools.len(), 16);
             for (name, required) in [
+                ("read_skill",json!(["id"])), ("memory_read",json!([])), ("memory_write",json!(["scope","content"])),
                 ("list_files", json!([])), ("glob", json!(["pattern"])), ("grep", json!(["query"])),
                 ("read_file", json!(["path"])), ("edit_file", json!(["path"])),
                 ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),

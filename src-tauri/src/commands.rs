@@ -1554,6 +1554,29 @@ pub async fn agent_update_session(s: State<'_, Session>, id: String, patch: agen
 }
 
 #[tauri::command]
+pub async fn agent_list_skills(workdir: Option<String>) -> Result<Vec<agent::skills::SkillInfo>> {
+    let project = agent::memory::project(&agent::root(), workdir.as_deref())?;
+    tokio::task::spawn_blocking(move || agent::skills::list(project.as_deref()))
+        .await.map_err(|_| Error::Other("Skill scan failed".into()))
+}
+
+#[tauri::command]
+pub async fn agent_memory_get(s: State<'_, Session>, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?;
+    let root = agent::root();
+    let work = agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").snapshot()
+}
+
+#[tauri::command]
+pub async fn agent_memory_save(s: State<'_, Session>, scope: String, workdir: Option<String>, content: String) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?;
+    let root = agent::root();
+    let work = agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").save(&scope,&content)
+}
+
+#[tauri::command]
 pub async fn agent_set_workdir(
     s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, workdir: String,
 ) -> Result<agent::Summary> {

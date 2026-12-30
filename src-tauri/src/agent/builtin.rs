@@ -414,6 +414,28 @@ impl Turn<'_> {
         })
     }
 
+    fn project(&self) -> Option<&Path> {
+        (!store::is_scratch_workdir(self.root, Some(&self.work.to_string_lossy()))).then_some(self.work.as_path())
+    }
+
+    fn memory(&self) -> super::memory::Memory<'_> {
+        super::memory::Memory::new(self.root, &self.prep.owner, self.project(), &self.api_key)
+    }
+
+    fn read_context(&self, name: &str, args: &Value) -> Result<String> {
+        if name == "read_skill" {
+            let id = args["id"].as_str().ok_or_else(||fail("Missing skill id"))?;
+            return super::skills::read(self.project(),id);
+        }
+        let snapshot = self.memory().snapshot()?;
+        match args.get("scope").and_then(Value::as_str) {
+            Some("global") => Ok(snapshot.global),
+            Some("project") => Ok(snapshot.project),
+            None => Ok(json!(snapshot).to_string()),
+            _ => Err(fail("Use scope global or project")),
+        }
+    }
+
     async fn tool(&mut self, call: &Call) -> Result<String> {
         self.check_running()?;
         if Self::readonly(&call.name) {
@@ -429,6 +451,19 @@ impl Turn<'_> {
             arguments(&call.name,&call.args)?;
         let id = uid();
         match call.name.as_str() {
+            "read_skill" | "memory_read" => {
+                self.activity.tool(&call.name,args["id"].as_str());
+                return self.read_context(&call.name,&args);
+            }
+            "memory_write" => {
+                self.activity.tool("memory_write",None);
+                let scope = args["scope"].as_str().ok_or_else(|| fail("Missing scope"))?;
+                let content = args["content"].as_str().ok_or_else(|| fail("Missing content"))?;
+                self.memory().save(scope,content)?;
+                let summary = protocol::scrub_with_key(content,&self.api_key).chars().take(200).collect::<String>();
+                self.emit(json!({"id":id,"type":"memory_update","scope":scope,"summary":summary}));
+                return Ok("Memory saved".into());
+            }
             "web_fetch" => {
                 let url = args["url"].as_str().ok_or_else(|| fail("Missing URL"))?;
                 if !self.confirm_web(url).await? { return Ok("User declined web access".into()); }
@@ -2092,7 +2127,7 @@ mod tests {
             let instruction_text = instructions.as_str().or_else(|| instructions[0]["text"].as_str()).unwrap();
             assert!(instruction_text.contains("Make reasonable assumptions"));
             let tools = request["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 12);
+            assert_eq!(tools.len(), 15);
             assert!(tools.iter().all(|tool| tool["name"] != "request_user_input"));
             assert!(tools.iter().any(|tool| tool["name"] == "exec"));
             assert_eq!(session.turns[0].items[usize::from(vendor != "openai")]["kind"], "list");
