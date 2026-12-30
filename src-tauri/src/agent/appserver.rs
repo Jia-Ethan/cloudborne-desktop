@@ -18,7 +18,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, timeout, Instant};
 
-use super::{classify, instructions, store, upsert, Event, Outcome, Prepared, SendOptions};
+use super::{classify, instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
 use crate::error::{Error, Result};
 
 /// The user's answer to a question: the request it answers, and the chosen
@@ -112,7 +112,19 @@ pub fn convert(item: &Value, done: bool, ms: Option<i64>) -> Option<Value> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|c| json!({ "path": c.get("path").cloned().unwrap_or_default(), "kind": c.pointer("/kind/type").cloned().unwrap_or_else(|| "update".into()) }))
+                .map(|c| {
+                    let mut change = json!({ "path": c.get("path").cloned().unwrap_or_default(), "kind": c.pointer("/kind/type").cloned().unwrap_or_else(|| "update".into()) });
+                    if let Some(diff) = c.get("diff").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                        let scrubbed = protocol::scrub(diff);
+                        if scrubbed.len() <= 16 * 1024 {
+                            change["diff"] = scrubbed.into();
+                        }
+                        for key in ["additions", "deletions"] {
+                            if let Some(count) = c.get(key).and_then(Value::as_u64) { change[key] = count.into(); }
+                        }
+                    }
+                    change
+                })
                 .collect();
             json!({ "id": id, "type": "file_change", "changes": changes, "status": status(item, done) })
         }
@@ -551,12 +563,12 @@ mod tests {
         assert_eq!(c, json!({"id": "c1", "type": "command_execution", "command": "ls", "aggregated_output": "", "exit_code": null, "status": "in_progress"}));
 
         let f = convert(
-            &json!({"type": "fileChange", "id": "f1", "status": "completed", "changes": [{"path": "/a", "diff": "+x", "kind": {"type": "add"}}, {"path": "/b", "diff": "", "kind": {"type": "update", "move_path": null}}]}),
+            &json!({"type": "fileChange", "id": "f1", "status": "completed", "changes": [{"path": "/a", "diff": "+x", "additions": 1, "deletions": 0, "kind": {"type": "add"}}, {"path": "/b", "diff": "", "kind": {"type": "update", "move_path": null}}]}),
             true,
             None,
         )
         .unwrap();
-        assert_eq!(f["changes"], json!([{"path": "/a", "kind": "add"}, {"path": "/b", "kind": "update"}]));
+        assert_eq!(f["changes"], json!([{"path": "/a", "kind": "add", "diff": "+x", "additions": 1, "deletions": 0}, {"path": "/b", "kind": "update"}]));
         assert_eq!(f["status"], "completed");
 
         assert_eq!(convert(&json!({"type": "webSearch", "id": "w", "query": "q"}), true, None).unwrap()["query"], "q");

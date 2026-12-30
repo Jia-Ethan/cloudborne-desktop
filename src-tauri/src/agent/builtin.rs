@@ -1,6 +1,6 @@
 use super::{
     appserver::{self, emit, Answer},
-    protocol::{todo_result, Activity, Call, Wire},
+    protocol::{self, todo_result, Activity, Call, Wire},
     instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
 };
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{json, Value};
 use futures_util::stream::{self, StreamExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 use tauri::ipc::Channel;
 use tokio::sync::{mpsc, oneshot};
 
@@ -464,6 +465,11 @@ impl Turn<'_> {
         let cancelled = || reservation.is_stopped();
         match call.name.as_str() {
             "edit_file" | "write_file" => {
+                let before_file = workbench::read_limited(&base, &rel, 512 * 1024).ok();
+                let diff_allowed = before_file.as_ref().is_none_or(|file| !file.truncated);
+                let before = before_file
+                    .filter(|file| !file.truncated)
+                    .map(|f| f.content);
                 let kind = if call.name == "edit_file" {
                     let edits: Vec<workbench::EditSpec> = if let Some(edits) = args.get("edits").and_then(Value::as_array) {
                         serde_json::from_value(Value::Array(edits.clone())).map_err(|_| fail("Invalid edits"))?
@@ -479,10 +485,19 @@ impl Turn<'_> {
                 } else {
                     workbench::write_with_kind(&base, &rel, required("content")?, &cancelled)?
                 };
+                let diff = diff_allowed.then(|| workbench::read_limited(&base, &rel, 512 * 1024).ok()
+                    .filter(|file| !file.truncated)
+                    .and_then(|after| workbench::compact_diff(path, before.as_deref(), &after.content)))
+                    .flatten()
+                    .map(|(diff, additions, deletions)| json!({
+                        "diff": protocol::scrub(&diff), "additions": additions, "deletions": deletions,
+                    }));
+                let mut change = json!({"kind":kind,"path":path});
+                if let Some(diff) = diff { change.as_object_mut().unwrap().extend(diff.as_object().unwrap().clone()); }
                 emit(
                     self.session,
                     self.ch,
-                    json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":kind,"path":path}]}),
+                    json!({"type":"file_change","status":"completed","id":id,"changes":[change]}),
                 );
                 return Ok("Saved".into());
             }
@@ -543,20 +558,27 @@ impl Turn<'_> {
                 system = self.system_prompt().await?;
                 system_work = self.work.clone();
             }
-            let reasoning = uid();
+            let mut reasoning = uid();
+            let mut reasoning_started = Instant::now();
+            let mut reasoning_active = false;
             let message = uid();
-            let reply = tokio::select! {
+            let reply_result = tokio::select! {
                 biased;
                 steers = self.reservation.interrupted() => {
                     // Dropping the stream discards incomplete calls and signatures.
                     // Only visible assistant text belongs in the next request.
                     let mut partial = String::new();
                     for item in &mut self.session.turns.last_mut().unwrap().items {
-                        if item["id"] == message || item["id"] == reasoning {
+                        if (item["id"] == message || item["id"] == reasoning)
+                            && item["status"] == "in_progress"
+                        {
                             if item["id"] == message {
                                 partial = item["text"].as_str().unwrap_or_default().to_owned();
                             }
                             item["status"] = "stopped".into();
+                            if item["id"] == reasoning && item["type"] == "reasoning" {
+                                item["duration_ms"] = json!(reasoning_started.elapsed().as_millis().max(1) as u64);
+                            }
                             let _ = self.ch.send(Event::Item { item: item.clone() });
                         }
                     }
@@ -564,18 +586,43 @@ impl Turn<'_> {
                     continue;
                 }
                 result = wire.stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
-                    let id = if kind == "reasoning" {
-                        &reasoning
-                    } else {
-                        &message
-                    };
-                    appserver::append(self.session, self.ch, id, kind, "text", text);
-                }) => result?,
+                    match kind {
+                        "reasoning" => {
+                            if !reasoning_active {
+                                reasoning = uid();
+                                reasoning_started = Instant::now();
+                                reasoning_active = true;
+                            }
+                            appserver::append(self.session, self.ch, &reasoning, "reasoning", "text", text);
+                        }
+                        "reasoning_end" => {
+                            if reasoning_active {
+                                let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
+                                emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or(""),"status":"completed","duration_ms":duration_ms}));
+                                reasoning_active = false;
+                            }
+                        }
+                        _ => appserver::append(self.session, self.ch, &message, kind, "text", text),
+                    }
+                }) => result,
             };
-            for (id, kind, text) in [
-                (reasoning, "reasoning", &reply.reasoning),
-                (message, "agent_message", &reply.text),
-            ] {
+            let reply = match reply_result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if reasoning_active {
+                        let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
+                        let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();
+                        emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":text,"status":"stopped","duration_ms":duration_ms}));
+                    }
+                    return Err(error);
+                }
+            };
+            if reasoning_active {
+                let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
+                let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();
+                emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":text,"status":"completed","duration_ms":duration_ms}));
+            }
+            for (id, kind, text) in [(message, "agent_message", &reply.text)] {
                 if !text.is_empty() {
                     emit(
                         self.session,
@@ -1123,7 +1170,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("sub/a.rs")).unwrap(), "top\nchanged\nbottom\n");
         let item = turn.session.turns[0].items.last().unwrap();
         assert_eq!(item["type"], "file_change");
-        assert_eq!(item["changes"], json!([{"kind":"update","path":"sub/a.rs"}]));
+        assert_eq!(item["changes"][0]["kind"], "update");
+        assert_eq!(item["changes"][0]["path"], "sub/a.rs");
+        assert_eq!(item["changes"][0]["additions"], 1);
+        assert_eq!(item["changes"][0]["deletions"], 1);
+        assert!(item["changes"][0]["diff"].as_str().unwrap().contains("-Find.me"));
         workbench::write(&root, "long", &"\"一\n".repeat(50000)).unwrap();
         let result = turn.tool(&call("read_file", json!({"path":"long"}))).await.unwrap();
         assert!(result.len() <= TOOL_LIMIT);

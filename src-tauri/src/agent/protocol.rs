@@ -165,7 +165,7 @@ fn adaptive_claude(model: &str) -> bool {
 
 // Redact before shortening or serializing so escaped whitespace or a
 // length cutoff cannot leave a token fragment in a transcript or failure.
-fn scrub(text: &str) -> String {
+pub(super) fn scrub(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
@@ -488,7 +488,13 @@ pub(super) struct Reply {
     pub calls: BTreeMap<u64, Call>,
     // Signed thinking blocks are opaque to the client. Replay each separately.
     thinking_blocks: BTreeMap<u64, (String, String)>,
+    redacted_thinking: BTreeMap<u64, String>,
     response_items: Vec<Value>,
+    reasoning_streamed: bool,
+    reasoning_open: bool,
+    inline_think: bool,
+    inline_pending: String,
+    response_summary_parts: usize,
     complete: bool,
 }
 
@@ -706,12 +712,16 @@ impl Wire {
                 let mut messages = vec![json!({"role":"system","content":system})];
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
-                if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen") {
+                if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen" | "mimo" | "hunyuan") {
                     let level = effort(opts);
-                    if matches!(level, "high" | "xhigh") || (prep.vendor == "deepseek" && level == "medium") {
+                    if matches!(level, "medium" | "high" | "xhigh") {
                         body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && level == "xhigh" { "max" } else { level });
                     }
-                    if prep.vendor == "deepseek" && matches!(level, "medium" | "high" | "xhigh") || prep.vendor == "zhipu" && matches!(level, "high" | "xhigh") {
+                    if prep.vendor == "qwen" && matches!(level, "medium" | "high" | "xhigh") {
+                        body["enable_thinking"] = true.into();
+                    }
+                    if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "mimo" | "hunyuan")
+                        && matches!(level, "medium" | "high" | "xhigh") {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
@@ -728,7 +738,7 @@ impl Wire {
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 } else if prep.vendor == "grok" {
                     let level = effort(opts);
-                    body["reasoning"] = json!({"effort": if level == "xhigh" { "high" } else { level }});
+                    body["reasoning"] = json!({"effort": if level == "xhigh" { "high" } else { level }, "summary":"auto"});
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 }
                 "/v1/responses"
@@ -755,7 +765,7 @@ impl Wire {
                     let level = effort(opts);
                     if adaptive_claude(&model) {
                         let xhigh = if model.contains("mythos-preview") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
-                        body["thinking"] = json!({"type":"adaptive"});
+                        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
                         body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
                     } else if matches!(level, "medium" | "high" | "xhigh") {
                         body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, _ => 16384 }});
@@ -764,6 +774,12 @@ impl Wire {
                     let level = effort(opts);
                     body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":level});
                     body["reasoning_effort"] = level.into();
+                    body["thinking"] = json!({"type":"enabled","budget_tokens":match level {
+                        "low" => 1024,
+                        "medium" => 4096,
+                        "high" => 12288,
+                        _ => 24576,
+                    }});
                 }
                 "/v1/messages"
             }
@@ -843,7 +859,7 @@ impl Wire {
             }
         }
         if !reply.complete
-            || (reply.text.is_empty() && reply.calls.is_empty())
+            || (reply.text.is_empty() && reply.inline_pending.is_empty() && reply.calls.is_empty())
             || reply
                 .calls
                 .values()
@@ -851,6 +867,8 @@ impl Wire {
         {
             return Err(invalid().into());
         }
+        reply.finish_inline(activity, &mut emit);
+        reply.finish_reasoning(&mut emit);
         Ok(reply)
     }
 
@@ -882,9 +900,17 @@ impl Wire {
             }
             Self::Messages => {
                 let mut blocks = vec![];
+                let mut message_blocks: Vec<(u64, Value)> = reply.redacted_thinking.iter()
+                    .map(|(index, data)| (*index, json!({"type":"redacted_thinking","data":data})))
+                    .chain(reply.thinking_blocks.iter().filter_map(|(index, (thinking, signature))| {
+                        (!signature.is_empty()).then(|| (*index, json!({"type":"thinking","thinking":thinking,"signature":signature})))
+                    }))
+                    .collect();
+                message_blocks.sort_by_key(|(index, _)| *index);
+                for (_, block) in message_blocks { blocks.push(block); }
                 for (thinking, signature) in reply.thinking_blocks.values() {
-                    if !signature.is_empty() {
-                        blocks.push(json!({"type":"thinking","thinking":thinking,"signature":signature}));
+                    if signature.is_empty() && !thinking.is_empty() {
+                        blocks.push(json!({"type":"thinking","thinking":thinking}));
                     }
                 }
                 if !reply.text.is_empty() {
@@ -1001,6 +1027,96 @@ impl From<Error> for StreamError {
 }
 
 impl Reply {
+    fn finish_reasoning(&mut self, emit: &mut impl FnMut(&'static str, &str)) {
+        if self.reasoning_open {
+            self.reasoning_open = false;
+            emit("reasoning_end", "");
+        }
+    }
+
+    fn emit_reasoning(&mut self, text: &str, activity: &mut Activity<'_>, emit: &mut impl FnMut(&'static str, &str)) {
+        if text.is_empty() { return; }
+        activity.text("thinking", text);
+        self.reasoning.push_str(text);
+        self.reasoning_streamed = true;
+        self.reasoning_open = true;
+        emit("reasoning", text);
+    }
+
+    fn finish_inline(&mut self, activity: &mut Activity<'_>, emit: &mut impl FnMut(&'static str, &str)) {
+        if self.inline_pending.is_empty() { return; }
+        let pending = std::mem::take(&mut self.inline_pending);
+        if self.inline_think { self.emit_reasoning(&pending, activity, emit); }
+        else if !pending.is_empty() {
+            activity.text("responding", &pending);
+            self.text.push_str(&pending);
+            emit("agent_message", &pending);
+        }
+        if self.inline_think { self.inline_think = false; self.finish_reasoning(emit); }
+    }
+
+    fn inline_content(&mut self, chunk: &str, activity: &mut Activity<'_>, emit: &mut impl FnMut(&'static str, &str)) {
+        if chunk.is_empty() { return; }
+        self.inline_pending.push_str(chunk);
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+        loop {
+            if self.inline_think {
+                if let Some(end) = self.inline_pending.find(CLOSE) {
+                    let reasoning = self.inline_pending[..end].to_owned();
+                    self.inline_pending.drain(..end + CLOSE.len());
+                    self.emit_reasoning(&reasoning, activity, emit);
+                    self.inline_think = false;
+                    self.finish_reasoning(emit);
+                    continue;
+                }
+                let keep = CLOSE.len() - 1;
+                if self.inline_pending.len() > keep {
+                    let n = self.inline_pending.len() - keep;
+                    let reasoning = self.inline_pending[..n].to_owned();
+                    self.inline_pending.drain(..n);
+                    self.emit_reasoning(&reasoning, activity, emit);
+                }
+            } else if let Some(start) = self.inline_pending.find(OPEN) {
+                let visible = self.inline_pending[..start].to_owned();
+                self.inline_pending.drain(..start + OPEN.len());
+                if !visible.is_empty() {
+                    activity.text("responding", &visible);
+                    self.text.push_str(&visible);
+                    emit("agent_message", &visible);
+                }
+                self.inline_think = true;
+            } else {
+                if let Some(pos) = self.inline_pending.rfind('<') {
+                    let visible = self.inline_pending[..pos].to_owned();
+                    self.inline_pending.drain(..pos);
+                    if !visible.is_empty() {
+                        activity.text("responding", &visible);
+                        self.text.push_str(&visible);
+                        emit("agent_message", &visible);
+                    }
+                } else {
+                    let visible = std::mem::take(&mut self.inline_pending);
+                    activity.text("responding", &visible);
+                    self.text.push_str(&visible);
+                    emit("agent_message", &visible);
+                }
+                break;
+            }
+        }
+    }
+
+    fn reasoning_value(v: &Value) -> String {
+        if let Some(text) = v.as_str() { return text.to_owned(); }
+        v.as_array().into_iter().flatten().filter_map(|part| {
+            part.get("text").and_then(Value::as_str).or_else(|| part.get("summary").and_then(Value::as_str))
+        }).collect::<Vec<_>>().join("")
+    }
+
+    fn response_summary(item: &Value) -> String {
+        Self::reasoning_value(item.get("summary").or_else(|| item.get("content")).unwrap_or(&Value::Null))
+    }
+
     fn accept(
         &mut self,
         wire: Wire,
@@ -1016,7 +1132,7 @@ impl Reply {
             return Err(stream_failure(v, api_key));
         }
         let mut text = "";
-        let mut thinking = "";
+        let mut thinking = String::new();
         match wire {
             Wire::Chat => {
                 let choice = &v["choices"][0];
@@ -1026,8 +1142,11 @@ impl Reply {
                     &choice["message"]
                 };
                 text = s(&d["content"]);
-                thinking = s(&d["reasoning_content"]);
+                thinking = Self::reasoning_value(d.get("reasoning_content").unwrap_or(&Value::Null));
+                if thinking.is_empty() { thinking = Self::reasoning_value(d.get("reasoning").unwrap_or(&Value::Null)); }
+                if thinking.is_empty() { thinking = Self::reasoning_value(d.get("reasoning_details").unwrap_or(&Value::Null)); }
                 for (i, t) in d["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                    self.finish_reasoning(emit);
                     let call = self
                         .calls
                         .entry(t["index"].as_u64().unwrap_or(i as u64))
@@ -1047,10 +1166,15 @@ impl Reply {
                 let index = v["output_index"].as_u64().unwrap_or(0);
                 match kind {
                     "response.output_text.delta" => text = s(&v["delta"]),
-                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                        thinking = s(&v["delta"])
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => thinking = s(&v["delta"]).to_owned(),
+                    "response.reasoning_summary_part.added" => {
+                        if self.response_summary_parts > 0 { thinking.push_str("\n\n"); }
+                        let part = if v["part"].is_null() { &v["summary"] } else { &v["part"] };
+                        thinking.push_str(&Self::response_summary(part));
+                        self.response_summary_parts += 1;
                     }
                     "response.function_call_arguments.delta" => {
+                        self.finish_reasoning(emit);
                         self.calls.entry(index).or_default().arguments(s(&v["delta"]), false, activity);
                     }
                     "response.function_call_arguments.done" => {
@@ -1061,10 +1185,14 @@ impl Reply {
                     "response.output_item.added" | "response.output_item.done" => {
                         let item = &v["item"];
                         if item["type"] == "function_call" {
+                            self.finish_reasoning(emit);
                             self.calls.entry(index).or_default().response_item(item, activity);
                         }
                         if kind == "response.output_item.done" {
                             self.response_items.push(item.clone());
+                            if !self.reasoning_streamed && item["type"] == "reasoning" {
+                                thinking = Self::response_summary(item);
+                            }
                         }
                     }
                     "response.completed" => {
@@ -1072,6 +1200,13 @@ impl Reply {
                         if let Some(items) = v["response"]["output"].as_array() {
                             self.response_items = items.clone();
                             for (i, item) in items.iter().enumerate() {
+                                if !self.reasoning_streamed && item["type"] == "reasoning" {
+                                    let summary = Self::response_summary(item);
+                                    if !summary.is_empty() {
+                                        if !thinking.is_empty() { thinking.push_str("\n\n"); }
+                                        thinking.push_str(&summary);
+                                    }
+                                }
                                 if item["type"] == "function_call" {
                                     let index = self.calls.iter().find(|(_, c)| c.id == item["call_id"])
                                         .map_or(i as u64, |(&index, _)| index);
@@ -1096,10 +1231,14 @@ impl Reply {
                     "content_block_start" => {
                         let b = &v["content_block"];
                         if b["type"] == "thinking" {
-                            thinking = s(&b["thinking"]);
-                            self.thinking_blocks.insert(index, (thinking.into(), s(&b["signature"]).into()));
+                            thinking = s(&b["thinking"]).to_owned();
+                            self.thinking_blocks.insert(index, (thinking.clone(), s(&b["signature"]).into()));
+                        }
+                        if b["type"] == "redacted_thinking" {
+                            self.redacted_thinking.insert(index, s(&b["data"]).to_owned());
                         }
                         if b["type"] == "tool_use" {
+                            self.finish_reasoning(emit);
                             let args = if b["input"].as_object().is_some_and(|v| !v.is_empty()) {
                                 b["input"].to_string()
                             } else {
@@ -1115,8 +1254,8 @@ impl Reply {
                     "content_block_delta" => match s(&d["type"]) {
                         "text_delta" => text = s(&d["text"]),
                         "thinking_delta" => {
-                            thinking = s(&d["thinking"]);
-                            self.thinking_blocks.entry(index).or_default().0.push_str(thinking);
+                            thinking = s(&d["thinking"]).to_owned();
+                            self.thinking_blocks.entry(index).or_default().0.push_str(&thinking);
                         }
                         "signature_delta" => self.thinking_blocks.entry(index).or_default().1.push_str(s(&d["signature"])),
                         "input_json_delta" => self
@@ -1127,6 +1266,9 @@ impl Reply {
                         _ => (),
                     },
                     "content_block_stop" => {
+                        if self.thinking_blocks.contains_key(&index) {
+                            self.finish_reasoning(emit);
+                        }
                         if let Some(call) = self.calls.get_mut(&index) {
                             if call.args.is_empty() {
                                 call.args = "{}".into();
@@ -1140,14 +1282,16 @@ impl Reply {
             }
         }
         if !thinking.is_empty() {
-            activity.text("thinking", thinking);
-            self.reasoning.push_str(thinking);
-            emit("reasoning", thinking);
+            self.emit_reasoning(&thinking, activity, emit);
         }
         if !text.is_empty() {
-            activity.text("responding", text);
-            self.text.push_str(text);
-            emit("agent_message", text);
+            if self.reasoning_open { self.finish_reasoning(emit); }
+            if wire == Wire::Chat { self.inline_content(text, activity, emit); }
+            else {
+                activity.text("responding", text);
+                self.text.push_str(text);
+                emit("agent_message", text);
+            }
         }
         Ok(())
     }
@@ -1226,6 +1370,39 @@ mod tests {
             assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"streamed_chars":chars}));
         }
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn chat_reasoning_variants_and_inline_think_are_streamed_without_tags() {
+        let (ch, _events) = activities();
+        let mut activity = Activity::new(&ch);
+        let mut reply = Reply::default();
+        let mut out = Vec::new();
+        for value in [
+            json!({"choices":[{"delta":{"reasoning":"one"}}]}),
+            json!({"choices":[{"delta":{"reasoning_details":[{"text":"two"}]}}]}),
+            json!({"choices":[{"delta":{"content":"answer <thi"}}]}),
+            json!({"choices":[{"delta":{"content":"nk>hidden</think>done"},"finish_reason":"stop"}]}),
+        ] {
+            reply.accept(Wire::Chat, &value, "", &mut activity, &mut |kind, text| out.push((kind, text.to_owned()))).unwrap();
+        }
+        reply.finish_inline(&mut activity, &mut |kind, text| out.push((kind, text.to_owned())));
+        assert!(reply.text.contains("answer ") && reply.text.ends_with("done"));
+        assert!(!reply.text.contains("<think>") && !reply.text.contains("hidden"));
+        assert!(reply.reasoning.contains("one") && reply.reasoning.contains("two") && reply.reasoning.contains("hidden"));
+    }
+
+    #[test]
+    fn messages_replay_redacted_thinking_blocks() {
+        let (ch, _events) = activities();
+        let mut activity = Activity::new(&ch);
+        let mut reply = Reply::default();
+        reply.accept(Wire::Messages, &json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}), "", &mut activity, &mut |_, _| {}).unwrap();
+        reply.accept(Wire::Messages, &json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"exec","input":{}}}), "", &mut activity, &mut |_, _| {}).unwrap();
+        let mut history = Vec::new();
+        reply.calls.get_mut(&1).unwrap().args = "{}".into();
+        Wire::Messages.follow(&mut history, &reply, &["ok".into()]).unwrap();
+        assert_eq!(history[0]["content"][0], json!({"type":"redacted_thinking","data":"opaque"}));
     }
 
     #[test]
@@ -1834,7 +2011,7 @@ mod tests {
         let reqs = seen.await.unwrap();
         let b = |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
         let claude46 = b(&reqs[0]);
-        assert_eq!(claude46["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(claude46["thinking"], json!({"type":"adaptive","display":"summarized"}));
         assert_eq!(claude46["output_config"]["effort"], "max");
         assert_eq!(claude46["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(claude46["max_tokens"], 32768);

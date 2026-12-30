@@ -234,6 +234,60 @@ pub(crate) fn read_limited(root: &Path, rel: &str, limit: usize) -> Result<Workb
     })
 }
 
+/// Builds a small, dependency-free unified diff for a text edit. The agent
+/// transcript only needs the changed window, so common leading and trailing
+/// lines are trimmed and two context lines are retained around the change.
+pub(crate) fn compact_diff(path: &str, before: Option<&str>, after: &str) -> Option<(String, usize, usize)> {
+    const MAX_FILE: usize = 512 * 1024;
+    const MAX_DIFF: usize = 16 * 1024;
+    let old = before.unwrap_or("");
+    if old.len() > MAX_FILE || after.len() > MAX_FILE || old.as_bytes().contains(&0) || after.as_bytes().contains(&0)
+        || std::str::from_utf8(old.as_bytes()).is_err() || std::str::from_utf8(after.as_bytes()).is_err() {
+        return None;
+    }
+    if old == after { return None; }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let (old_lines, new_lines) = if old_lines.is_empty() && !old.is_empty() {
+        (vec![old], new_lines)
+    } else if new_lines.is_empty() && !after.is_empty() {
+        (old_lines, vec![after])
+    } else {
+        (old_lines, new_lines)
+    };
+    let mut prefix = 0;
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] { prefix += 1; }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix] { suffix += 1; }
+    let start = prefix.saturating_sub(2);
+    let old_end = old_lines.len().saturating_sub(suffix).saturating_add(2).min(old_lines.len());
+    let new_end = new_lines.len().saturating_sub(suffix).saturating_add(2).min(new_lines.len());
+    let mut diff = format!("--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n", start + 1, old_end - start, start + 1, new_end - start);
+    for line in &old_lines[start..prefix] { diff.push(' '); diff.push_str(line); diff.push('\n'); }
+    let removed = old_lines.len().saturating_sub(prefix + suffix);
+    let added = new_lines.len().saturating_sub(prefix + suffix);
+    for line in &old_lines[prefix..old_lines.len().saturating_sub(suffix)] { diff.push('-'); diff.push_str(line); diff.push('\n'); }
+    for line in &new_lines[prefix..new_lines.len().saturating_sub(suffix)] { diff.push('+'); diff.push_str(line); diff.push('\n'); }
+    let old_tail = old_lines.len().saturating_sub(suffix);
+    for line in &old_lines[old_tail..old_end] { diff.push(' '); diff.push_str(line); diff.push('\n'); }
+    if diff.len() > MAX_DIFF { return None; }
+    Some((diff, added, removed))
+}
+
+#[cfg(test)]
+mod compact_diff_tests {
+    use super::compact_diff;
+    #[test]
+    fn compact_diff_has_context_counts_and_cap() {
+        let (diff, additions, deletions) = compact_diff("a.txt", Some("one\ntwo\nthree\n"), "one\nnew\nthree\n").unwrap();
+        assert!(diff.contains("@@") && diff.contains("-two") && diff.contains("+new"));
+        assert_eq!((additions, deletions), (1, 1));
+        assert!(compact_diff("a.txt", Some(&"x".repeat(512 * 1024 + 1)), "new").is_none());
+    }
+}
+
 fn utf8_text(mut bytes: Vec<u8>, truncated: bool) -> Result<String> {
     if let Err(e) = std::str::from_utf8(&bytes) {
         if truncated && e.error_len().is_none() {
