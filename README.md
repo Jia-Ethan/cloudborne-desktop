@@ -6,7 +6,7 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.6 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+v2.0.5 为当前公开 Latest 版本（2026-12-30；v2.0.6 已合入 `main` 并推送标签，待发版 CI 完成构建并发布 Draft 后切换为 Latest；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
 
 - 思考过程全链路显示、流式渲染重构、Claude Code `stream-json` 实时流接入与工作台 Git/会话闭环（v2.0.6）：
   - **思考过程全链路显示与默认自动折叠**：修复 Claude 4.7+/5.x 自适应思考默认省略（补齐 `thinking.display: "summarized"` 与完整签名/密文块按序回放）、Gemini/反重力 `/v1/messages` Anthropic 思考预算（匹配中转站 `IncludeThoughts`）、Grok `/v1/responses` `summary: "auto"` 与国产模型 `reasoning_content`/`reasoning`/`reasoning_details` 及 UTF-8 安全跨块 `<think>` 流式拆分；运行中展示宋瓷实时思考卡与计时，完成后自动折叠为「思考了 Ns · 摘要」（点击或 `⌘O` 展开、支持一键复制）。
@@ -227,6 +227,7 @@ v2.0.6 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windo
 npm install
 npm run tauri dev                         # 开发模式
 npm run tauri build                       # 打包
+npm test -- --run
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
@@ -240,8 +241,8 @@ CI（`.github/workflows/ci.yml`）在 macOS 和 Windows 上跑测试，并打包
 
 ## 目录
 
-- `src/`：界面（React + Tailwind），样式拆分为 `src/styles/{core,membership-tokens,v1-views,lottery,announcements}.css`；`src/theme.ts` 管三态主题，`src/membership.ts` 管宋韵四阶会员口径，`src/utils/mistCanvas.ts` 管 L1 烟青 Canvas2D 流体烟雾，`src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
-- `src-tauri/src/`：`station.rs` 双站切换与存储隔离，`api.rs` / `api/relay.rs` / `api/exports.rs` 中转站接口与流式导出，`exports.rs` 下载目录导出防越界写入，`backups.rs` 本地工具备份统计与清理，`session.rs` 登录、令牌存储、Step-Up 与刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录与 PKCE 校验，`accounts.rs` 已保存账号列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`agent/` 新任务（自带 Codex、app-server 驱动、只读 MCP 自动挂载、任务记录）。
+- `src/`：界面（React + Tailwind），样式拆分为 `src/styles/{core,membership-tokens,v1-views,v2-workbench,lottery,announcements}.css`；工作台流式与审阅模块含 `src/{streamingMarkdown,ansi,codeHighlight,diffParser,turnUsage,transcriptSearch,mention,curatedModels,steerQueue}.ts` 及 `src/components/{WorkbenchView,Conversation,Markdown,InspectorDrawer,SessionUsageBar,FloatingMenu,ModelMenu}.tsx`；`src/theme.ts` 管三态主题，`src/membership.ts` 管宋韵四阶会员口径，`src/utils/mistCanvas.ts` 管 L1 烟青 Canvas2D 流体烟雾，`src/lottery/` 为撕卡包 240Hz 弹簧物理、锯齿撕裂几何、限定涂装与 Web Audio 合成音效。
+- `src-tauri/src/`：`station.rs` 双站切换与存储隔离，`proxy.rs` OS 系统代理动态刷新与绕过规则，`api.rs` / `api/relay.rs` / `api/exports.rs` 中转站接口与流式导出，`exports.rs` 下载目录导出防越界写入，`backups.rs` 本地工具备份统计与清理，`session.rs` 登录、令牌存储、Step-Up 与刷新，`desktop_auth.rs` 系统浏览器 Passkey 登录与 PKCE 校验，`accounts.rs` 已保存账号列表，`mcp.rs` 本机 Claude Code / Codex Remote MCP 原子配置与令牌生命周期，`tools/` 各工具读写，`install.rs` 一键安装，`fsx.rs` 备份、原子写入和标记段，`workbench.rs` 本地工作区文件/搜索/编辑/Git 与 Worktree 闭环，`agent/`（`builtin.rs`、`cli.rs`、`appserver.rs`、`protocol.rs`、`catalog.rs`、`instructions.rs`、`store.rs`）内置 Cloudborne Code、Claude Code `stream-json`、自带 Codex 与外部 CLI 调度及会话存储。
 - `brand/`：图标和 logo，全部从 `brand/build.mjs` 里的几何参数生成，不手改 SVG。
 - `docs/PLAN.md`：v0.1 的范围、技术栈和接口。
 - `docs/DOUDIZHU-IMPROVEMENT-2026-10-15.md`：历史归档——斗地主设计、布局修复、发布证据与回滚边界（客户端已于 v1.0.4 下线）。

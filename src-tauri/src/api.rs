@@ -1271,7 +1271,8 @@ mod tests {
         let provider = current.clone();
         let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
         assert!(client.public_settings().await.unwrap().passkey_enabled);
-        proxy_task.abort();
+        let proxy_requests = tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap();
+        assert_eq!(proxy_requests.len(), 1);
         *current.lock().unwrap() = crate::proxy::ProxySnapshot::default();
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
         assert!(!client.public_settings().await.unwrap().passkey_enabled);
