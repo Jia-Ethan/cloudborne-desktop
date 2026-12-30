@@ -6,7 +6,13 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.5 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+v2.0.6 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+
+- 思考过程全链路显示、流式渲染重构、Claude Code `stream-json` 实时流接入与工作台 Git/会话闭环（v2.0.6）：
+  - **思考过程全链路显示与默认自动折叠**：修复 Claude 4.7+/5.x 自适应思考默认省略（补齐 `thinking.display: "summarized"` 与完整签名/密文块按序回放）、Gemini/反重力 `/v1/messages` Anthropic 思考预算（匹配中转站 `IncludeThoughts`）、Grok `/v1/responses` `summary: "auto"` 与国产模型 `reasoning_content`/`reasoning`/`reasoning_details` 及 UTF-8 安全跨块 `<think>` 流式拆分；运行中展示宋瓷实时思考卡与计时，完成后自动折叠为「思考了 Ns · 摘要」（点击或 `⌘O` 展开、支持一键复制）。
+  - **IDE 级增量流式渲染引擎**：修复 `Markdown.tsx` 每 token 重建组件导致代码块/图片卸载闪烁的问题，新增块级 `React.memo`、未闭合语法尾块修复（`streamingMarkdown.ts`）、`requestAnimationFrame` delta 合帧队列、`highlight.js/lib/core` 同步零闪烁语法高亮（含语言/行数头栏、自动换行、长代码防跳动折叠、复制按钮与工作区行内路径点击定位）、ANSI 终端 16 色与实时 8 行滚动预览、文件变更 `+N/-M` 统计与行内统一 Diff，以及 `ResizeObserver` 顺滑贴底与「回到底部」浮钮。
+  - **Claude Code `stream-json` 实时接入与全链路上下文/Token/费用条**：Claude Code 升级为 `--output-format stream-json --verbose --include-partial-messages` 实时流与会话隔离 `--resume` 续聊，流式映射思考、多段回复与工具卡片（其余外部 CLI 同步升级 UTF-8 增量流与脱敏 `stderr` 报错）；跨内置引擎 / Claude Code / Codex 解析并归一化 `TurnUsage`（含 Chat `stream_options.include_usage` 尾部包与 Anthropic 缓存读写归一化），在输入框上方实时展示上下文窗口占用、累计 Token、缓存命中率、推理 Token 与结合中转站费率计算的估算/精确费用。
+  - **真实行号统一/分栏 Diff、Git 闭环与会话重跑/分叉/`⌘F` 检索**：右侧检查器按 `@@ -a,b +c,d @@` 解析真实旧/新文件行号并支持「统一视图 / 分栏对比」切换与精确 `file:line` 审阅批注；内置单文件/全部暂存、取消暂存（兼容无 `HEAD` 新仓）、二次确认还原、Commit 提交（提交前校验全量索引严防误提交外部暂存的敏感文件）以及隔离 Worktree 一键合并回主分支与安全清理；会话支持任意回合「重跑 / 编辑重跑 / 从此分叉」（自动隔离线程、Worktree 与 Scratch 工作区）与会话内 `⌘F / Ctrl+F` 实时检索高亮跳转。
 
 - Cloudborne Code 智能引擎与工作区体验全面升级（P0 + P1）及系统代理动态刷新修复（v2.0.5）：
   - **工作区自知、临时工作区与会话内无缝换绑（`set_workspace` / `agent_set_workdir`）**：内置智能体系统提示完整注入 Cloudborne Desktop 界面能力、OS/架构、顶层目录结构与限时只读 Git 快照，区分「临时工作区（Scratch）」与真实项目目录，彻底消除在未选项目时暴露 UUID 路径或编造通用 IDE 操作的幻觉；新增 `set_workspace` 工具与工具栏/卡片原地换绑（受精确肯定白名单、防重放确认与 `RunState` 互斥锁保护，Managed Worktree 禁止误改），切换后当轮实时刷新系统提示并同步排队补充与检查器草稿状态。
