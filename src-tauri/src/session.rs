@@ -256,11 +256,14 @@ impl CachedDesktopGatewayToken {
             return Err(invalid());
         }
         let now = Instant::now();
+        // Instant's range differs by platform. Reject overflow in Unix seconds too.
+        let utc_now = chrono::Utc::now();
+        utc_now.timestamp().checked_add(minted.expires_in).ok_or_else(invalid)?;
         let ttl = Duration::from_secs(minted.expires_in as u64);
         let mut expires_at = now.checked_add(ttl).ok_or_else(invalid)?;
         if !minted.expires_at.is_empty() {
             let absolute = chrono::DateTime::parse_from_rfc3339(&minted.expires_at).map_err(|_| invalid())?;
-            let remaining = absolute.signed_duration_since(chrono::Utc::now()).to_std().unwrap_or_default();
+            let remaining = absolute.signed_duration_since(utc_now).to_std().unwrap_or_default();
             expires_at = expires_at.min(now.checked_add(remaining).ok_or_else(invalid)?);
         }
         if expires_at <= now || expires_at.saturating_duration_since(now) < min_remaining {
@@ -1114,6 +1117,24 @@ pub(crate) mod tests {
             expires_in: 300,
         };
         assert!(CachedDesktopGatewayToken::validate(minted, Duration::from_secs(300)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn gateway_cache_is_scoped_to_the_station_and_replaced_login() {
+        let (first, seen_first) = serve(vec![gateway("cb_dt_original"), gateway("cb_dt_relogin")]).await;
+        let (second, seen_second) = serve(vec![gateway("cb_dt_elsewhere")]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let one = session(&dir.path().join("first"), &first);
+        let two = session(&dir.path().join("second"), &second);
+        sign_in(&one, 7).await;
+        sign_in(&two, 7).await;
+        assert_eq!(one.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_original");
+        assert_eq!(two.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_elsewhere");
+        sign_in(&one, 7).await;
+        assert_eq!(one.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_relogin");
+        assert_eq!(two.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_elsewhere");
+        assert_eq!(seen_first.await.unwrap().len(), 2);
+        assert_eq!(seen_second.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
