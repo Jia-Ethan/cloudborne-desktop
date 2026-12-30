@@ -133,6 +133,19 @@ pub fn plan_item(turn: &str, plan: &Value) -> Value {
     json!({ "id": format!("plan-{turn}"), "type": "todo_list", "items": items })
 }
 
+/// Assigns a fresh local request UUID so raw JSON-RPC IDs never enter IPC or
+/// disk and distinct secret-like RPC IDs cannot collide in `asking`.
+fn register_question(
+    asking: &mut HashMap<String, Value>,
+    rpc_id: Value,
+    params: &Value,
+) -> Result<Value> {
+    let request = uuid::Uuid::new_v4().to_string();
+    let item = question_item(&request, params)?;
+    asking.insert(request, rpc_id);
+    Ok(item)
+}
+
 /// A `request_user_input` call as a transcript item the UI draws as a card.
 pub fn question_item(request: &str, params: &Value) -> Result<Value> {
     let mut questions = params["questions"].clone();
@@ -312,13 +325,20 @@ impl DeltaStreams {
         let mut completed = convert(item, true, ms);
         if let Some((kind, mut stream)) = self.items.remove(&id) {
             Self::deliver(session, ch, &id, kind, stream.finish());
-            // Some completion messages contain only metadata. Do not overwrite
-            // a streamed transcript with the converter's empty default.
-            if let Some(snapshot) = &mut completed {
-                let field = Self::field(kind);
-                if snapshot[field] == "" {
-                    let items = &session.turns.last().expect("turn").items;
-                    if let Some(previous) = items.iter().find(|x| x["id"] == id && x["type"] == kind) {
+        }
+        // Some completion messages contain only metadata. Preserve previously
+        // scrubbed command and streamed transcript fields instead of overwriting
+        // them with the converter's empty defaults.
+        if let Some(snapshot) = &mut completed {
+            let kind = snapshot["type"].as_str().unwrap_or("");
+            let items = &session.turns.last().expect("turn").items;
+            if let Some(previous) = items.iter().find(|x| x["id"] == id && x["type"] == kind) {
+                for field in match kind {
+                    "command_execution" => ["command", "aggregated_output"].as_slice(),
+                    "agent_message" | "reasoning" => ["text"].as_slice(),
+                    _ => [].as_slice(),
+                } {
+                    if snapshot[field] == "" && previous[field].as_str().is_some_and(|v| !v.is_empty()) {
                         snapshot[field] = previous[field].clone();
                     }
                 }
@@ -525,12 +545,7 @@ async fn follow(
                     })).await?;
                     continue;
                 }
-                let request = match &rpc_id {
-                    Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                };
-                let request = protocol::scrub_with_key(&request, &prep.api_key);
-                let item = match question_item(&request, &p) {
+                let item = match register_question(&mut asking, rpc_id.clone(), &p) {
                     Ok(item) => item,
                     Err(error) => {
                         conn.write(&json!({"id":rpc_id,"error":{"code":-32602,"message":error.to_string()}})).await?;
@@ -538,7 +553,6 @@ async fn follow(
                     }
                 };
                 emit_with_key(session, ch, item, &prep.api_key);
-                asking.insert(request, rpc_id);
                 store::save_if_present(root, session)?;
             } else {
                 // Approvals cannot come up with approvalPolicy "never"; anything else is not ours to answer.
@@ -717,6 +731,54 @@ mod tests {
         for output in [pending.to_string(), answered.to_string(), saved_json(&session)] {
             assert!(!output.contains("cb_dt_") && !output.contains("private"));
         }
+    }
+
+    #[test]
+    fn concurrent_secret_rpc_ids_use_distinct_local_request_uuids() {
+        let mut asking = HashMap::new();
+        let params = json!({"questions":[{"id":"q","question":"Pick one"}]});
+        let first = register_question(&mut asking, json!("sk-first"), &params).unwrap();
+        let second = register_question(&mut asking, json!("sk-second"), &params).unwrap();
+        let req1 = first["request"].as_str().unwrap();
+        let req2 = second["request"].as_str().unwrap();
+        assert_ne!(req1, req2);
+        assert!(!req1.contains("sk-") && !req2.contains("sk-"));
+        assert_eq!(asking.len(), 2);
+        assert_eq!(asking.remove(req1), Some(json!("sk-first")));
+        assert_eq!(asking.remove(req2), Some(json!("sk-second")));
+    }
+
+    #[test]
+    fn metadata_only_command_completion_preserves_command_and_output() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let mut streams = DeltaStreams::default();
+        let started = convert(&json!({
+            "id": "cmd-meta",
+            "type": "commandExecution",
+            "command": "echo cb_dt_SECRET; pwd",
+            "aggregatedOutput": "",
+            "status": "inProgress"
+        }), false, None).unwrap();
+        streams.start(&mut session, &ch, started, key);
+        streams.append(&mut session, &ch, "cmd-meta", "command_execution", "ok ", key);
+        streams.append(&mut session, &ch, "cmd-meta", "command_execution", "success", key);
+        streams.complete(&mut session, &ch, &json!({
+            "id": "cmd-meta",
+            "type": "commandExecution",
+            "status": "completed",
+            "exitCode": 0
+        }), None, key);
+        let item = session.turns[0].items.iter().find(|v| v["id"] == "cmd-meta").unwrap();
+        assert_eq!(item["command"], "echo [redacted]; pwd");
+        assert_eq!(item["aggregated_output"], "ok success");
+        assert_eq!(item["exit_code"], 0);
+        assert_eq!(item["status"], "completed");
+        while let Ok(ev) = events.try_recv() {
+            assert!(!ev.to_string().contains("cb_dt_SECRET"));
+        }
+        let raw = saved_json(&session);
+        assert!(raw.contains("echo [redacted]; pwd") && !raw.contains("cb_dt_SECRET"));
     }
 
     #[tokio::test]

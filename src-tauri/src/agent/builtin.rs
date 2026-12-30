@@ -309,6 +309,12 @@ impl Turn<'_> {
         if self.reservation.exec_allowed() {
             return Ok(true);
         }
+        // Reject commands whose credential redaction would collapse line breaks
+        // (e.g. `echo Bearer\npwd`) so approval cards never hide separate shell commands.
+        let redacted_cmd = super::protocol::scrub_with_key(cmd, &self.api_key);
+        if redacted_cmd.matches(['\n', '\r']).count() != cmd.matches(['\n', '\r']).count() {
+            return Err(fail("Command cannot be safely displayed for approval; rephrase without raw credentials across line breaks"));
+        }
         let work = dir.display();
         let (header, question, options) = if self.opts.lang.starts_with("zh") {
             ("终端命令", format!("允许在 {work} 中以你的账户权限运行这条命令吗？\n{cmd}"), json!([
@@ -1252,6 +1258,46 @@ mod tests {
         assert_eq!(items[0]["status"], "answered");
         assert!(items[0].get("answers").is_none());
         assert_eq!(items[1]["aggregated_output"], result["output"]);
+    }
+
+    #[tokio::test]
+    async fn command_approval_preserves_shell_operators_and_rejects_multiline_bearer_hiding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let (mut session, opts, mut prep) = test_session(&root, String::new(), "openai");
+        prep.api_key = "cb_dt_LITERAL".into();
+        let (tx, answers) = mpsc::unbounded_channel();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec!["Cancel".into()])]))).unwrap();
+            }
+            sender.send(event).unwrap();
+            Ok(())
+        });
+        let active = reservation(&opts, &prep);
+        let mut turn = Turn {
+            session: &mut session, ch: &ch, activity: Activity::new(&ch), answers,
+            work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep,
+            api_key: prep.api_key.clone(), interrupted: vec![], streams: DeltaStreams::default(),
+        };
+        let declined = turn.tool(&call("exec", json!({"command":"echo Bearer example;pwd"}))).await.unwrap();
+        assert_eq!(declined, "User declined command");
+        let mut questions = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Some(q) = event.pointer("/item/questions/0/question").and_then(Value::as_str) {
+                questions.push(q.to_owned());
+            }
+        }
+        assert!(questions.iter().all(|q| q.contains("echo [redacted];pwd") && !q.contains("example")), "{questions:?}");
+
+        let err = turn.tool(&call("exec", json!({"command":"echo Bearer\npwd"}))).await.unwrap_err();
+        assert!(err.to_string().contains("safely displayed for approval"));
+        assert!(events.try_recv().is_err(), "rejected multiline command must not emit an approval card");
     }
 
     #[tokio::test]

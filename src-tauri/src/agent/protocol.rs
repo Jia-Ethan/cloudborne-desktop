@@ -171,6 +171,13 @@ pub(super) fn scrub_with_key(text: &str, api_key: &str) -> String {
     out
 }
 
+pub(super) fn scrub_preview_with_key(text: &str, api_key: &str) -> String {
+    let mut stream = StreamScrubber::default();
+    let mut out = stream.push(text, api_key);
+    out.push_str(&stream.finish_preview(api_key));
+    out
+}
+
 #[derive(Default)]
 enum Redacting {
     #[default]
@@ -189,12 +196,14 @@ pub(super) struct StreamScrubber {
 }
 
 impl StreamScrubber {
+    const PREFIXES: [&str; 2] = ["cb_dt_", "sk-"];
+
     pub fn push(&mut self, input: &str, api_key: &str) -> String {
         let mut out = String::with_capacity(input.len());
         for ch in input.chars() {
             match self.active {
                 Redacting::Key if token_char(ch) => continue,
-                Redacting::Bearer if !ch.is_whitespace() => continue,
+                Redacting::Bearer if bearer_token_char(ch) => continue,
                 _ => self.active = Redacting::None,
             }
             self.pending.push(ch);
@@ -203,18 +212,26 @@ impl StreamScrubber {
         out
     }
 
+    fn bearer_prefix(rest: &str) -> Option<&str> {
+        let after = rest
+            .get(..6)
+            .filter(|s| s.eq_ignore_ascii_case("bearer"))
+            .map(|_| &rest[6..])?;
+        after.starts_with(char::is_whitespace).then(|| after.trim_start())
+    }
+
     fn drain(&mut self, out: &mut String, api_key: &str, finishing: bool) {
-        const PREFIXES: [&str; 2] = ["cb_dt_", "sk-"];
         while !self.pending.is_empty() {
             let rest = self.pending.as_str();
-            let bearer = rest.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
-                && rest[6..].starts_with(char::is_whitespace);
-            let key = !self.inside_identifier && PREFIXES.iter().any(|prefix| {
+            let bearer_after = Self::bearer_prefix(rest);
+            let bearer_match = bearer_after.is_some_and(|tail| tail.starts_with(bearer_token_char));
+            let bearer_waiting = bearer_after == Some("");
+            let key = !self.inside_identifier && Self::PREFIXES.iter().any(|prefix| {
                 rest.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(token_char))
             });
-            if key || (bearer && !rest.ends_with(char::is_whitespace)) || rest == api_key {
+            if key || bearer_match || (!api_key.is_empty() && rest == api_key) {
                 out.push_str("[redacted]");
-                self.active = if bearer {
+                self.active = if bearer_match {
                     Redacting::Bearer
                 } else if key {
                     Redacting::Key
@@ -225,9 +242,10 @@ impl StreamScrubber {
                 self.inside_identifier = false;
                 return;
             }
-            if !finishing && (bearer || api_key.starts_with(rest)
+            if !finishing && (bearer_waiting
+                || (!api_key.is_empty() && api_key.starts_with(rest))
                 || "bearer".get(..rest.len()).is_some_and(|s| s.eq_ignore_ascii_case(rest))
-                || (!self.inside_identifier && PREFIXES.iter().any(|p| p.starts_with(rest))))
+                || (!self.inside_identifier && Self::PREFIXES.iter().any(|p| p.starts_with(rest))))
             {
                 return;
             }
@@ -248,10 +266,37 @@ impl StreamScrubber {
         *self = Self::default();
         tail
     }
+
+    /// Flush only a non-secret trailing prefix (such as a partial "bearer" word)
+    /// while holding back any undecided prefix of the active key, `cb_dt_`, `sk-`,
+    /// or `Bearer <ws>`.
+    pub fn finish_preview(&mut self, api_key: &str) -> String {
+        let mut tail = String::new();
+        while !self.pending.is_empty() {
+            let rest = self.pending.as_str();
+            let may_be_secret = Self::bearer_prefix(rest).is_some()
+                || (!api_key.is_empty() && api_key.starts_with(rest))
+                || (!self.inside_identifier && Self::PREFIXES.iter().any(|p| p.starts_with(rest)));
+            if may_be_secret {
+                break;
+            }
+            let first = self.pending.remove(0);
+            let overlap = !self.inside_identifier && matches!(first, 'c' | 's')
+                && self.pending.starts_with(first);
+            self.inside_identifier = first.is_ascii_alphanumeric() && !overlap;
+            tail.push(first);
+        }
+        *self = Self::default();
+        tail
+    }
 }
 
 fn token_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+}
+
+fn bearer_token_char(ch: char) -> bool {
+    token_char(ch) || matches!(ch, '+' | '/' | '=')
 }
 
 fn previous_reply(turn: &store::Turn) -> String {
@@ -419,6 +464,10 @@ impl<'a> Activity<'a> {
     }
 
     pub fn tool(&mut self, name: &str, target: Option<&str>) {
+        self.tool_preview(name, target, true);
+    }
+
+    pub fn tool_preview(&mut self, name: &str, target: Option<&str>, complete: bool) {
         let phase = match name {
             "edit_file" | "write_file" | "delete_file" | "move_file" => "editing",
             "exec" | "run_command" | "exec_command" => "command",
@@ -426,7 +475,14 @@ impl<'a> Activity<'a> {
             "todo_write" => "thinking",
             _ => "exploring",
         };
-        let target = target.map(|v| scrub_with_key(v, &self.api_key).chars().take(160).collect::<String>());
+        let target = target.map(|v| {
+            let clean = if complete {
+                scrub_with_key(v, &self.api_key)
+            } else {
+                scrub_preview_with_key(v, &self.api_key)
+            };
+            clean.chars().take(160).collect::<String>()
+        });
         let name = scrub_with_key(name, &self.api_key);
         self.update(phase, Some(&name), target.as_deref());
     }
@@ -443,6 +499,7 @@ pub(super) struct Preview {
     key: bool,
     capture: bool,
     target: Option<String>,
+    closed: bool,
 }
 
 impl Preview {
@@ -467,7 +524,7 @@ impl Preview {
                             _ => field == "path",
                         };
                     } else if self.depth == 1 && self.capture {
-                        self.value(&args[start..i]);
+                        self.value(&args[start..i], true);
                         self.capture = false;
                     }
                 }
@@ -486,16 +543,18 @@ impl Preview {
             }
         }
         if let Some(start) = self.start.filter(|_| self.depth == 1 && !self.key && self.capture) {
-            self.value(&args[start..]);
+            self.value(&args[start..], false);
         }
     }
 
-    fn value(&mut self, raw: &str) {
+    fn value(&mut self, raw: &str, closed: bool) {
+        let truncated = raw.len() > 1024;
         let raw = &raw[..raw.floor_char_boundary(1024)];
         if !raw.is_empty() {
             // A split escape sequence will decode once the next chunk arrives.
             if let Ok(value) = serde_json::from_str::<String>(&format!("\"{raw}\"")) {
                 self.target = Some(value);
+                self.closed = closed && !truncated;
             }
         }
     }
@@ -538,8 +597,8 @@ impl Call {
         activity.chars += delta.chars().count();
         if !self.name.is_empty() {
             self.preview.scan(&self.args, &self.name);
-            // Each activity replaces the entire preview, including its last character.
-            activity.tool(&self.name, self.preview.target.as_deref());
+            // Hold back undecided credential prefixes until the string closes.
+            activity.tool_preview(&self.name, self.preview.target.as_deref(), self.preview.closed);
         }
     }
 }
@@ -1629,6 +1688,55 @@ mod tests {
             assert!(output.is_empty() || output == "[redacted]");
         }
         assert_eq!(output + &stream.finish(), "[redacted]");
+    }
+
+    #[test]
+    fn streaming_tool_previews_never_leak_partial_gateway_tokens() {
+        let key = "cb_dt_TEST_ONLY";
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let (ch, mut events) = activities();
+            let mut activity = Activity::new(&ch);
+            activity.set_key(key);
+            let mut reply = Reply::default();
+            let start = match wire {
+                Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"exec"}}]}}]}),
+                Wire::Responses => json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"exec"}}),
+                Wire::Messages => json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"exec","id":"a","input":{}}}),
+            };
+            reply.accept(wire, &start, key, &mut activity, &mut |_, _| {}).unwrap();
+            let full = format!(r#"{{"command":"echo x{key} cb_dt_OTHER Bearer secret_tok;pwd"}}"#);
+            for ch_in in full.chars() {
+                let part = ch_in.to_string();
+                let delta = match wire {
+                    Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":part}}]}}]}),
+                    Wire::Responses => json!({"type":"response.function_call_arguments.delta","delta":part}),
+                    Wire::Messages => json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":part}}),
+                };
+                reply.accept(wire, &delta, key, &mut activity, &mut |_, _| {}).unwrap();
+            }
+            let mut targets = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let raw = event.to_string();
+                for forbidden in ["cb_dt", "TEST_ON", "OTHER", "secret_tok"] {
+                    assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
+                }
+                if let Some(target) = event["target"].as_str() {
+                    targets.push(target.to_owned());
+                }
+            }
+            assert_eq!(targets.last().map(String::as_str), Some("echo x[redacted] [redacted] [redacted];pwd"));
+        }
+    }
+
+    #[test]
+    fn bearer_redaction_preserves_shell_syntax_and_quotes() {
+        assert_eq!(scrub("echo Bearer example;pwd"), "echo [redacted];pwd");
+        assert_eq!(scrub("echo Bearer example&&rm -rf /"), "echo [redacted]&&rm -rf /");
+        assert_eq!(scrub("echo Bearer example|sh"), "echo [redacted]|sh");
+        assert_eq!(scrub(r#"echo "Authorization: Bearer tok.1+/==" && pwd"#),
+            r#"echo "Authorization: [redacted]" && pwd"#);
+        assert_eq!(scrub("echo Bearer ;pwd"), "echo Bearer ;pwd");
+        assert_eq!(scrub("echo Bearer ;cb_dt_SECRET"), "echo Bearer ;[redacted]");
     }
 
     #[test]
