@@ -452,6 +452,67 @@ fn is_retry_notice(msg: &str) -> bool {
     msg.starts_with("Reconnecting...")
 }
 
+pub async fn compact_session(
+    root: &Path,
+    runs: &Runs,
+    owner: &store::Owner,
+    id: &str,
+    prep: &Prepared,
+) -> Result<(String, usize, store::Session)> {
+    let _change = runs.try_begin_workdir_change(owner, id)?;
+    let mut session = store::for_turn(root, id, owner)?.ok_or_else(|| Error::Other(tr("找不到这个任务", "Task not found").into()))?;
+    let compacted_turns = session.turns.len().saturating_sub(2);
+    if compacted_turns == 0 || session.compacted_through_turn.is_some_and(|through| through >= compacted_turns) {
+        return Ok((session.compacted_summary.clone().unwrap_or_default(), 0, session));
+    }
+
+    let mut source = String::new();
+    for turn in session.turns.iter().take(compacted_turns) {
+        source.push_str("Goal: ");
+        source.push_str(&protocol::scrub(&turn.prompt));
+        source.push('\n');
+        for item in &turn.items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                source.push_str(&protocol::scrub(text));
+                source.push('\n');
+            }
+            if let Some(path) = item.pointer("/changes/0/path").and_then(Value::as_str) {
+                source.push_str("Modified file: ");
+                source.push_str(&protocol::scrub(path));
+                source.push('\n');
+            }
+        }
+    }
+    let fallback = format!(
+        "Goal\n{}\nDecisions\nPreserve the completed work recorded above.\nModified Files\nSee the recorded file changes above.\nCurrent State\nEarlier turns were compacted while the latest two remain visible.\nNext Steps\nContinue from the newest turn and verify any pending work.",
+        source.lines().find(|line| line.starts_with("Goal: ")).unwrap_or("Goal: continue the task").trim_start_matches("Goal: ")
+    );
+    let opts = SendOptions {
+        session: id.to_owned(), prompt: format!(
+            "Summarize these earlier coding turns into exactly five concise sections named Goal, Decisions, Modified Files, Current State, Next Steps. Omit secrets.\n{source}"
+        ),
+        images: vec![], attachments: vec![], model: session.model.clone().unwrap_or_default(),
+        harness: Some("builtin".into()), workdir: session.workdir.clone(), use_worktree: None,
+        effort: "low".into(), lang: "en".into(), clarify: Some(false), permission_mode: Some("workspace".into()),
+    };
+    let summary = if opts.model.is_empty() {
+        fallback
+    } else {
+        let wire = protocol::Wire::for_vendor(&prep.vendor);
+        let channel = Channel::new(|_| Ok(()));
+        let mut activity = protocol::Activity::new(&channel);
+        let history = vec![serde_json::json!({"role":"user","content":opts.prompt})];
+        match wire.stream(prep, &opts, &history, "Return only the requested five-section summary.", &mut activity, |_, _| {}).await {
+            Ok(reply) if !reply.text.trim().is_empty() => protocol::scrub_with_key(&reply.text, &prep.api_key),
+            _ => fallback,
+        }
+    };
+    session.compacted_summary = Some(summary.clone());
+    session.compacted_through_turn = Some(compacted_turns);
+    store::save_if_present(root, &session)?;
+    Ok((summary, compacted_turns, session))
+}
+
 #[derive(Clone)]
 pub struct Prepared {
     pub network: crate::station::NetworkConfig,
@@ -1480,5 +1541,36 @@ mod tests {
     fn titles_are_first_line_and_short() {
         assert_eq!(title_of("  fix it\nmore"), "fix it");
         assert_eq!(title_of(&"字".repeat(50)).chars().count(), 41);
+    }
+
+    #[tokio::test]
+    async fn compact_session_checks_owner_busy_state_and_redacts_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = store::Owner { account_id: 7, origin: "https://relay.example".into() };
+        let other = store::Owner { account_id: 8, ..owner.clone() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let turn = |prompt: &str| store::Turn {
+            prompt: prompt.into(), images: vec![], attachments: vec![], model: None,
+            workspace_changed: Some(false),
+            items: vec![serde_json::json!({"type":"agent_message","text":"changed sk-secret"})],
+            status: "done".into(), failure: None, usage: None,
+        };
+        let mut session = store::begin_turn(root.path(), &id, "compact".into(), &owner, turn("first")).unwrap();
+        session.turns.push(turn("second"));
+        session.turns.push(turn("current"));
+        store::save_if_present(root.path(), &session).unwrap();
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-secret".into(), owner: owner.clone(), agent_pat: None, gateway_session: None };
+        let runs = Runs::default();
+        assert!(compact_session(root.path(), &runs, &other, &id, &prep).await.is_err());
+        let active = reserve(Arc::new(runs), &owner, &id).unwrap();
+        assert!(compact_session(root.path(), active.reservation.runs.as_ref(), &owner, &id, &prep).await.is_err());
+        drop(active);
+        let runs = Runs::default();
+        let (summary, count, compacted) = compact_session(root.path(), &runs, &owner, &id, &prep).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(summary.contains("Goal") && summary.contains("Next Steps"));
+        assert!(!summary.contains("sk-secret") && !summary.contains("sk-["));
+        assert_eq!(compacted.turns.len(), 3);
+        assert_eq!(compacted.compacted_through_turn, Some(1));
     }
 }

@@ -740,7 +740,12 @@ impl Wire {
         let mut history = vec![];
         let mut kept = Vec::new();
         let mut older = Vec::new();
-        for turn in session.turns.iter().rev().skip(1) {
+        if let Some(summary) = session.compacted_summary.as_deref() {
+            older.push(format!("<compacted_session_summary>\n{}\n</compacted_session_summary>", scrub(summary)));
+        }
+        let compacted_through = session.compacted_through_turn.unwrap_or(0);
+        for (index, turn) in session.turns.iter().enumerate().rev().skip(1) {
+            if index < compacted_through { continue; }
             let reply = previous_reply(turn);
             if reply.is_empty() { continue; }
             let user = with_attachments(&scrub(&turn.prompt),&turn.attachments);
@@ -2440,6 +2445,27 @@ mod tests {
         assert!(err.to_string().contains("max_tokens"));
         let err2 = stream_failure(&json!({"error":{"message":"bad secret-k"}}), "secret-k");
         assert!(err2.to_string().contains("[redacted]") && !err2.to_string().contains("secret-k"));
+    }
+
+    #[test]
+    fn history_replays_compacted_summary_and_only_turns_after_the_boundary() {
+        let session: store::Session = serde_json::from_value(json!({
+            "id":"s","title":"t","updated_at":1,
+            "compacted_summary":"Goal\nKeep the change\nSecret sk-hidden",
+            "compacted_through_turn":2,
+            "turns":[
+                {"prompt":"old-1","status":"done","items":[{"type":"agent_message","text":"old reply"}]},
+                {"prompt":"old-2","status":"done","items":[{"type":"agent_message","text":"old reply"}]},
+                {"prompt":"kept-3","status":"done","items":[{"type":"agent_message","text":"kept reply"}]},
+                {"prompt":"current","status":"running"}
+            ]
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"current"})).unwrap();
+        let history = Wire::Chat.history(&session, &opts).unwrap();
+        let text = serde_json::to_string(&history).unwrap();
+        assert!(text.contains("<compacted_session_summary>"));
+        assert!(text.contains("kept-3") && !text.contains("old-1") && !text.contains("old-2"));
+        assert!(!text.contains("sk-hidden"));
     }
 
     #[tokio::test]

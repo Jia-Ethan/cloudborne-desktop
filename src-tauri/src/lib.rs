@@ -177,6 +177,7 @@ pub fn run() {
             commands::agent_list_skills,
             commands::agent_memory_get,
             commands::agent_memory_save,
+            commands::agent_compact_session,
             commands::agent_set_workdir,
             commands::agent_truncate_turns,
             commands::agent_fork_session,

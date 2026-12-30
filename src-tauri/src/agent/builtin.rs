@@ -805,12 +805,39 @@ impl Turn<'_> {
         Ok(context)
     }
 
+    fn maybe_compact_history(&mut self, history: &mut Vec<Value>) {
+        const HISTORY_BUDGET: usize = 192 * 1024;
+        let bytes = history.iter().map(|item| item.to_string().len()).sum::<usize>();
+        if bytes <= HISTORY_BUDGET || self.session.compacted_through_turn.is_some() { return; }
+        let turns = self.session.turns.len().saturating_sub(2);
+        if turns == 0 { return; }
+        let mut source = String::new();
+        for turn in self.session.turns.iter().take(turns) {
+            source.push_str(&protocol::scrub(&turn.prompt));
+            source.push('\n');
+            for item in &turn.items {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    source.push_str(&protocol::scrub(text));
+                    source.push('\n');
+                }
+            }
+        }
+        let summary = format!("Goal\n{}\nDecisions\nPreserve completed work.\nModified Files\nSee recorded file changes.\nCurrent State\nEarlier turns compacted.\nNext Steps\nContinue from the latest turn and verify.", source.lines().next().unwrap_or("Continue the task"));
+        let summary = protocol::scrub_with_key(&summary, &self.api_key);
+        self.session.compacted_summary = Some(summary.clone());
+        self.session.compacted_through_turn = Some(turns);
+        history.retain(|item| item["role"] == "user" || item["role"] == "assistant");
+        history.insert(0, json!({"role":"user","content":format!("<compacted_session_summary>\n{summary}\n</compacted_session_summary>")}));
+        self.emit(json!({"id":uid(),"type":"compaction","compacted_turns":turns,"summary":summary}));
+    }
+
     async fn run(&mut self, prep: &Prepared) -> Result<Outcome> {
         let opts = self.opts;
         let wire = Wire::for_vendor(&prep.vendor);
         let mut system = self.system_prompt().await?;
         let mut system_work = self.work.clone();
         let mut history = wire.history(self.session, opts)?;
+        self.maybe_compact_history(&mut history);
         let mut tool_rounds = 0;
         let mut guard = super::guardrails::Guardrails::default();
         while tool_rounds < 64 {
