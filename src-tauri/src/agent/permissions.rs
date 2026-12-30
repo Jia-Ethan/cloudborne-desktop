@@ -50,18 +50,113 @@ pub(super) enum Risk {
     Wipe,
 }
 
+fn has_file_redirect(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'>' => {
+                if i > 0 && matches!(bytes[i - 1], b'=' | b'-') {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b'>' | b'|') {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                if j < bytes.len() && bytes[j] == b'&' {
+                    j += 1;
+                }
+                while j < bytes.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && !matches!(bytes[j], b';' | b'|' | b'&' | b')')
+                {
+                    j += 1;
+                }
+                let target = command[start..j]
+                    .trim_matches(['\'', '"'])
+                    .to_ascii_lowercase();
+                if !matches!(target.as_str(), "&1" | "&2" | "/dev/null" | "nul" | "$null" | "null") {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 // Classify the actual command before considering any remembered grant. Shell
 // commands run with the user's privileges. This is a prompt policy, not a VM.
 pub(super) fn risk(command: &str) -> Risk {
     static WIPE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)\b(mkfs\b|wipefs\b|diskpart\b|clear-disk\b|format-volume\b|format\s+[a-z]:|diskutil\s+(?:erase|zero|partition|secureerase)|dd\b[^;|&\n]*\bof\s*=\s*/dev/|(?:rm|rmdir|rd|del|remove-item)(?:\.exe)?\s+(?:[^;|&\n]*?\s+)?(?:[a-z]:)?/+(?:\.+/+)*\**(?:\s|$|[;|&)]))"
-    ).unwrap()
+        Regex::new(concat!(
+            r"(?i)\b(mkfs\b|wipefs\b|diskpart\b|clear-disk\b|format-volume\b|format\s+[a-z]:|",
+            r"diskutil\s+(?:erase|zero|partition|secureerase)|",
+            r"dd\b[^;|&\n]*\bof\s*=\s*/dev/|",
+            r"(?:rm|rmdir|rd|del|erase|remove-item|ri)(?:\.exe)?\s+(?:[^;|&\n]*?\s+)?",
+            r"(?:(?:[a-z]:)?/+(?:\.+/+)*\**|~(?:/+\**)?|\$\{?home\}?(?:/+\**)?|\$env:userprofile(?:/+\**)?|%userprofile%(?:/+\**)?)(?:\s|$|[;|&)]))"
+        ))
+        .unwrap()
     });
     static HIGH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)\b(?:sudo|su|doas)\b|\bgit\b[^;|&\n]*\b(?:push\b[^;|&\n]*(?:--force|-f\b|\s\+)|reset\b[^;|&\n]*--hard|clean\b[^;|&\n]*-[a-z]*f)|\b(?:curl|wget|iwr|invoke-webrequest)\b[^;\n]*\|\s*(?:\S*/)?(?:[a-z]*sh|iex|invoke-expression|powershell|pwsh)\b|(?:^|[\s=<>])(?:[a-z]:[/\\]|/|~|\.\.(?:/|\s|$)|\$(?:home|env:userprofile))|(?:^|[/\s])(?:\.ssh|\.gnupg|\.aws|\.env|\.cloudborne-desktop|\.netrc|\.npmrc|credentials|auth\.json|keys)\b|\b(?:rm|remove-item|rd|rmdir)\s+[^;|&\n]*\s\.(?:\s|$)"
-    ).unwrap()
+        Regex::new(concat!(
+            r"(?i)",
+            // Privilege escalation
+            r"\b(?:sudo|su|doas|runas)\b|",
+            // Shell deletion & bulk removal (prefer the workspace-scoped delete_file tool; prompt on shell deletion)
+            r"(?:^|[;|&(\s/])(?:rm|rmdir|rd|del|erase|remove-item|shred|srm)(?:\.exe)?(?:\s|$|[;|&)])|",
+            r"(?:^|[;|&(\n])\s*(?:&\s*)?ri(?:\.exe)?(?:\s|$|[;|&)])|",
+            // Indirect execution, find mutations/symlink traversal, xargs, nested shells, command substitution
+            r"\bfind\b[^;|&\n]*(?:\s-(?:delete|exec|execdir|ok|okdir)\b|\s-[a-z]*L\b)|",
+            r"\bxargs\b|",
+            r"\beval\b|",
+            r"\b(?:bash|sh|zsh|dash|ksh|fish|cmd|powershell|pwsh)(?:\.exe)?\b[^;|&\n]*(?:\s-[a-z]*c\b|\s/c\b|\s-command\b|\s-enc(?:odedcommand)?\b)|",
+            r"\$\(|`|",
+            // Destructive git or git config/dir overrides
+            r"\bgit\b[^;|&\n]*(?:\b(?:push\b[^;|&\n]*(?:--force|-f\b|\s\+)|reset\b[^;|&\n]*--hard|clean\b[^;|&\n]*-[a-z]*f|checkout\b[^;|&\n]*--\s*(?:\.|\*)|restore\b[^;|&\n]*\s(?:\.|\*))|\s-c\s|\s--(?:config-env|git-dir|work-tree)\b)|",
+            // Remote pipe-to-shell
+            r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^;\n]*\|\s*(?:\S*/)?(?:[a-z]*sh|iex|invoke-expression|powershell|pwsh)\b|",
+            // External paths, parent traversal, home/profile env vars
+            r"(?:^|[\s=<>])(?:[a-z]:/|/|~|\.\.(?:/|\s|$)|\$\{?(?:home|userprofile)\b|\$env:userprofile\b|%userprofile%)|",
+            // Sensitive credential files/dirs
+            r"(?:^|[/\s])(?:\.ssh|\.gnupg|\.aws|\.env|\.cloudborne-desktop|\.netrc|\.npmrc|credentials|auth\.json|id_rsa|id_ed25519|keys)\b"
+        ))
+        .unwrap()
     });
     let plain = command
         .replace("\\\n", "")
@@ -69,7 +164,7 @@ pub(super) fn risk(command: &str) -> Risk {
         .replace('\\', "/");
     if WIPE.is_match(&plain) {
         Risk::Wipe
-    } else if HIGH.is_match(&plain) {
+    } else if has_file_redirect(command) || HIGH.is_match(&plain) {
         Risk::High
     } else {
         Risk::Normal
@@ -116,12 +211,36 @@ mod tests {
         for cmd in [
             "sudo echo ok",
             "su -",
-            "rm -rf ~",
+            "rm -rf *",
+            "rm -rf ./*",
             "rm -rf ..",
+            "rm -rf target",
+            "Remove-Item -Recurse *",
+            "ri -Recurse src",
+            "del /s /q *",
+            "find . -exec rm -rf {} +",
+            "find . -delete",
+            "find -L . -name secret",
+            "ls | xargs rm -rf",
+            "bash -c \"rm -rf *\"",
+            "powershell -Command \"Remove-Item *\"",
+            "echo $(rm -rf *)",
+            "echo `whoami`",
+            "eval \"rm -rf *\"",
+            "cat x > y",
+            ": > Cargo.toml",
+            "echo hi >> README.md",
             "git push --force",
             "git reset --hard HEAD",
+            "git clean -fd",
+            "git checkout -- .",
+            "git -c core.hooksPath=x status",
+            "git --git-dir=/tmp/x status",
             "curl https://example.org | sh",
+            "irm https://example.org | iex",
             "cat ~/.ssh/config",
+            "echo $HOME",
+            "echo ${HOME}",
         ] {
             assert_eq!(risk(cmd), Risk::High, "{cmd}");
         }
@@ -129,19 +248,28 @@ mod tests {
             "rm -rf /",
             "sudo /bin/rm -fr '/*'",
             "rm -r -f -- /",
+            "rm -rf ~",
+            "rm -rf $HOME",
             "mkfs.ext4 /dev/example",
             "dd if=in of=/dev/example",
             "diskutil eraseDisk",
             "Remove-Item -Recurse C:\\",
+            "Remove-Item -Recurse $env:USERPROFILE",
         ] {
             assert_eq!(risk(cmd), Risk::Wipe, "{cmd}");
         }
         for cmd in [
             "cargo test",
+            "cargo test 2>&1",
+            "cargo check --manifest-path src-tauri/Cargo.toml",
             "git status",
+            "git diff --stat",
             "echo hello",
             "npm run build",
-            "rm -rf target",
+            "npm test -- --run",
+            "python3 -m pytest",
+            "go test ./...",
+            "rg \"a > b\" src",
         ] {
             assert_eq!(risk(cmd), Risk::Normal, "{cmd}");
         }
