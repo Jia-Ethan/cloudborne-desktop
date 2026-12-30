@@ -161,6 +161,7 @@ struct Turn<'a> {
     opts: &'a SendOptions,
     reservation: &'a Reservation,
     prep: &'a Prepared,
+    api_key: String,
     interrupted: Vec<SteerOptions>,
     stream_scrubbers: HashMap<(String, &'static str), appserver::StreamScrubber>,
 }
@@ -363,7 +364,7 @@ impl Turn<'_> {
                         Err(fail("Command interrupted by updated user instructions"))
                     }
                     result = workbench::exec_streaming_in_dir(&dir, cmd, timeout_secs, |chunk| {
-                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk, &self.prep.api_key, self.stream_scrubbers.entry((id.clone(), "aggregated_output")).or_default());
+                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk, &self.api_key, self.stream_scrubbers.entry((id.clone(), "aggregated_output")).or_default());
                     }) => result,
                 };
                 // Preserve exactly what was streamed, including when select!
@@ -550,6 +551,7 @@ impl Turn<'_> {
             } else {
                 prep.clone()
             };
+            self.api_key = prep.api_key.clone();
             if self.work != system_work {
                 system = self.system_prompt().await?;
                 system_work = self.work.clone();
@@ -580,7 +582,7 @@ impl Turn<'_> {
                     } else {
                         &message
                     };
-                    appserver::append(self.session, self.ch, id, kind, "text", text, &prep.api_key, self.stream_scrubbers.entry((id.to_owned(), "text")).or_default());
+                    appserver::append(self.session, self.ch, id, kind, "text", text, &self.api_key, self.stream_scrubbers.entry((id.to_owned(), "text")).or_default());
                 }) => result,
             };
             let reply = match stream_result {
@@ -599,10 +601,11 @@ impl Turn<'_> {
                 (message, "agent_message", &reply.text),
             ] {
                 if !text.is_empty() {
-                    emit(
+                    appserver::emit_with_key(
                         self.session,
                         self.ch,
                         json!({"id":id,"type":kind,"text":text,"status":"completed"}),
+                        &self.api_key,
                     );
                 }
             }
@@ -717,6 +720,7 @@ pub(super) async fn drive_at(
         opts,
         reservation,
         prep,
+        api_key: prep.api_key.clone(),
         interrupted: vec![],
             stream_scrubbers: HashMap::new(),
     };
@@ -1099,7 +1103,7 @@ mod tests {
         });
         let (_, answers) = mpsc::unbounded_channel();
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         let exec = call("exec", json!({"command":"printf ready >&2; sleep 10"}));
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn.tool(&exec)).await.unwrap().unwrap();
@@ -1121,7 +1125,7 @@ mod tests {
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -1174,7 +1178,7 @@ mod tests {
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -1208,7 +1212,7 @@ mod tests {
             Ok(())
         });
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
         let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
         assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
@@ -1239,7 +1243,7 @@ mod tests {
             Ok(())
         });
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for cwd in [json!("missing"), json!("sub folder/marker.txt"), json!(".."), json!(1)] {
@@ -1281,7 +1285,7 @@ mod tests {
             Ok(())
         });
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         let switch = call("set_workspace", json!({"path":selected}));
@@ -1316,7 +1320,7 @@ mod tests {
             Ok(())
         });
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for command in ["git status", "git diff --stat", "git branch --show-current", "git branch -a", "rg TODO", "find . -name '*.rs' -print", "pwd",
@@ -1374,7 +1378,7 @@ mod tests {
             Ok(())
         });
         let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         for _ in 0..3 {
             assert_eq!(turn.tool(&call("delete_file", json!({"path":"retain.txt"}))).await.unwrap(), "User declined deletion");
@@ -1429,7 +1433,7 @@ mod tests {
                 Ok(())
             });
             let mut turn = Turn { interrupted: vec![],
-            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
             let command = |name| call(name, json!({"command":"echo hello"}));
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
@@ -1816,7 +1820,7 @@ mod tests {
 
         let mut turn = Turn {
             interrupted: vec![],
-            stream_scrubbers: HashMap::new(),
+            stream_scrubbers: HashMap::new(), api_key: prep.api_key.clone(),
             activity: Activity::new(&ch),
             session: &mut session,
             ch: &ch,
