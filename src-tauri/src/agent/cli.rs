@@ -648,7 +648,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let owner = store::Owner { account_id: 1, origin: "https://relay.invalid".into() };
-        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images:vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false };
+        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images: vec![], attachments: vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false };
         store::save(root.path(), &session).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ch = Channel::new(move |body| { if let tauri::ipc::InvokeResponseBody::Json(raw) = body { let _ = tx.send(raw); } Ok(()) });

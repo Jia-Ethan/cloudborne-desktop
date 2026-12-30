@@ -1,6 +1,6 @@
 //! Wire adapters for the built-in agent. Only the current turn needs provider
 //! tool call IDs, signatures and reasoning context. Keep them out of history.
-use super::{store, Attachment, Prepared, SendOptions, SteerOptions};
+use super::{store, TextAttachment, Attachment, Prepared, SendOptions, SteerOptions};
 use base64::Engine;
 use crate::error::{Error, Result};
 use serde::Serialize;
@@ -314,15 +314,42 @@ fn bearer_token_char(ch: char) -> bool {
     token_char(ch) || matches!(ch, '~' | '+' | '/' | '=')
 }
 
-fn previous_reply(turn: &store::Turn) -> String {
+pub(super) fn clean_attachments(files:&[TextAttachment], key:&str)->Result<Vec<TextAttachment>> {
+    let invalid=||Error::Other("Use up to 6 text attachments, 128 KiB per file and 256 KiB total".into());
+    if files.len()>6 { return Err(invalid()); }
+    let mut bytes=0;
+    files.iter().map(|file| {
+        if file.content.len()>128*1024 || file.content.contains('\0') || file.name.trim().is_empty()
+            || file.name.len()>1024 || file.mime.as_ref().is_some_and(|s|s.len()>256) {return Err(invalid());}
+        let content=scrub_with_key(&file.content,key);
+        bytes+=file.content.len().max(content.len());
+        if content.len()>128*1024 || bytes>256*1024 {return Err(invalid());}
+        Ok(TextAttachment {
+            name:scrub_with_key(&file.name,key),
+            content, mime:file.mime.as_ref().map(|s|scrub_with_key(s,key)),
+        })
+    }).collect()
+}
+
+pub(super) fn with_attachments(prompt:&str, files:&[TextAttachment])->String {
+    if files.is_empty() {return prompt.to_owned();}
+    let mut text=prompt.to_owned();
+    for file in files {
+        let label=json!({"name":scrub(&file.name),"mime":file.mime.as_deref().map(scrub)});
+        text.push_str(&format!("\n\n<text_attachment>\n{label}\n{}\n</text_attachment>",scrub(&file.content).replace("</text_attachment>","&lt;/text_attachment&gt;")));
+    }
+    text
+}
+
+pub(super) fn previous_reply(turn: &store::Turn) -> String {
     let mut parts = Vec::new();
     for item in &turn.items {
         match s(&item["type"]) {
             "agent_message" => parts.push(s(&item["text"]).to_owned()),
             "steer_message" => {
-                if let Some(text) = item["text"].as_str().filter(|t| !t.trim().is_empty()) {
-                    parts.push(format!("User added: {text}"));
-                }
+                let files:Vec<TextAttachment>=serde_json::from_value(item["attachments"].clone()).unwrap_or_default();
+                let text=with_attachments(s(&item["text"]),&files);
+                if !text.trim().is_empty() { parts.push(format!("User added: {text}")); }
             }
             "question" if item["status"] == "answered" => {
                 // Only the transcript's masked values are eligible for replay.
@@ -716,7 +743,7 @@ impl Wire {
         for turn in session.turns.iter().rev().skip(1) {
             let reply = previous_reply(turn);
             if reply.is_empty() { continue; }
-            let user = scrub(&turn.prompt);
+            let user = with_attachments(&scrub(&turn.prompt),&turn.attachments);
             if kept.len() < 6 {
                 kept.push((user, reply));
             } else {
@@ -747,6 +774,7 @@ impl Wire {
             history.push(json!({"role":"assistant","content":reply}));
         }
         let prompt = expand_mentions(&opts.prompt, session.workdir.as_deref().map(Path::new));
+        let prompt = with_attachments(&prompt,&clean_attachments(&opts.attachments,"")?);
         let mut images = opts.images.clone();
         if images.is_empty() {
             images.extend(replay_images(session, &opts.model).into_iter().map(|data| Attachment { data }));
@@ -803,6 +831,7 @@ impl Wire {
         }
         for steer in steers {
             let prompt = expand_mentions(&steer.prompt, work);
+            let prompt = with_attachments(&prompt,&clean_attachments(&steer.attachments,"")?);
             let content = self.user_content(&prompt, &steer.images)?;
             if self == Self::Messages && history.last().is_some_and(|m| m["role"] == "user") {
                 let previous = &mut history.last_mut().unwrap()["content"];
@@ -1789,6 +1818,34 @@ mod tests {
             assert!((MENTION_BUDGET - 3..=MENTION_BUDGET).contains(&bytes));
             assert!(expanded.ends_with("🚀\n</mentioned_files>"));
             assert!(!expanded.contains("should not fit"));
+        }
+    }
+
+    #[test]
+    fn text_files_are_redacted_bounded_and_ordered_after_results() {
+        let file=TextAttachment{name:"example.csv".into(),content:"字sk-example,cb_dt_example,task-list".into(),mime:Some("text/csv".into())};
+        let mut big=file.clone();
+        big.content="x".repeat(128*1024);
+        assert!(clean_attachments(&[big.clone(),big.clone()],"").is_ok());
+        assert!(clean_attachments(&[big.clone(),big.clone(),file.clone()],"").is_err());
+        big.content.push('!');
+        assert!(clean_attachments(&[big],"").is_err());
+        assert!(clean_attachments(&vec![file.clone();7],"").is_err());
+        let session:store::Session=serde_json::from_value(json!({"id":"s","title":"t","updated_at":1,"turns":[{"prompt":"start","status":"running"}]})).unwrap();
+        let input=json!({"session":"s","id":"q","prompt":"","attachments":[file]});
+        let opts=serde_json::from_value(input.clone()).unwrap();
+        let steer=serde_json::from_value(input).unwrap();
+        for wire in [Wire::Messages,Wire::Chat,Wire::Responses] {
+            let mut history=wire.history(&session,&opts).unwrap();
+            history.push(json!({"role":"user","content":[{"type":"tool_result","content":"ok"}]}));
+            wire.steer(&mut history,None,std::slice::from_ref(&steer),None).unwrap();
+            let body=json!(history).to_string();
+            assert_eq!(body.matches("example.csv").count(),2);
+            assert!(body.contains("text/csv") && body.contains("task-list") && !body.contains("sk-example") && !body.contains("cb_dt_"));
+            if wire==Wire::Messages {
+                assert_eq!(history[1]["content"][0]["type"],"tool_result");
+                assert_eq!(history[1]["content"][1]["type"],"text");
+            }
         }
     }
 

@@ -1002,14 +1002,14 @@ mod tests {
         let opts = |prompt: &str| SendOptions {
             session: id.clone(),
             prompt: prompt.into(),
-            images: vec![],
+            images: vec![], attachments: vec![],
             model: "gpt-5.6-sol".into(),
             effort: "low".into(),
             lang: "zh-CN".into(),
             harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
-            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
+            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
         };
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
 
@@ -1100,13 +1100,13 @@ mod tests {
         let opts = SendOptions {
             session: id,
             prompt: prompt.into(),
-            images: vec![],
+            images: vec![], attachments: vec![],
             model: env("CLOUDBORNE_TEST_MODEL"),
             effort: "medium".into(),
             lang: "zh-CN".into(),
             harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
         };
-        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
+        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel::<Answer>();
         let seen = events.clone();

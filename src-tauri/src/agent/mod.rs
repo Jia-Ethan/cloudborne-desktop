@@ -44,6 +44,14 @@ pub struct Attachment {
     pub data: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextAttachment {
+    pub name: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SteerOptions {
     pub session: String,
@@ -51,6 +59,8 @@ pub struct SteerOptions {
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<Attachment>,
+    #[serde(default)]
+    pub attachments: Vec<TextAttachment>,
     #[serde(default)]
     pub interrupt: bool,
 }
@@ -66,6 +76,8 @@ pub struct SendOptions {
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<Attachment>,
+    #[serde(default)]
+    pub attachments: Vec<TextAttachment>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -529,7 +541,9 @@ pub async fn run_turn(registered: Registered, opts: SendOptions, prep: Prepared,
 
 async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
+    opts.attachments = protocol::clean_attachments(&opts.attachments,&prep.api_key)?;
     let turn = store::Turn {
+        attachments: opts.attachments.clone(),
         prompt: protocol::scrub_with_key(&opts.prompt, &prep.api_key),
         model: Some(opts.model.clone()),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
@@ -560,6 +574,9 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         let work = prepare_work(&root, &mut opts, &mut session).await;
         let _ = ch.send(Event::session_at(&root, &session));
         work?;
+        if opts.harness.as_deref().is_some_and(|h|h!="builtin") {
+            opts.prompt = protocol::with_attachments(&opts.prompt,&opts.attachments);
+        }
         match opts.harness.as_deref().unwrap_or("builtin") {
             "builtin" => builtin::drive_at(&root, &opts, &prep, &reservation, &mut session, &ch, stop_rx, answer_rx).await,
             "codex" => {
@@ -878,8 +895,9 @@ fn signal_stop(turn: Option<&mut RunningTurn>) {
     }
 }
 
-pub fn steer(runs: &Runs, owner: store::Owner, options: SteerOptions) -> Result<SteerResult> {
-    if options.prompt.trim().is_empty() && options.images.is_empty() {
+pub fn steer(runs: &Runs, owner: store::Owner, mut options: SteerOptions) -> Result<SteerResult> {
+    options.attachments = protocol::clean_attachments(&options.attachments,"")?;
+    if options.prompt.trim().is_empty() && options.images.is_empty() && options.attachments.is_empty() {
         return Err(Error::Other(tr("请输入消息或添加图片", "Enter a message or attach an image").into()));
     }
     for image in &options.images {

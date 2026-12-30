@@ -775,15 +775,21 @@ impl Turn<'_> {
         if steers.is_empty() {
             return Ok(());
         }
+        let mut steers = steers;
+        for steer in &mut steers {
+            steer.attachments = protocol::clean_attachments(&steer.attachments,&self.api_key)?;
+        }
         wire.steer(history, assistant, &steers, Some(&self.work))?;
         let ids = steers.iter().map(|s| s.id.clone()).collect();
         let _ = self.ch.send(Event::SteerConsumed { ids });
         for steer in steers {
             let images: Vec<_> = steer.images.into_iter().map(|image| image.data).collect();
-            self.emit(json!({
+            let mut item=json!({
                 "id":steer.id, "type":"steer_message", "text":steer.prompt,
                 "images":images, "interrupt":steer.interrupt,
-            }));
+            });
+            if !steer.attachments.is_empty() { item["attachments"]=json!(steer.attachments); }
+            self.emit(item);
         }
         Ok(())
     }
@@ -1112,7 +1118,7 @@ mod tests {
     fn update(session: &str, id: &str, interrupt: bool) -> SteerOptions {
         SteerOptions {
             session: session.into(), id: id.into(), prompt: format!("change {id}"),
-            images: vec![], interrupt,
+            images: vec![], attachments: vec![], interrupt,
         }
     }
 

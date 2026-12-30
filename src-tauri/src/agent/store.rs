@@ -24,6 +24,8 @@ pub struct Turn {
     /// Data URLs of the attached screenshots.
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<super::TextAttachment>,
     /// The selected model for this turn, independent of later session changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -516,7 +518,7 @@ mod tests {
             prompt: "it fails".into(),
             model: None,
             workspace_changed: Some(false),
-            images: vec![],
+            images: vec![], attachments: vec![],
             items: vec![serde_json::json!({"type": "agent_message", "text": format!("{} The CODEX provider block was missing.", "x ".repeat(40))})],
             status: "done".into(),
             failure: None,
@@ -550,7 +552,7 @@ mod tests {
         let root = root.path();
         let owner = owner();
         let id = uuid::Uuid::new_v4().to_string();
-        let turn = || Turn { prompt: "private task".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None };
+        let turn = || Turn { prompt: "private task".into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None };
         let mut started = begin_turn(root, &id, "private task".into(), &owner, turn()).unwrap();
         assert_eq!(started.account_id, Some(owner.account_id));
         assert_eq!(started.origin.as_deref(), Some(owner.origin.as_str()));
@@ -627,7 +629,7 @@ mod tests {
         source.thread_id = Some("thread".into());
         source.pinned = true;
         source.archived = true;
-        source.turns = (0..2).map(|i| Turn { prompt: format!("p{i}"), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: if i == 1 { "running".into() } else { "done".into() }, failure: None, usage: None }).collect();
+        source.turns = (0..2).map(|i| Turn { prompt: format!("p{i}"), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: if i == 1 { "running".into() } else { "done".into() }, failure: None, usage: None }).collect();
         save(root.path(), &source).unwrap();
         assert!(truncate_turns(root.path(), &id, &owner, 3).unwrap_err().to_string().contains("Invalid turn count"));
         let fork = fork_session(root.path(), &id, &owner, 0, None).unwrap();
@@ -650,7 +652,7 @@ mod tests {
         source.workdir = Some("/tmp/cloudborne-worktree".into());
         source.base_workdir = Some("/tmp/base".into());
         source.worktree_branch = Some("cloudborne/cloudborne-task".into());
-        source.turns = vec![Turn { prompt: "p".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None }];
+        source.turns = vec![Turn { prompt: "p".into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None }];
         save(root.path(), &source).unwrap();
         let fork = fork_session(root.path(), &id, &owner, 0, Some("copy".into())).unwrap();
         assert_eq!(fork.workdir.as_deref(), Some("/tmp/base"));
