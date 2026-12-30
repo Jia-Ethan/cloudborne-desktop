@@ -210,7 +210,8 @@ pub(super) async fn drive(
                 tool.display_name()
             )));
         }
-        let mut text = String::from_utf8_lossy(&bytes).replace(&prep.api_key, "[redacted]");
+        let mut text = super::protocol::scrub(&String::from_utf8_lossy(&bytes));
+        text = text.replace(&prep.api_key, "[redacted]");
         if bytes.len() > 1024 * 1024 {
             text.push_str("\n[truncated]");
         }
@@ -237,7 +238,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let prep = Prepared {
             vendor: "deepseek".into(),
-            network: Default::default(), http: reqwest::Client::new(),
+            network: Default::default(),
+            http: reqwest::Client::new(),
             api_key: "dummy-session-value".into(),
             agent_pat: None,
             owner: store::Owner {

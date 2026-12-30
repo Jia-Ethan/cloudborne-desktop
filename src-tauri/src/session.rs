@@ -9,9 +9,11 @@
 //!   wrote. Users saw that prompt after every update.
 //! - Windows and Linux: the OS credential store, which never prompts.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
@@ -19,9 +21,9 @@ use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use crate::accounts::{self, AccountInfo, Accounts, ManagedAgentPat, PendingAgentRevoke};
 use crate::api::{AdminConfig, AgentToken, Client, CreateAgentTokenRequest, Tokens, User};
 use crate::desktop_auth::{Attempt, SharedDesktopAuth};
-use crate::station::{NetworkConfig, StationInfo, NETWORK, PREFERENCE};
 use crate::error::{Error, Result};
 use crate::mcp::READONLY_SCOPES;
+use crate::station::{NetworkConfig, StationInfo, NETWORK, PREFERENCE};
 
 const DEVICE: &str = "device";
 const ADMIN_CONFIG: &str = "admin";
@@ -30,13 +32,19 @@ const ASSISTANT_NAME: &str = "Cloudborne Desktop · Built-in Assistant";
 
 fn load_admin_config(store: &dyn Store) -> Option<AdminConfig> {
     let raw = store.get(ADMIN_CONFIG).ok()??;
-    serde_json::from_str::<AdminConfig>(&raw).ok().map(AdminConfig::normalized)
+    serde_json::from_str::<AdminConfig>(&raw)
+        .ok()
+        .map(AdminConfig::normalized)
 }
 
 fn is_readonly_assistant(token: &AgentToken) -> bool {
-    token.status == "active" && token.revoked_at.is_none() && token.source == ASSISTANT_SOURCE
+    token.status == "active"
+        && token.revoked_at.is_none()
+        && token.source == ASSISTANT_SOURCE
         && token.scopes.len() == READONLY_SCOPES.len()
-        && READONLY_SCOPES.iter().all(|scope| token.scopes.iter().any(|granted| granted == scope))
+        && READONLY_SCOPES
+            .iter()
+            .all(|scope| token.scopes.iter().any(|granted| granted == scope))
 }
 
 /// Named secrets: tokens, the account list and the device ID.
@@ -83,15 +91,24 @@ impl Store for FileStore {
 
 #[cfg(target_os = "macos")]
 fn os_store() -> Box<dyn Store> {
-    let base = dirs::data_dir().unwrap_or_else(|| crate::tools::home_dir().join(".cloudborne-desktop"));
+    let base =
+        dirs::data_dir().unwrap_or_else(|| crate::tools::home_dir().join(".cloudborne-desktop"));
     // Debug builds keep their own files so they never sign the installed app out.
-    let app = if cfg!(debug_assertions) { "cn.cloudborne.desktop.dev" } else { "cn.cloudborne.desktop" };
+    let app = if cfg!(debug_assertions) {
+        "cn.cloudborne.desktop.dev"
+    } else {
+        "cn.cloudborne.desktop"
+    };
     Box::new(FileStore::new(base.join(app)))
 }
 
 // Debug builds keep their own entries so they never touch the installed app's session.
 #[cfg(not(target_os = "macos"))]
-const SERVICE: &str = if cfg!(debug_assertions) { "cn.cloudborne.desktop.dev" } else { "cn.cloudborne.desktop" };
+const SERVICE: &str = if cfg!(debug_assertions) {
+    "cn.cloudborne.desktop.dev"
+} else {
+    "cn.cloudborne.desktop"
+};
 
 #[cfg(not(target_os = "macos"))]
 struct KeyringStore;
@@ -114,7 +131,9 @@ impl Store for KeyringStore {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<()> {
-        Self::entry(name)?.set_password(value).map_err(|e| Error::Keychain(e.to_string()))
+        Self::entry(name)?
+            .set_password(value)
+            .map_err(|e| Error::Keychain(e.to_string()))
     }
 
     fn delete(&self, name: &str) -> Result<()> {
@@ -150,11 +169,17 @@ fn device_id(store: &dyn Store) -> String {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SwitchOutcome {
-    Done { user: User },
+    Done {
+        user: User,
+    },
     /// Signed in again with the remembered password, which needs a 2FA code next.
-    TwoFactor { email_masked: String },
+    TwoFactor {
+        email_masked: String,
+    },
     /// The account needs its password again; the previous one stays active.
-    SignedOut { email: String },
+    SignedOut {
+        email: String,
+    },
 }
 
 /// A login waiting for its 2FA code, and the password to remember once it is done.
@@ -191,15 +216,23 @@ pub struct StationSession {
     accounts: Mutex<Accounts>,
     /// Serializes PAT provisioning with sign-in, sign-out and account removal.
     assistant_pat: Mutex<()>,
+    desktop_gateway_tokens: Mutex<HashMap<i64, CachedDesktopGatewayToken>>,
     /// Pending 2FA login between the two login steps.
     pub pending_2fa: Mutex<Option<Pending2fa>>,
+}
+
+struct CachedDesktopGatewayToken {
+    token: String,
+    expires_at: Instant,
 }
 
 impl Session {
     pub fn new() -> Result<Self> {
         let custom = std::env::var("CLOUDBORNE_ORIGIN").ok();
         let store: Box<dyn Store> = match std::env::var_os("CLOUDBORNE_HOME") {
-            Some(home) => Box::new(FileStore::new(PathBuf::from(home).join(".cloudborne-desktop/store"))),
+            Some(home) => Box::new(FileStore::new(
+                PathBuf::from(home).join(".cloudborne-desktop/store"),
+            )),
             None => os_store(),
         };
         Self::start(store.into(), custom.as_deref())
@@ -209,7 +242,11 @@ impl Session {
         let station = StationInfo::initial(store.as_ref(), custom);
         let device = device_id(store.as_ref());
         let current = StationSession::load(station, store.clone(), &device)?;
-        Ok(Self { current: RwLock::new(Arc::new(current)), store, device })
+        Ok(Self {
+            current: RwLock::new(Arc::new(current)),
+            store,
+            device,
+        })
     }
 
     pub async fn current(&self) -> RwLockReadGuard<'_, Arc<StationSession>> {
@@ -219,27 +256,39 @@ impl Session {
     pub async fn set_network(&self, config: NetworkConfig) -> Result<NetworkConfig> {
         let mut current = self.current.write().await;
         // Passkey login can outlive the read guard. Keep its session and pending auth intact.
-        let session = Arc::get_mut(&mut current).ok_or_else(|| Error::Other("Sign-in in progress, retry shortly".into()))?;
+        let session = Arc::get_mut(&mut current)
+            .ok_or_else(|| Error::Other("Sign-in in progress, retry shortly".into()))?;
         let client = session.client.reconfigure(&self.device, config.clone())?;
-        self.store.set(NETWORK, &serde_json::to_string(&config).map_err(|e| Error::Config(e.to_string()))?)?;
+        self.store.set(
+            NETWORK,
+            &serde_json::to_string(&config).map_err(|e| Error::Config(e.to_string()))?,
+        )?;
         session.client = client;
         Ok(config)
     }
 
     pub async fn switch_station(
-        &self, id: &str, auth: &SharedDesktopAuth,
+        &self,
+        id: &str,
+        auth: &SharedDesktopAuth,
     ) -> Result<StationSwitchResult> {
         self.switch_to(StationInfo::builtin(id)?, auth).await
     }
 
     async fn switch_to(
-        &self, station: StationInfo, auth: &SharedDesktopAuth,
+        &self,
+        station: StationInfo,
+        auth: &SharedDesktopAuth,
     ) -> Result<StationSwitchResult> {
         let mut current = self.current.write().await;
         if !current.station.can_switch {
-            return Err(Error::Other(crate::lang::tr(
-                "已通过环境变量指定站点，无法切换", "Station switching is disabled by CLOUDBORNE_ORIGIN",
-            ).into()));
+            return Err(Error::Other(
+                crate::lang::tr(
+                    "已通过环境变量指定站点，无法切换",
+                    "Station switching is disabled by CLOUDBORNE_ORIGIN",
+                )
+                .into(),
+            ));
         }
         // Start and cancel of long-running operations are serialized by
         // this gate. Their background tasks never wait for it to finish.
@@ -257,14 +306,19 @@ impl Session {
             Some(id) => current.profile(id).await.ok(),
             None => None,
         };
-        Ok(StationSwitchResult { station, user, accounts: current.list().await })
+        Ok(StationSwitchResult {
+            station,
+            user,
+            accounts: current.list().await,
+        })
     }
 }
 
 impl StationSession {
     fn load(station: StationInfo, base: Arc<dyn Store>, device: &str) -> Result<Self> {
         let store: Box<dyn Store> = Box::new(accounts::StationStore {
-            base: base.clone(), namespace: station.namespace(),
+            base: base.clone(),
+            namespace: station.namespace(),
         });
         // The original ops endpoint is global. Never forward a CN token
         // there, or reuse global Access headers with a custom origin.
@@ -272,21 +326,34 @@ impl StationSession {
             AdminConfig::resolve(
                 load_admin_config(base.as_ref()),
                 std::env::var("CLOUDBORNE_ADMIN_ORIGIN").ok().as_deref(),
-                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_ID").ok().as_deref(),
-                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_SECRET").ok().as_deref(),
+                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_ID")
+                    .ok()
+                    .as_deref(),
+                std::env::var("CLOUDBORNE_CF_ACCESS_CLIENT_SECRET")
+                    .ok()
+                    .as_deref(),
                 None,
             )
         } else {
             AdminConfig::resolve(
-                load_admin_config(store.as_ref()), None, None, None,
+                load_admin_config(store.as_ref()),
+                None,
+                None,
+                None,
                 (station.id == "custom").then_some(station.origin.as_str()),
             )
         };
         Ok(Self {
-            client: Client::configured(&station.origin, admin, device, NetworkConfig::load(base.as_ref()))?,
+            client: Client::configured(
+                &station.origin,
+                admin,
+                device,
+                NetworkConfig::load(base.as_ref()),
+            )?,
             station,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
             assistant_pat: Mutex::new(()),
+            desktop_gateway_tokens: Mutex::new(HashMap::new()),
             store,
             pending_2fa: Mutex::new(None),
         })
@@ -317,6 +384,37 @@ impl StationSession {
 
     pub async fn is_logged_in(&self) -> bool {
         self.active().await.is_some()
+    }
+
+    /// Returns an in-memory, per-account Desktop Direct Gateway Token. Tokens
+    /// are deliberately never written to the account store or keyring.
+    pub async fn desktop_gateway_token(
+        &self,
+        uid: i64,
+        min_remaining: Duration,
+        force_refresh: bool,
+    ) -> Result<String> {
+        if !force_refresh {
+            let now = Instant::now();
+            if let Some(cached) = self.desktop_gateway_tokens.lock().await.get(&uid) {
+                if cached.expires_at.saturating_duration_since(now) >= min_remaining {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+        let c = &self.client;
+        let token = self
+            .authed_as(uid, |a| async move { c.desktop_gateway_token(&a).await })
+            .await?;
+        let expires_in = token.expires_in.max(0) as u64;
+        self.desktop_gateway_tokens.lock().await.insert(
+            uid,
+            CachedDesktopGatewayToken {
+                token: token.token.clone(),
+                expires_at: Instant::now() + Duration::from_secs(expires_in),
+            },
+        );
+        Ok(token.token)
     }
 
     pub async fn list(&self) -> Vec<AccountInfo> {
@@ -364,7 +462,8 @@ impl StationSession {
             drop(accounts);
             self.retry_sign_in_revokes(user.id).await;
             Ok(())
-        }.await;
+        }
+        .await;
         if result.is_err() {
             self.client.logout(refresh_token.as_deref()).await;
         }
@@ -381,7 +480,9 @@ impl StationSession {
         accounts::save_tokens(self.store.as_ref(), user.id, &t)?;
         let has = match password {
             // Signing in worked either way; a password that failed to save is just not offered later.
-            PasswordUpdate::Remember(pw) => accounts::save_password(self.store.as_ref(), user.id, pw).is_ok(),
+            PasswordUpdate::Remember(pw) => {
+                accounts::save_password(self.store.as_ref(), user.id, pw).is_ok()
+            }
             PasswordUpdate::Forget => {
                 let _ = accounts::delete_password(self.store.as_ref(), user.id);
                 false
@@ -424,7 +525,9 @@ impl StationSession {
             return;
         }
         if id != user.id {
-            let Some(t) = a.tokens(user.id).cloned() else { return };
+            let Some(t) = a.tokens(user.id).cloned() else {
+                return;
+            };
             if accounts::save_tokens(self.store.as_ref(), user.id, &t).is_err() {
                 // Keep the old entry; the move is tried again next launch.
                 return;
@@ -442,7 +545,9 @@ impl StationSession {
     /// The account's profile, refreshing its token if needed.
     pub async fn profile(&self, id: i64) -> Result<User> {
         let c = &self.client;
-        let u = self.authed_as(id, |a| async move { c.profile(&a).await }).await?;
+        let u = self
+            .authed_as(id, |a| async move { c.profile(&a).await })
+            .await?;
         self.identify(id, &u).await;
         Ok(u)
     }
@@ -450,24 +555,44 @@ impl StationSession {
     pub async fn profile_update(&self, payload: &serde_json::Value) -> Result<User> {
         let id = self.active().await.ok_or(Error::Unauthorized)?;
         let c = &self.client;
-        let user = self.authed_as(id, |a| async move { c.profile_update(&a, payload).await }).await?;
+        let user = self
+            .authed_as(id, |a| async move { c.profile_update(&a, payload).await })
+            .await?;
         self.identify(id, &user).await;
         Ok(user)
     }
 
-    pub async fn password_change(&self, old: &str, new: &str, revoke: bool) -> Result<serde_json::Value> {
+    pub async fn password_change(
+        &self,
+        old: &str,
+        new: &str,
+        revoke: bool,
+    ) -> Result<serde_json::Value> {
         let _guard = self.assistant_pat.lock().await;
         let id = self.active_identified().await?;
         let c = &self.client;
-        let result = self.authed_as(id, |a| async move { c.password_change(&a, old, new, revoke).await }).await?;
+        let result = self
+            .authed_as(id, |a| async move {
+                c.password_change(&a, old, new, revoke).await
+            })
+            .await?;
         let store = self.store.as_ref();
-        let remembered = self.accounts.lock().await.get(id).is_some_and(|account| account.has_password);
+        let remembered = self
+            .accounts
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|account| account.has_password);
         if remembered {
             if accounts::save_password(store, id, new).is_err() {
                 self.forget_password(id).await;
-                return Err(Error::Other(crate::lang::tr(
-                    "密码已修改，但本机无法保存新密码", "Password changed, but the new password could not be saved locally.",
-                ).into()));
+                return Err(Error::Other(
+                    crate::lang::tr(
+                        "密码已修改，但本机无法保存新密码",
+                        "Password changed, but the new password could not be saved locally.",
+                    )
+                    .into(),
+                ));
             }
         }
         if revoke {
@@ -479,7 +604,10 @@ impl StationSession {
     pub async fn model_plaza(&self) -> Result<serde_json::Value> {
         let c = &self.client;
         match self.active().await {
-            Some(id) => self.authed_as(id, |a| async move { c.model_plaza(Some(&a)).await }).await,
+            Some(id) => {
+                self.authed_as(id, |a| async move { c.model_plaza(Some(&a)).await })
+                    .await
+            }
             None => c.model_plaza(None).await,
         }
     }
@@ -489,9 +617,13 @@ impl StationSession {
     pub async fn switch(&self, user_id: i64) -> Result<SwitchOutcome> {
         let prev = {
             let mut a = self.accounts.lock().await;
-            let acc = a.get(user_id).ok_or_else(|| Error::Other(crate::lang::tr("找不到这个账号", "Account not found").into()))?;
+            let acc = a.get(user_id).ok_or_else(|| {
+                Error::Other(crate::lang::tr("找不到这个账号", "Account not found").into())
+            })?;
             if acc.tokens.is_none() {
-                return Ok(SwitchOutcome::SignedOut { email: acc.email.clone() });
+                return Ok(SwitchOutcome::SignedOut {
+                    email: acc.email.clone(),
+                });
             }
             let prev = a.active.replace(user_id);
             self.save_index(&a);
@@ -507,9 +639,9 @@ impl StationSession {
                     self.save_index(&a);
                 }
                 match e {
-                    Error::Unauthorized => {
-                        Ok(SwitchOutcome::SignedOut { email: a.get(user_id).map(|x| x.email.clone()).unwrap_or_default() })
-                    }
+                    Error::Unauthorized => Ok(SwitchOutcome::SignedOut {
+                        email: a.get(user_id).map(|x| x.email.clone()).unwrap_or_default(),
+                    }),
                     e => Err(e),
                 }
             }
@@ -520,6 +652,7 @@ impl StationSession {
     /// account hands over to the next signed-in one; returns the new active id.
     pub async fn remove(&self, user_id: i64, on_remove: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
+        self.desktop_gateway_tokens.lock().await.remove(&user_id);
         self.clear_agent_pat(user_id).await?;
         let gone = {
             let mut a = self.accounts.lock().await;
@@ -541,7 +674,10 @@ impl StationSession {
     /// next signed-in account takes over. Returns the new active id.
     pub async fn logout(&self, on_logout: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
-        let Some(id) = self.accounts.lock().await.active else { return Ok(None) };
+        let Some(id) = self.accounts.lock().await.active else {
+            return Ok(None);
+        };
+        self.desktop_gateway_tokens.lock().await.remove(&id);
         self.clear_agent_pat(id).await?;
         let tokens = {
             let mut a = self.accounts.lock().await;
@@ -564,7 +700,11 @@ impl StationSession {
         let _guard = self.assistant_pat.lock().await;
         match self.provision_agent_pat(user_id).await {
             Ok(token) => Ok(Some(token)),
-            Err(error @ (Error::AgentTokensUnsupported | Error::RelayUnavailable(_) | Error::Network(_))) => {
+            Err(
+                error @ (Error::AgentTokensUnsupported
+                | Error::RelayUnavailable(_)
+                | Error::Network(_)),
+            ) => {
                 let reason = match error {
                     Error::AgentTokensUnsupported => "PAT API unavailable".to_owned(),
                     Error::RelayUnavailable(status) => format!("HTTP {status}"),
@@ -580,10 +720,14 @@ impl StationSession {
     async fn provision_agent_pat(&self, user_id: i64) -> Result<String> {
         let c = &self.client;
         let stored = accounts::load_agent_pat(self.store.as_ref(), user_id)?;
-        let existing = self.authed_as(user_id, |a| async move { c.agent_tokens_list(&a).await }).await?;
+        let existing = self
+            .authed_as(user_id, |a| async move { c.agent_tokens_list(&a).await })
+            .await?;
         let cached = stored.as_ref().filter(|pat| pat.origin == c.origin());
         let old = cached.and_then(|pat| existing.iter().find(|token| token.id == pat.id));
-        if let Some(pat) = cached.filter(|pat| !pat.token.is_empty() && old.is_some_and(is_readonly_assistant)) {
+        if let Some(pat) =
+            cached.filter(|pat| !pat.token.is_empty() && old.is_some_and(is_readonly_assistant))
+        {
             return Ok(pat.token.clone());
         }
         if let Some(pat) = stored.as_ref().filter(|pat| pat.origin != c.origin()) {
@@ -597,31 +741,56 @@ impl StationSession {
             allowed_ips: None,
             source: Some(ASSISTANT_SOURCE.into()),
         };
-        let created = self.authed_as(user_id, |a| async move { c.agent_token_create(&a, req).await }).await?;
+        let created = self
+            .authed_as(
+                user_id,
+                |a| async move { c.agent_token_create(&a, req).await },
+            )
+            .await?;
         let id = created.agent_token.id;
         if created.token.is_empty() || !is_readonly_assistant(&created.agent_token) {
-            self.revoke_or_track_agent_pat(user_id, id, c.origin()).await?;
-            return Err(Error::Api(crate::lang::tr("中转站未返回只读助手令牌", "The relay did not return a read-only assistant token").into()));
+            self.revoke_or_track_agent_pat(user_id, id, c.origin())
+                .await?;
+            return Err(Error::Api(
+                crate::lang::tr(
+                    "中转站未返回只读助手令牌",
+                    "The relay did not return a read-only assistant token",
+                )
+                .into(),
+            ));
         }
-        let pat = ManagedAgentPat { id, token: created.token, origin: c.origin().into() };
+        let pat = ManagedAgentPat {
+            id,
+            token: created.token,
+            origin: c.origin().into(),
+        };
         if let Err(error) = accounts::save_agent_pat(self.store.as_ref(), user_id, &pat) {
-            self.revoke_or_track_agent_pat(user_id, id, c.origin()).await?;
+            self.revoke_or_track_agent_pat(user_id, id, c.origin())
+                .await?;
             return Err(error);
         }
         if let Some(old) = old.filter(|old| old.id != id && old.status == "active") {
-            self.revoke_or_track_agent_pat(user_id, old.id, c.origin()).await?;
+            self.revoke_or_track_agent_pat(user_id, old.id, c.origin())
+                .await?;
         }
         Ok(pat.token)
     }
 
     async fn revoke_agent_pat(&self, user_id: i64, id: i64) -> Result<()> {
         let c = &self.client;
-        self.authed_as(user_id, |a| async move { c.agent_token_revoke(&a, id).await }).await
+        self.authed_as(
+            user_id,
+            |a| async move { c.agent_token_revoke(&a, id).await },
+        )
+        .await
     }
 
     fn record_pending_agent_revoke(&self, user_id: i64, id: i64, origin: &str) -> Result<()> {
         let mut pending = accounts::load_pending_agent_revokes(self.store.as_ref(), user_id)?;
-        let record = PendingAgentRevoke { id, origin: origin.to_owned() };
+        let record = PendingAgentRevoke {
+            id,
+            origin: origin.to_owned(),
+        };
         if !pending.contains(&record) {
             pending.push(record);
             accounts::save_pending_agent_revokes(self.store.as_ref(), user_id, &pending)?;
@@ -641,7 +810,9 @@ impl StationSession {
         let pending = accounts::load_pending_agent_revokes(self.store.as_ref(), user_id)?;
         let mut remaining = Vec::new();
         for record in &pending {
-            if record.origin != self.client.origin() || self.revoke_agent_pat(user_id, record.id).await.is_err() {
+            if record.origin != self.client.origin()
+                || self.revoke_agent_pat(user_id, record.id).await.is_err()
+            {
                 remaining.push(record.clone());
             }
         }
@@ -653,13 +824,19 @@ impl StationSession {
 
     async fn clear_agent_pat(&self, user_id: i64) -> Result<()> {
         if let Some(pat) = accounts::load_agent_pat(self.store.as_ref(), user_id)? {
-            self.revoke_or_track_agent_pat(user_id, pat.id, &pat.origin).await?;
+            self.revoke_or_track_agent_pat(user_id, pat.id, &pat.origin)
+                .await?;
         }
         accounts::delete_agent_pat(self.store.as_ref(), user_id)
     }
 
     async fn access(&self, id: i64) -> Result<String> {
-        self.accounts.lock().await.tokens(id).map(|t| t.access_token.clone()).ok_or(Error::Unauthorized)
+        self.accounts
+            .lock()
+            .await
+            .tokens(id)
+            .map(|t| t.access_token.clone())
+            .ok_or(Error::Unauthorized)
     }
 
     /// Exchanges account `id`'s refresh token for a new pair. `stale` is the
@@ -696,6 +873,7 @@ impl StationSession {
                     }
                 }
                 guard.sign_out(id);
+                self.desktop_gateway_tokens.lock().await.remove(&id);
                 let _ = accounts::delete_tokens(self.store.as_ref(), id);
                 self.save_index(&guard);
                 Err(Error::Unauthorized)
@@ -742,18 +920,26 @@ pub(crate) mod tests {
 
     pub(crate) fn session(path: &std::path::Path, origin: &str) -> StationSession {
         StationSession {
-            station: StationInfo { id: "custom", origin: origin.into(), can_switch: false },
+            station: StationInfo {
+                id: "custom",
+                origin: origin.into(),
+                can_switch: false,
+            },
             client: Client::new(origin, origin, "test-device").unwrap(),
             store: Box::new(FileStore::new(path.into())),
             accounts: Mutex::new(Accounts::default()),
             assistant_pat: Mutex::new(()),
+            desktop_gateway_tokens: Mutex::new(HashMap::new()),
             pending_2fa: Mutex::new(None),
         }
     }
 
     pub(crate) async fn sign_in(s: &StationSession, id: i64) {
         let user = serde_json::from_value(json!({"id": id, "email": "user@example.com"})).unwrap();
-        let tokens = Tokens { access_token: format!("dummy-jwt-{id}"), refresh_token: Some("dummy-refresh".into()) };
+        let tokens = Tokens {
+            access_token: format!("dummy-jwt-{id}"),
+            refresh_token: Some("dummy-refresh".into()),
+        };
         s.add(&user, tokens, None).await.unwrap();
     }
 
@@ -761,24 +947,114 @@ pub(crate) mod tests {
     async fn interrupted_global_adoption_retains_the_legacy_login() {
         struct RejectIndex(FileStore);
         impl Store for RejectIndex {
-            fn get(&self, name: &str) -> Result<Option<String>> { self.0.get(name) }
+            fn get(&self, name: &str) -> Result<Option<String>> {
+                self.0.get(name)
+            }
             fn set(&self, name: &str, value: &str) -> Result<()> {
                 if name == accounts::INDEX {
                     return Err(Error::Other("index write failed".into()));
                 }
                 self.0.set(name, value)
             }
-            fn delete(&self, name: &str) -> Result<()> { self.0.delete(name) }
+            fn delete(&self, name: &str) -> Result<()> {
+                self.0.delete(name)
+            }
         }
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(RejectIndex(FileStore::new(dir.path().into())));
-        store.set(accounts::LEGACY, &json!({"access_token":"legacy"}).to_string()).unwrap();
+        store
+            .set(
+                accounts::LEGACY,
+                &json!({"access_token":"legacy"}).to_string(),
+            )
+            .unwrap();
         let session = Session::start(store.clone(), None).unwrap();
         let user = serde_json::from_value(json!({"id":3,"email":"test@example.org"})).unwrap();
-        session.current().await.identify(accounts::UNKNOWN, &user).await;
+        session
+            .current()
+            .await
+            .identify(accounts::UNKNOWN, &user)
+            .await;
         assert!(store.get("session.3").unwrap().is_some());
         let restarted = Session::start(store, None).unwrap();
-        assert_eq!(restarted.current().await.access(accounts::UNKNOWN).await.unwrap(), "legacy");
+        assert_eq!(
+            restarted
+                .current()
+                .await
+                .access(accounts::UNKNOWN)
+                .await
+                .unwrap(),
+            "legacy"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_tokens_are_cached_per_account_and_cleared_on_logout() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_one","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+            ok(json!({"token":"cb_dt_two","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+            ok(json!({})),
+            ok(json!({"token":"cb_dt_one_again","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+        ]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path(), &origin);
+        sign_in(&s, 1).await;
+        s.add(
+            &serde_json::from_value(json!({"id":2,"email":"two@example.com"})).unwrap(),
+            Tokens {
+                access_token: "access-2".into(),
+                refresh_token: Some("refresh-2".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.desktop_gateway_token(1, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one"
+        );
+        assert_eq!(
+            s.desktop_gateway_token(1, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one"
+        );
+        assert_eq!(
+            s.desktop_gateway_token(2, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_two"
+        );
+        s.logout(|_| {}).await.unwrap();
+        s.add(
+            &serde_json::from_value(json!({"id":2,"email":"two@example.com"})).unwrap(),
+            Tokens {
+                access_token: "access-2-again".into(),
+                refresh_token: Some("refresh-2-again".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.desktop_gateway_token(2, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one_again"
+        );
+        let requests = seen.await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("POST /api/v1/desktop/gateway-token "))
+                .count(),
+            3
+        );
+        assert!(requests
+            .iter()
+            .all(|r| !r.starts_with("POST /api/v1/keys ")));
     }
 
     #[tokio::test]
@@ -788,9 +1064,18 @@ pub(crate) mod tests {
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let session = Session::start(store.clone(), None).unwrap();
         assert_eq!(session.current().await.client.origin(), crate::station::CN);
-        let direct = NetworkConfig { mode: NetworkMode::Direct, proxy_url: None };
+        let direct = NetworkConfig {
+            mode: NetworkMode::Direct,
+            proxy_url: None,
+        };
         session.set_network(direct.clone()).await.unwrap();
-        assert!(session.set_network(NetworkConfig { mode: NetworkMode::Custom, proxy_url: Some("bad".into()) }).await.is_err());
+        assert!(session
+            .set_network(NetworkConfig {
+                mode: NetworkMode::Custom,
+                proxy_url: Some("bad".into())
+            })
+            .await
+            .is_err());
         store.set(accounts::INDEX, "{}").unwrap();
         let upgrade = Session::start(store.clone(), None).unwrap();
         assert_eq!(upgrade.current().await.station.id, "global");
@@ -802,20 +1087,55 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn custom_proxy_applies_to_station_and_probe_and_direct_bypasses_it() {
         use crate::station::NetworkMode;
-        let data = ("200 OK", json!({"data":[{"id":"deepseek-chat"}]}).to_string());
+        let data = (
+            "200 OK",
+            json!({"data":[{"id":"deepseek-chat"}]}).to_string(),
+        );
         let (proxy, seen) = crate::api::test_relay::serve(vec![data.clone(), data.clone()]).await;
         let (origin, direct) = crate::api::test_relay::serve(vec![data]).await;
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let session = Session::start(store, Some(&origin)).unwrap();
-        session.set_network(NetworkConfig { mode: NetworkMode::Custom, proxy_url: Some(proxy) }).await.unwrap();
-        session.current().await.client.http().get(format!("{origin}/test")).send().await.unwrap();
-        session.current().await.client.probe_models("dummy", false).await.unwrap();
+        session
+            .set_network(NetworkConfig {
+                mode: NetworkMode::Custom,
+                proxy_url: Some(proxy),
+            })
+            .await
+            .unwrap();
+        session
+            .current()
+            .await
+            .client
+            .http()
+            .get(format!("{origin}/test"))
+            .send()
+            .await
+            .unwrap();
+        session
+            .current()
+            .await
+            .client
+            .probe_models("dummy", false)
+            .await
+            .unwrap();
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with(&format!("GET {origin}/test ")));
         assert!(requests[1].starts_with(&format!("GET {origin}/v1/models ")));
-        session.set_network(NetworkConfig { mode: NetworkMode::Direct, proxy_url: None }).await.unwrap();
-        session.current().await.client.probe_models("dummy", false).await.unwrap();
+        session
+            .set_network(NetworkConfig {
+                mode: NetworkMode::Direct,
+                proxy_url: None,
+            })
+            .await
+            .unwrap();
+        session
+            .current()
+            .await
+            .client
+            .probe_models("dummy", false)
+            .await
+            .unwrap();
         assert!(direct.await.unwrap()[0].starts_with("GET /v1/models "));
     }
 
@@ -829,21 +1149,31 @@ pub(crate) mod tests {
         let mut attempt = auth.begin(Some("en"));
         let global = session.current().await.clone();
         assert_eq!(global.client.origin(), crate::station::GLOBAL);
-        *global.pending_2fa.lock().await = Some(Pending2fa { temp_token: "test".into(), remember: None });
-        assert!(session.switch_station("https://other.invalid", &auth).await.is_err());
+        *global.pending_2fa.lock().await = Some(Pending2fa {
+            temp_token: "test".into(),
+            remember: None,
+        });
+        assert!(session
+            .switch_station("https://other.invalid", &auth)
+            .await
+            .is_err());
         let result = session.switch_station("cn", &auth).await.unwrap();
         assert_eq!(result.station.origin, crate::station::CN);
         assert!(result.user.is_none() && result.accounts.is_empty());
         assert!(global.pending_2fa.lock().await.is_none());
-        timeout(Duration::from_secs(1), attempt.cancelled()).await.unwrap();
+        timeout(Duration::from_secs(1), attempt.cancelled())
+            .await
+            .unwrap();
         let restarted = Session::start(store.clone(), None).unwrap();
         assert_eq!(restarted.current().await.station, result.station);
         let custom = Session::start(store.clone(), Some("https://test.invalid/")).unwrap();
         assert!(!custom.current().await.station.can_switch);
         assert!(custom.switch_station("global", &auth).await.is_err());
         assert_eq!(store.get(PREFERENCE).unwrap().as_deref(), Some("cn"));
-        assert_ne!(custom.current().await.station.namespace(),
-            StationInfo::initial(store.as_ref(), Some("https://other.invalid")).namespace());
+        assert_ne!(
+            custom.current().await.station.namespace(),
+            StationInfo::initial(store.as_ref(), Some("https://other.invalid")).namespace()
+        );
     }
 
     #[tokio::test]
@@ -852,12 +1182,23 @@ pub(crate) mod tests {
         let store: Arc<dyn Store> = Arc::new(FileStore::new(dir.path().into()));
         let auth = SharedDesktopAuth::default();
         let (origin, seen) = serve(vec![ok(json!({"id": 7, "email":"sg@example.org"}))]).await;
-        store.set("session", &json!({"access_token":"legacy", "refresh_token":"legacy-refresh"}).to_string()).unwrap();
+        store
+            .set(
+                "session",
+                &json!({"access_token":"legacy", "refresh_token":"legacy-refresh"}).to_string(),
+            )
+            .unwrap();
         let session = Session::start(store.clone(), None).unwrap();
-        assert_eq!(session.current().await.active().await, Some(accounts::UNKNOWN));
+        assert_eq!(
+            session.current().await.active().await,
+            Some(accounts::UNKNOWN)
+        );
         let cn = session.switch_station("cn", &auth).await.unwrap();
         assert!(cn.accounts.is_empty() && cn.user.is_none());
-        let global = StationInfo { origin: origin.clone(), ..StationInfo::builtin("global").unwrap() };
+        let global = StationInfo {
+            origin: origin.clone(),
+            ..StationInfo::builtin("global").unwrap()
+        };
         let result = session.switch_to(global, &auth).await.unwrap();
         assert_eq!(result.user.unwrap().id, 7);
         assert!(seen.await.unwrap()[0].contains("Bearer legacy"));
@@ -865,28 +1206,52 @@ pub(crate) mod tests {
         assert!(store.get("session.7").unwrap().is_some());
         let save = |s: &StationSession, label: &str| {
             accounts::save_password(s.store.as_ref(), 7, label).unwrap();
-            let pat = ManagedAgentPat { id: 1, token: label.into(), origin: s.client.origin().into() };
+            let pat = ManagedAgentPat {
+                id: 1,
+                token: label.into(),
+                origin: s.client.origin().into(),
+            };
             accounts::save_agent_pat(s.store.as_ref(), 7, &pat).unwrap();
-            s.record_pending_agent_revoke(7, 2, s.client.origin()).unwrap();
+            s.record_pending_agent_revoke(7, 2, s.client.origin())
+                .unwrap();
         };
         save(&*session.current().await, "sg");
         session.switch_station("cn", &auth).await.unwrap();
         {
             let s = session.current().await;
             assert!(s.saved_login(7).await.is_none());
-            assert!(accounts::load_agent_pat(s.store.as_ref(), 7).unwrap().is_none());
-            assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 7).unwrap().is_empty());
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 7)
+                .unwrap()
+                .is_none());
+            assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 7)
+                .unwrap()
+                .is_empty());
             sign_in(&s, 7).await;
             save(&s, "cn");
         }
-        for key in ["accounts.cn", "session.cn.7", "password.cn.7", "agent-pat-cn-7", "agent-pat-revokes-cn-7"] {
+        for key in [
+            "accounts.cn",
+            "session.cn.7",
+            "password.cn.7",
+            "agent-pat-cn-7",
+            "agent-pat-revokes-cn-7",
+        ] {
             assert!(store.get(key).unwrap().is_some(), "{key}");
         }
         assert_eq!(store.get("password.7").unwrap().as_deref(), Some("sg"));
         assert_eq!(store.get("password.cn.7").unwrap().as_deref(), Some("cn"));
-        assert_eq!(accounts::load_agent_pat(store.as_ref(), 7).unwrap().unwrap().token, "sg");
+        assert_eq!(
+            accounts::load_agent_pat(store.as_ref(), 7)
+                .unwrap()
+                .unwrap()
+                .token,
+            "sg"
+        );
         // The loopback listener above has closed. Keep the saved login for a later retry.
-        let offline = StationInfo { origin, ..StationInfo::builtin("global").unwrap() };
+        let offline = StationInfo {
+            origin,
+            ..StationInfo::builtin("global").unwrap()
+        };
         let result = session.switch_to(offline, &auth).await.unwrap();
         assert!(result.user.is_none());
         assert!(result.accounts[0].signed_in && result.accounts[0].has_password);
@@ -898,9 +1263,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn step_up_forbidden_preserves_session_without_refresh() {
         let (origin, seen) = serve(vec![
-            ("403 Forbidden", json!({"code":"STEP_UP_REQUIRED","message":"verify"}).to_string()),
-            ("403 Forbidden", json!({"code":403,"reason":"STEP_UP_TOTP_NOT_ENABLED"}).to_string()),
-        ]).await;
+            (
+                "403 Forbidden",
+                json!({"code":"STEP_UP_REQUIRED","message":"verify"}).to_string(),
+            ),
+            (
+                "403 Forbidden",
+                json!({"code":403,"reason":"STEP_UP_TOTP_NOT_ENABLED"}).to_string(),
+            ),
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 42).await;
@@ -911,23 +1283,36 @@ pub(crate) mod tests {
             assert_eq!(s.active().await, Some(42));
         }
         let calls = seen.await.unwrap();
-        assert!(calls.iter().all(|r| r.starts_with("GET /api/v1/user/agent-tokens?")));
+        assert!(calls
+            .iter()
+            .all(|r| r.starts_with("GET /api/v1/user/agent-tokens?")));
     }
 
     #[tokio::test]
     async fn plaza_uses_optional_bearer_and_profile_changes_update_saved_accounts() {
-        let (origin, seen) = serve(vec![ok(json!([])), ok(json!([])), ok(json!({
+        let (origin, seen) = serve(vec![
+            ok(json!([])),
+            ok(json!([])),
+            ok(json!({
             "id":3, "email":"new@example.org", "username":"New"
-        }))]).await;
+            })),
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         s.model_plaza().await.unwrap();
         sign_in(&s, 3).await;
         s.model_plaza().await.unwrap();
         s.profile_update(&json!({"username":"New"})).await.unwrap();
-        assert_eq!(Accounts::load(s.store.as_ref()).get(3).unwrap().username, "New");
+        assert_eq!(
+            Accounts::load(s.store.as_ref()).get(3).unwrap().username,
+            "New"
+        );
         let calls = seen.await.unwrap();
-        assert!(calls[0].starts_with("GET /api/v1/model-plaza ") && !calls[0].contains("authorization:"));
+        assert!(
+            calls[0].starts_with("GET /api/v1/model-plaza ")
+                && !calls[0].contains("authorization:")
+        );
         assert!(calls[1].contains("authorization: Bearer dummy-jwt-3"));
         assert!(calls[2].starts_with("PUT /api/v1/user "));
     }
@@ -952,7 +1337,10 @@ pub(crate) mod tests {
         let calls = seen.await.unwrap();
         assert!(calls[1].starts_with("PUT /api/v1/user/password "));
         let sent: Value = serde_json::from_str(calls[1].split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(sent, json!({"old_password":"before","new_password":"after","revoke_agent_tokens":true}));
+        assert_eq!(
+            sent,
+            json!({"old_password":"before","new_password":"after","revoke_agent_tokens":true})
+        );
     }
 
     fn assistant_token(id: i64) -> Value {
@@ -969,30 +1357,50 @@ pub(crate) mod tests {
         let (origin, seen) = serve(vec![ok(json!({"id": 7, "revoked": true}))]).await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
-        let user: User = serde_json::from_value(json!({"id": 3, "email": "user@example.com"})).unwrap();
-        let old = Tokens { access_token: "dummy-old".into(), refresh_token: None };
+        let user: User =
+            serde_json::from_value(json!({"id": 3, "email": "user@example.com"})).unwrap();
+        let old = Tokens {
+            access_token: "dummy-old".into(),
+            refresh_token: None,
+        };
         s.add(&user, old, Some("dummy-password")).await.unwrap();
         sign_in(&s, 4).await;
         assert_eq!(s.active().await, Some(4));
         s.record_pending_agent_revoke(3, 7, &origin).unwrap();
 
-        let new = Tokens { access_token: "dummy-new".into(), refresh_token: Some("dummy-refresh".into()) };
+        let new = Tokens {
+            access_token: "dummy-new".into(),
+            refresh_token: Some("dummy-refresh".into()),
+        };
         let auth = SharedDesktopAuth::default();
-        s.commit_passkey(&mut auth.begin(Some("en")), &user, new).await.unwrap();
+        s.commit_passkey(&mut auth.begin(Some("en")), &user, new)
+            .await
+            .unwrap();
 
         assert_eq!(s.active().await, Some(3));
-        assert!(s.list().await.iter().any(|a| a.user_id == 3 && a.active && a.signed_in && a.has_password));
-        assert_eq!(s.saved_login(3).await, Some((user.email, "dummy-password".into())));
+        assert!(s
+            .list()
+            .await
+            .iter()
+            .any(|a| a.user_id == 3 && a.active && a.signed_in && a.has_password));
+        assert_eq!(
+            s.saved_login(3).await,
+            Some((user.email, "dummy-password".into()))
+        );
         let reloaded = Accounts::load(s.store.as_ref());
         assert_eq!(reloaded.active_signed_in(), Some(3));
         assert!(reloaded.get(3).unwrap().has_password);
         let saved = reloaded.tokens(3).unwrap();
         assert_eq!(saved.access_token, "dummy-new");
         assert_eq!(saved.refresh_token.as_deref(), Some("dummy-refresh"));
-        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 3).unwrap().is_empty());
+        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 3)
+            .unwrap()
+            .is_empty());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
-        assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
+        assert!(requests[0]
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
     }
 
     #[tokio::test]
@@ -1003,25 +1411,38 @@ pub(crate) mod tests {
                 "access_token": "dummy-new", "refresh_token": "dummy-unused-refresh",
             })),
             ok(Value::Null),
-        ]).await;
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 4).await;
         let auth = SharedDesktopAuth::default();
         let mut attempt = auth.begin(Some("en"));
-        let (user, tokens) = s.client.desktop_exchange("dummy-code", "dummy-verifier", "dummy-uri").await.unwrap();
+        let (user, tokens) = s
+            .client
+            .desktop_exchange("dummy-code", "dummy-verifier", "dummy-uri")
+            .await
+            .unwrap();
         let pat = s.assistant_pat.lock().await;
         let mut commit = std::pin::pin!(s.commit_passkey(&mut attempt, &user, tokens));
         assert!(futures_util::poll!(&mut commit).is_pending());
         auth.cancel();
-        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-2fa".into(), remember: Some("dummy-password".into()) });
+        *s.pending_2fa.lock().await = Some(Pending2fa {
+            temp_token: "dummy-2fa".into(),
+            remember: Some("dummy-password".into()),
+        });
 
-        let error = timeout(Duration::from_secs(5), commit).await.unwrap().unwrap_err();
+        let error = timeout(Duration::from_secs(5), commit)
+            .await
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.to_string(), "Passkey sign-in cancelled");
         drop(pat);
         assert_eq!(s.active().await, Some(4));
         assert_eq!(Accounts::load(s.store.as_ref()).active_signed_in(), Some(4));
-        assert!(accounts::load_tokens(s.store.as_ref(), 3).unwrap().is_none());
+        assert!(accounts::load_tokens(s.store.as_ref(), 3)
+            .unwrap()
+            .is_none());
         let pending = s.pending_2fa.lock().await;
         let pending = pending.as_ref().unwrap();
         assert_eq!(pending.temp_token, "dummy-2fa");
@@ -1031,7 +1452,10 @@ pub(crate) mod tests {
         assert!(requests[0].starts_with("POST /api/v1/auth/desktop/exchange "));
         assert!(requests[1].starts_with("POST /api/v1/auth/logout "));
         let (_, body) = requests[1].split_once("\r\n\r\n").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"refresh_token": "dummy-unused-refresh"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"refresh_token": "dummy-unused-refresh"})
+        );
     }
 
     #[tokio::test]
@@ -1040,28 +1464,52 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 4).await;
-        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-2fa".into(), remember: None });
+        *s.pending_2fa.lock().await = Some(Pending2fa {
+            temp_token: "dummy-2fa".into(),
+            remember: None,
+        });
         let auth = SharedDesktopAuth::default();
         let mut first = auth.begin(Some("en"));
         let mut second = auth.begin(Some("en"));
-        let first_user = serde_json::from_value(json!({"id": 3, "email": "first@example.com"})).unwrap();
-        let first_tokens = Tokens { access_token: "dummy-first".into(), refresh_token: Some("dummy-stale-refresh".into()) };
-        let error = s.commit_passkey(&mut first, &first_user, first_tokens).await.unwrap_err();
+        let first_user =
+            serde_json::from_value(json!({"id": 3, "email": "first@example.com"})).unwrap();
+        let first_tokens = Tokens {
+            access_token: "dummy-first".into(),
+            refresh_token: Some("dummy-stale-refresh".into()),
+        };
+        let error = s
+            .commit_passkey(&mut first, &first_user, first_tokens)
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "Passkey sign-in cancelled");
         drop(first);
         assert_eq!(s.active().await, Some(4));
-        assert!(accounts::load_tokens(s.store.as_ref(), 3).unwrap().is_none());
-        assert_eq!(s.pending_2fa.lock().await.as_ref().unwrap().temp_token, "dummy-2fa");
+        assert!(accounts::load_tokens(s.store.as_ref(), 3)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            s.pending_2fa.lock().await.as_ref().unwrap().temp_token,
+            "dummy-2fa"
+        );
 
-        let second_user = serde_json::from_value(json!({"id": 5, "email": "second@example.com"})).unwrap();
-        let second_tokens = Tokens { access_token: "dummy-second".into(), refresh_token: None };
-        s.commit_passkey(&mut second, &second_user, second_tokens).await.unwrap();
+        let second_user =
+            serde_json::from_value(json!({"id": 5, "email": "second@example.com"})).unwrap();
+        let second_tokens = Tokens {
+            access_token: "dummy-second".into(),
+            refresh_token: None,
+        };
+        s.commit_passkey(&mut second, &second_user, second_tokens)
+            .await
+            .unwrap();
         assert_eq!(s.active().await, Some(5));
         assert!(s.pending_2fa.lock().await.is_none());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("POST /api/v1/auth/logout "));
         let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"refresh_token": "dummy-stale-refresh"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"refresh_token": "dummy-stale-refresh"})
+        );
     }
 
     #[tokio::test]
@@ -1070,30 +1518,46 @@ pub(crate) mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
-        *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-old-2fa".into(), remember: None });
+        *s.pending_2fa.lock().await = Some(Pending2fa {
+            temp_token: "dummy-old-2fa".into(),
+            remember: None,
+        });
         s.record_pending_agent_revoke(3, 7, &origin).unwrap();
         let auth = SharedDesktopAuth::default();
         let mut attempt = auth.begin(Some("en"));
         let user = serde_json::from_value(json!({"id": 3, "email": "user@example.com"})).unwrap();
-        let tokens = Tokens { access_token: "dummy-new".into(), refresh_token: Some("dummy-refresh".into()) };
+        let tokens = Tokens {
+            access_token: "dummy-new".into(),
+            refresh_token: Some("dummy-refresh".into()),
+        };
         let relay = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = crate::api::test_relay::read_request(&mut socket).await;
             assert!(request.starts_with("DELETE /api/v1/user/agent-tokens/7 "));
-            assert!(request.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
+            assert!(request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-new")));
             assert_eq!(s.active().await, Some(3));
             assert!(s.pending_2fa.lock().await.is_none());
             auth.cancel();
-            *s.pending_2fa.lock().await = Some(Pending2fa { temp_token: "dummy-new-2fa".into(), remember: None });
+            *s.pending_2fa.lock().await = Some(Pending2fa {
+                temp_token: "dummy-new-2fa".into(),
+                remember: None,
+            });
             socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         };
 
         let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(s.commit_passkey(&mut attempt, &user, tokens), relay)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         result.unwrap();
         assert_eq!(s.active().await, Some(3));
-        assert_eq!(s.pending_2fa.lock().await.as_ref().unwrap().temp_token, "dummy-new-2fa");
+        assert_eq!(
+            s.pending_2fa.lock().await.as_ref().unwrap().temp_token,
+            "dummy-new-2fa"
+        );
         let pending = accounts::load_pending_agent_revokes(s.store.as_ref(), 3).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, 7);
@@ -1104,9 +1568,13 @@ pub(crate) mod tests {
     async fn concurrent_turns_share_a_managed_readonly_pat_and_logout_revokes_it() {
         let meta = assistant_token(7);
         let (origin, seen) = serve(vec![
-            ok(json!([])), ok(json!({"token": "dummy-pat", "agent_token": meta})),
-            ok(json!([meta])), ok(json!({"id": 7, "revoked": true})), ok(Value::Null),
-        ]).await;
+            ok(json!([])),
+            ok(json!({"token": "dummy-pat", "agent_token": meta})),
+            ok(json!([meta])),
+            ok(json!({"id": 7, "revoked": true})),
+            ok(Value::Null),
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 3).await;
@@ -1114,18 +1582,30 @@ pub(crate) mod tests {
         assert_eq!(first.unwrap().as_deref(), Some("dummy-pat"));
         assert_eq!(second.unwrap().as_deref(), Some("dummy-pat"));
         let raw = s.store.get("agent-pat-3").unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), json!({"id": 7, "token": "dummy-pat", "origin": origin}));
-        assert!(s.store.get(accounts::INDEX).unwrap().is_some_and(|v| !v.contains("dummy-pat")));
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"id": 7, "token": "dummy-pat", "origin": origin})
+        );
+        assert!(s
+            .store
+            .get(accounts::INDEX)
+            .unwrap()
+            .is_some_and(|v| !v.contains("dummy-pat")));
         let mut departed = None;
         assert_eq!(s.logout(|id| departed = Some(id)).await.unwrap(), None);
         assert_eq!(departed, Some(3));
-        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3)
+            .unwrap()
+            .is_none());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("GET /api/v1/user/agent-tokens?include_revoked=false "));
         let body = requests[1].split_once("\r\n\r\n").unwrap().1;
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({
             "name": ASSISTANT_NAME, "scopes": READONLY_SCOPES, "source": ASSISTANT_SOURCE
-        }));
+            })
+        );
         assert!(requests[2].starts_with("GET /api/v1/user/agent-tokens?include_revoked=false "));
         assert!(requests[3].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
         assert!(requests[4].starts_with("POST /api/v1/auth/logout "));
@@ -1137,15 +1617,26 @@ pub(crate) mod tests {
             let mut revoked = assistant_token(7);
             revoked["status"] = json!("revoked");
             let (origin, seen) = serve(vec![
-                ok(json!([revoked])), ok(json!({"token": "dummy-new", "agent_token": assistant_token(8)})),
-            ]).await;
+                ok(json!([revoked])),
+                ok(json!({"token": "dummy-new", "agent_token": assistant_token(8)})),
+            ])
+            .await;
             let dir = tempfile::tempdir().unwrap();
             let s = session(dir.path(), &origin);
             sign_in(&s, 3).await;
-            let pat = ManagedAgentPat { id: 7, token: "dummy-old".into(), origin: old_origin.unwrap_or(&origin).into() };
+            let pat = ManagedAgentPat {
+                id: 7,
+                token: "dummy-old".into(),
+                origin: old_origin.unwrap_or(&origin).into(),
+            };
             accounts::save_agent_pat(s.store.as_ref(), 3, &pat).unwrap();
-            assert_eq!(s.ensure_agent_pat(3).await.unwrap().as_deref(), Some("dummy-new"));
-            let stored = accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().unwrap();
+            assert_eq!(
+                s.ensure_agent_pat(3).await.unwrap().as_deref(),
+                Some("dummy-new")
+            );
+            let stored = accounts::load_agent_pat(s.store.as_ref(), 3)
+                .unwrap()
+                .unwrap();
             assert_eq!(stored.id, 8);
             assert_eq!(stored.origin, origin);
             assert_eq!(seen.await.unwrap().len(), 2);
@@ -1165,16 +1656,27 @@ pub(crate) mod tests {
             let s = session(dir.path(), &origin);
             sign_in(&s, 3).await;
             assert!(s.ensure_agent_pat(3).await.unwrap().is_none());
-            assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
-            assert_eq!(seen.await.unwrap().len(), if list_supported { 2 } else { 1 });
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 3)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                seen.await.unwrap().len(),
+                if list_supported { 2 } else { 1 }
+            );
         }
     }
 
     #[tokio::test]
     async fn assistant_falls_back_on_server_or_transport_failure() {
         for responses in [
-            vec![("503 Service Unavailable", r#"{"code":503,"message":"offline"}"#.into())],
-            vec![ok(json!([])), ("502 Bad Gateway", "gateway unavailable".into())],
+            vec![(
+                "503 Service Unavailable",
+                r#"{"code":503,"message":"offline"}"#.into(),
+            )],
+            vec![
+                ok(json!([])),
+                ("502 Bad Gateway", "gateway unavailable".into()),
+            ],
             vec![], // The listener closes before any response can be received.
         ] {
             let request_count = responses.len();
@@ -1184,7 +1686,9 @@ pub(crate) mod tests {
             sign_in(&s, 3).await;
             assert!(s.ensure_agent_pat(3).await.unwrap().is_none());
             assert_eq!(s.active().await, Some(3));
-            assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+            assert!(accounts::load_agent_pat(s.store.as_ref(), 3)
+                .unwrap()
+                .is_none());
             assert_eq!(seen.await.unwrap().len(), request_count);
         }
     }
@@ -1195,7 +1699,8 @@ pub(crate) mod tests {
             let (origin, seen) = serve(vec![
                 ("401 Unauthorized", "{}".into()),
                 (refresh_status, "{}".into()),
-            ]).await;
+            ])
+            .await;
             let dir = tempfile::tempdir().unwrap();
             let s = session(dir.path(), &origin);
             sign_in(&s, 3).await;
@@ -1214,29 +1719,47 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn logout_keeps_a_failed_revocation_for_the_next_login_to_the_same_relay() {
         let (origin, seen) = serve(vec![
-            ("503 Service Unavailable", String::new()), ok(Value::Null),
+            ("503 Service Unavailable", String::new()),
+            ok(Value::Null),
             ok(json!({"id": 7, "revoked": true})),
-        ]).await;
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 3).await;
-        let pat = ManagedAgentPat { id: 7, token: "dummy-logout-pat".into(), origin: origin.clone() };
+        let pat = ManagedAgentPat {
+            id: 7,
+            token: "dummy-logout-pat".into(),
+            origin: origin.clone(),
+        };
         accounts::save_agent_pat(s.store.as_ref(), 3, &pat).unwrap();
 
         assert_eq!(s.logout(|id| assert_eq!(id, 3)).await.unwrap(), None);
-        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3)
+            .unwrap()
+            .is_none());
         let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&pending).unwrap(), json!([{"id": 7, "origin": origin}]));
+        assert_eq!(
+            serde_json::from_str::<Value>(&pending).unwrap(),
+            json!([{"id": 7, "origin": origin}])
+        );
 
         let (other_origin, other_seen) = serve(vec![]).await;
         let other = session(dir.path(), &other_origin);
         sign_in(&other, 3).await;
-        assert_eq!(other.store.get("agent-pat-revokes-3").unwrap(), Some(pending));
+        assert_eq!(
+            other.store.get("agent-pat-revokes-3").unwrap(),
+            Some(pending)
+        );
         assert!(other_seen.await.unwrap().is_empty());
 
         let restarted = session(dir.path(), &origin);
         sign_in(&restarted, 3).await;
-        assert!(accounts::load_pending_agent_revokes(restarted.store.as_ref(), 3).unwrap().is_empty());
+        assert!(
+            accounts::load_pending_agent_revokes(restarted.store.as_ref(), 3)
+                .unwrap()
+                .is_empty()
+        );
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/7 "));
         assert!(requests[1].starts_with("POST /api/v1/auth/logout "));
@@ -1246,27 +1769,50 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn removing_an_inactive_account_clears_its_pat_even_when_revoke_fails() {
         let (origin, seen) = serve(vec![
-            ("503 Service Unavailable", r#"{"code":503,"message":"offline"}"#.into()), ok(Value::Null),
-        ]).await;
+            (
+                "503 Service Unavailable",
+                r#"{"code":503,"message":"offline"}"#.into(),
+            ),
+            ok(Value::Null),
+        ])
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let s = session(dir.path(), &origin);
         sign_in(&s, 3).await;
         sign_in(&s, 4).await;
         for id in [3, 4] {
-            let pat = ManagedAgentPat { id: id + 10, token: format!("dummy-pat-{id}"), origin: origin.clone() };
+            let pat = ManagedAgentPat {
+                id: id + 10,
+                token: format!("dummy-pat-{id}"),
+                origin: origin.clone(),
+            };
             accounts::save_agent_pat(s.store.as_ref(), id, &pat).unwrap();
         }
         let mut departed = None;
-        assert_eq!(s.remove(3, |id| departed = Some(id)).await.unwrap(), Some(4));
+        assert_eq!(
+            s.remove(3, |id| departed = Some(id)).await.unwrap(),
+            Some(4)
+        );
         assert_eq!(departed, Some(3));
-        assert!(accounts::load_agent_pat(s.store.as_ref(), 3).unwrap().is_none());
-        assert!(accounts::load_agent_pat(s.store.as_ref(), 4).unwrap().is_some());
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 3)
+            .unwrap()
+            .is_none());
+        assert!(accounts::load_agent_pat(s.store.as_ref(), 4)
+            .unwrap()
+            .is_some());
         let pending = s.store.get("agent-pat-revokes-3").unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&pending).unwrap(), json!([{"id": 13, "origin": origin}]));
-        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 4).unwrap().is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&pending).unwrap(),
+            json!([{"id": 13, "origin": origin}])
+        );
+        assert!(accounts::load_pending_agent_revokes(s.store.as_ref(), 4)
+            .unwrap()
+            .is_empty());
         let requests = seen.await.unwrap();
         assert!(requests[0].starts_with("DELETE /api/v1/user/agent-tokens/13 "));
-        assert!(requests[0].lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-jwt-3")));
+        assert!(requests[0]
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer dummy-jwt-3")));
     }
 
     #[test]
