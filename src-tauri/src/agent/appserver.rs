@@ -751,10 +751,19 @@ mod tests {
         assert_eq!(session.turns[0].items.len(), 2, "distinct question cards must not overwrite each other");
         assert_ne!(session.turns[0].items[0]["id"], session.turns[0].items[1]["id"]);
         while let Ok(ev) = events.try_recv() {
-            assert!(!ev.to_string().contains("sk-"));
+            let line = ev.to_string();
+            for forbidden in ["sk-first", "sk-second"] {
+                assert!(!line.contains(forbidden), "leaked {forbidden} in {line}");
+            }
         }
         let raw = saved_json(&session);
-        assert!(!raw.contains("sk-"));
+        for forbidden in ["sk-first", "sk-second"] {
+            assert!(!raw.contains(forbidden), "leaked {forbidden} in saved session");
+        }
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        let saved_items = persisted["turns"][0]["items"].as_array().unwrap();
+        assert_eq!(saved_items.len(), 2);
+        assert_ne!(saved_items[0]["id"], saved_items[1]["id"]);
         assert_eq!(asking.len(), 2);
         assert_eq!(asking.remove(&req1), Some(json!("sk-first")));
         assert_eq!(asking.remove(&req2), Some(json!("sk-second")));
