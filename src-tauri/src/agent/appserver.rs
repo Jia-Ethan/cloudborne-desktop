@@ -141,7 +141,8 @@ fn register_question(
     params: &Value,
 ) -> Result<Value> {
     let request = uuid::Uuid::new_v4().to_string();
-    let item = question_item(&request, params)?;
+    let mut item = question_item(&request, params)?;
+    item["id"] = json!(format!("ask-{request}"));
     asking.insert(request, rpc_id);
     Ok(item)
 }
@@ -735,17 +736,28 @@ mod tests {
 
     #[test]
     fn concurrent_secret_rpc_ids_use_distinct_local_request_uuids() {
+        let (mut session, ch, mut events) = session_and_events();
         let mut asking = HashMap::new();
-        let params = json!({"questions":[{"id":"q","question":"Pick one"}]});
-        let first = register_question(&mut asking, json!("sk-first"), &params).unwrap();
-        let second = register_question(&mut asking, json!("sk-second"), &params).unwrap();
-        let req1 = first["request"].as_str().unwrap();
-        let req2 = second["request"].as_str().unwrap();
+        let params1 = json!({"itemId":"sk-first","questions":[{"id":"q","question":"Pick one"}]});
+        let params2 = json!({"itemId":"sk-second","questions":[{"id":"q","question":"Pick two"}]});
+        let first = register_question(&mut asking, json!("sk-first"), &params1).unwrap();
+        let second = register_question(&mut asking, json!("sk-second"), &params2).unwrap();
+        let req1 = first["request"].as_str().unwrap().to_owned();
+        let req2 = second["request"].as_str().unwrap().to_owned();
         assert_ne!(req1, req2);
-        assert!(!req1.contains("sk-") && !req2.contains("sk-"));
+        assert_ne!(first["id"], second["id"]);
+        emit_with_key(&mut session, &ch, first, "cb_dt_LITERAL");
+        emit_with_key(&mut session, &ch, second, "cb_dt_LITERAL");
+        assert_eq!(session.turns[0].items.len(), 2, "distinct question cards must not overwrite each other");
+        assert_ne!(session.turns[0].items[0]["id"], session.turns[0].items[1]["id"]);
+        while let Ok(ev) = events.try_recv() {
+            assert!(!ev.to_string().contains("sk-"));
+        }
+        let raw = saved_json(&session);
+        assert!(!raw.contains("sk-"));
         assert_eq!(asking.len(), 2);
-        assert_eq!(asking.remove(req1), Some(json!("sk-first")));
-        assert_eq!(asking.remove(req2), Some(json!("sk-second")));
+        assert_eq!(asking.remove(&req1), Some(json!("sk-first")));
+        assert_eq!(asking.remove(&req2), Some(json!("sk-second")));
     }
 
     #[test]

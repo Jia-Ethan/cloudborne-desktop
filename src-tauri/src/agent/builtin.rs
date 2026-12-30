@@ -1285,7 +1285,7 @@ mod tests {
             work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep,
             api_key: prep.api_key.clone(), interrupted: vec![], streams: DeltaStreams::default(),
         };
-        let declined = turn.tool(&call("exec", json!({"command":"echo Bearer example;pwd"}))).await.unwrap();
+        let declined = turn.tool(&call("exec", json!({"command":"echo Bearer ~ex~ample;pwd"}))).await.unwrap();
         assert_eq!(declined, "User declined command");
         let mut questions = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -1293,7 +1293,7 @@ mod tests {
                 questions.push(q.to_owned());
             }
         }
-        assert!(questions.iter().all(|q| q.contains("echo [redacted];pwd") && !q.contains("example")), "{questions:?}");
+        assert!(questions.iter().all(|q| q.contains("echo [redacted];pwd") && !q.contains("~ex") && !q.contains("ample")), "{questions:?}");
 
         let err = turn.tool(&call("exec", json!({"command":"echo Bearer\npwd"}))).await.unwrap_err();
         assert!(err.to_string().contains("safely displayed for approval"));

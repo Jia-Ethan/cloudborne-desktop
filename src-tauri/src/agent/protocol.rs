@@ -296,7 +296,7 @@ fn token_char(ch: char) -> bool {
 }
 
 fn bearer_token_char(ch: char) -> bool {
-    token_char(ch) || matches!(ch, '+' | '/' | '=')
+    token_char(ch) || matches!(ch, '~' | '+' | '/' | '=')
 }
 
 fn previous_reply(turn: &store::Turn) -> String {
@@ -1704,7 +1704,7 @@ mod tests {
                 Wire::Messages => json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"exec","id":"a","input":{}}}),
             };
             reply.accept(wire, &start, key, &mut activity, &mut |_, _| {}).unwrap();
-            let full = format!(r#"{{"command":"echo x{key} cb_dt_OTHER Bearer secret_tok;pwd"}}"#);
+            let full = format!(r#"{{"command":"echo x{key} cb_dt_OTHER Bearer secret~tok;pwd"}}"#);
             for ch_in in full.chars() {
                 let part = ch_in.to_string();
                 let delta = match wire {
@@ -1717,7 +1717,7 @@ mod tests {
             let mut targets = Vec::new();
             while let Ok(event) = events.try_recv() {
                 let raw = event.to_string();
-                for forbidden in ["cb_dt", "TEST_ON", "OTHER", "secret_tok"] {
+                for forbidden in ["cb_dt", "TEST_ON", "OTHER", "secret", "~tok"] {
                     assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
                 }
                 if let Some(target) = event["target"].as_str() {
@@ -1731,12 +1731,25 @@ mod tests {
     #[test]
     fn bearer_redaction_preserves_shell_syntax_and_quotes() {
         assert_eq!(scrub("echo Bearer example;pwd"), "echo [redacted];pwd");
+        assert_eq!(scrub("echo Bearer ~FAKE123"), "echo [redacted]");
+        assert_eq!(scrub("echo Bearer abc~FAKE123;pwd"), "echo [redacted];pwd");
         assert_eq!(scrub("echo Bearer example&&rm -rf /"), "echo [redacted]&&rm -rf /");
         assert_eq!(scrub("echo Bearer example|sh"), "echo [redacted]|sh");
-        assert_eq!(scrub(r#"echo "Authorization: Bearer tok.1+/==" && pwd"#),
+        assert_eq!(scrub(r#"echo "Authorization: Bearer tok.1~+/==" && pwd"#),
             r#"echo "Authorization: [redacted]" && pwd"#);
         assert_eq!(scrub("echo Bearer ;pwd"), "echo Bearer ;pwd");
         assert_eq!(scrub("echo Bearer ;cb_dt_SECRET"), "echo Bearer ;[redacted]");
+        for text in ["Bearer ~FAKE123", "Bearer abc~FAKE123;pwd"] {
+            let expected = if text.ends_with(";pwd") { "[redacted];pwd" } else { "[redacted]" };
+            for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let mut stream = StreamScrubber::default();
+                let mut out = stream.push(&text[..split], "");
+                out.push_str(&stream.push(&text[split..], ""));
+                out.push_str(&stream.finish());
+                assert_eq!(out, expected, "split {split} in {text}");
+            }
+            assert_eq!(scrub_preview_with_key(text, ""), expected);
+        }
     }
 
     #[test]
