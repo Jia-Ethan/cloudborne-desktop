@@ -18,7 +18,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, timeout, Instant};
 
-use super::{classify, instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
+use super::{instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
 use crate::error::{Error, Result};
 
 /// The user's answer to a question: the request it answers, and the chosen
@@ -171,7 +171,7 @@ pub fn question_item(request: &str, params: &Value) -> Result<Value> {
 
 /// Records the answers on the question; answers to secret questions are
 /// sent to the model but never written to the transcript.
-pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>) {
+pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>, api_key: &str) {
     let secret: Vec<&str> = item["questions"]
         .as_array()
         .into_iter()
@@ -185,6 +185,7 @@ pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>) 
         .collect();
     item["answers"] = Value::Object(shown);
     item["status"] = "answered".into();
+    super::scrub_value(item, api_key);
 }
 
 // ---------------------------------------------------------------- the turn
@@ -196,6 +197,14 @@ struct Conn {
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     backlog: VecDeque<Value>,
+}
+
+fn rpc_result(response: &Value, api_key: &str) -> Result<Value> {
+    if let Some(error) = response.get("error") {
+        let message = error["message"].as_str().unwrap_or("request failed");
+        return Err(Error::Other(protocol::scrub_with_key(message, api_key)));
+    }
+    Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
 impl Conn {
@@ -215,7 +224,7 @@ impl Conn {
     }
 
     /// Sends a request and waits for its response.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn call(&mut self, method: &str, params: Value, api_key: &str) -> Result<Value> {
         let id = self.request(method, params).await?;
         let wait = async {
             loop {
@@ -224,10 +233,7 @@ impl Conn {
                 };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if v.get("method").is_none() && v.get("id") == Some(&json!(id)) {
-                    return match v.get("error") {
-                        Some(e) => Err(Error::Other(e.get("message").and_then(Value::as_str).unwrap_or("request failed").to_string())),
-                        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
-                    };
+                    return rpc_result(&v, api_key);
                 }
                 self.backlog.push_back(v);
             }
@@ -236,93 +242,79 @@ impl Conn {
     }
 }
 
-/// Adds streamed text to an item, creating it if the stream got there first.
+/// One independent stream per item. Only safe deltas reach either sink.
 #[derive(Default)]
-pub(super) struct StreamScrubber {
-    pending: String,
-    active: bool,
+pub(super) struct DeltaStreams {
+    items: HashMap<String, (&'static str, protocol::StreamScrubber)>,
 }
 
-impl StreamScrubber {
-    fn token_char(c: char) -> bool {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+impl DeltaStreams {
+    fn field(kind: &str) -> &'static str {
+        if kind == "command_execution" { "aggregated_output" } else { "text" }
     }
 
-    fn possible_prefix(s: &str) -> bool {
-        "sk-".starts_with(s) || "cb_dt_".starts_with(s)
+    fn push(&mut self, id: &str, kind: &'static str, text: &str, api_key: &str) -> String {
+        let (_, stream) = self.items.entry(id.to_owned()).or_insert_with(|| (kind, Default::default()));
+        stream.push(text, api_key)
     }
 
-    fn push(&mut self, input: &str) -> String {
-        let mut out = String::new();
-        for c in input.chars() {
-            if self.active {
-                if Self::token_char(c) {
-                    continue;
-                }
-                out.push(c);
-                self.active = false;
-                continue;
+    pub fn append(
+        &mut self, session: &mut store::Session, ch: &Channel<Event>, id: &str,
+        kind: &'static str, text: &str, api_key: &str,
+    ) {
+        let id = protocol::scrub_with_key(id, api_key);
+        let safe = self.push(&id, kind, text, api_key);
+        Self::deliver(session, ch, &id, kind, safe);
+    }
+
+    fn deliver(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let field = Self::field(item_type);
+        let items = &mut session.turns.last_mut().expect("turn").items;
+        if let Some(item) = items.iter_mut().find(|item| item["id"] == id) {
+            match &mut item[field] {
+                Value::String(current) => current.push_str(&text),
+                slot => *slot = Value::String(text.clone()),
             }
-            if self.pending.is_empty() {
-                if c == 's' || c == 'c' {
-                    self.pending.push(c);
-                } else {
-                    out.push(c);
-                }
-                continue;
-            }
-            self.pending.push(c);
-            if self.pending.starts_with("sk-") && self.pending.len() > 3 {
-                self.pending.clear();
-                self.active = true;
-                out.push_str("[redacted]");
-            } else if self.pending.starts_with("cb_dt_") && self.pending.len() > 6 {
-                self.pending.clear();
-                self.active = true;
-                out.push_str("[redacted]");
-            } else if !Self::possible_prefix(&self.pending) {
-                let pending = std::mem::take(&mut self.pending);
-                out.push_str(&pending);
-            }
+        } else {
+            items.push(json!({"id":id, "type":item_type, field:text, "status":"in_progress"}));
         }
-        out
+        let _ = ch.send(Event::Delta { id: id.to_owned(), item_type, field, text });
     }
 
-    fn reset(&mut self) {
-        self.active = false;
-        self.pending.clear();
+    fn start(&mut self, session: &mut store::Session, ch: &Channel<Event>, mut item: Value, api_key: &str) {
+        let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), api_key);
+        if self.items.contains_key(&id) || session.turns.last().unwrap().items.iter().any(|x| x["id"] == id) {
+            return;
+        }
+        // Initial text may itself end halfway through a credential.
+        let kind = match item["type"].as_str() {
+            Some("command_execution") => Some("command_execution"),
+            Some("agent_message") => Some("agent_message"),
+            Some("reasoning") => Some("reasoning"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let field = Self::field(kind);
+            let initial = item[field].as_str().unwrap_or("");
+            item[field] = self.push(&id, kind, initial, api_key).into();
+        }
+        emit_with_key(session, ch, item, api_key);
     }
-}
 
-pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str, api_key: &str, scrubber: &mut StreamScrubber) {
-    let mut emitted = scrubber.push(text);
-    if !api_key.is_empty() { emitted = emitted.replace(api_key, "[redacted]"); }
-    let items = &mut session.turns.last_mut().expect("turn").items;
-    let i = match items.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id)) {
-        Some(i) => i,
-        None => {
-            items.push(json!({ "id": id, "type": item_type, field: "", "status": "in_progress" }));
-            items.len() - 1
-        }
-    };
-    match &mut items[i][field] {
-        Value::String(cur) => {
-            cur.push_str(&emitted);
-            let mut clean = protocol::scrub(cur);
-            if !api_key.is_empty() { clean = clean.replace(api_key, "[redacted]"); }
-            *cur = clean;
-        }
-        slot => {
-            let mut clean = protocol::scrub(text);
-            if !api_key.is_empty() { clean = clean.replace(api_key, "[redacted]"); }
-            *slot = Value::String(clean);
+    fn finish_item(&mut self, session: &mut store::Session, ch: &Channel<Event>, id: &str) {
+        if let Some((kind, mut stream)) = self.items.remove(id) {
+            Self::deliver(session, ch, id, kind, stream.finish());
         }
     }
-    let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: emitted });
-}
 
-pub(super) fn emit(session: &mut store::Session, ch: &Channel<Event>, item: Value) {
-    emit_with_key(session, ch, item, "");
+    pub fn finish(&mut self, session: &mut store::Session, ch: &Channel<Event>) {
+        for (id, (kind, mut stream)) in self.items.drain() {
+            Self::deliver(session, ch, &id, kind, stream.finish());
+        }
+    }
 }
 
 pub(super) fn emit_with_key(session: &mut store::Session, ch: &Channel<Event>, mut item: Value, api_key: &str) {
@@ -365,7 +357,12 @@ pub(super) async fn drive(
         backlog: VecDeque::new(),
     };
 
-    let outcome = follow(&mut conn, root, opts, prep, &work, &images, session, ch, &mut stop_rx, &mut answer_rx, &mut child).await;
+    let mut streams = DeltaStreams::default();
+    let outcome = follow(
+        &mut conn, root, opts, prep, &work, &images, session, ch,
+        &mut stop_rx, &mut answer_rx, &mut child, &mut streams,
+    ).await;
+    streams.finish(session, ch);
 
     // Questions nobody answered can no longer be answered.
     let expired: Vec<Value> = session
@@ -395,8 +392,8 @@ pub(super) async fn drive(
     match outcome {
         Ok(Some(o)) => Ok(o),
         Ok(None) => {
-            let message = if stderr.trim().is_empty() { "codex app-server exited".to_string() } else { super::scrub_failure(&stderr, &prep.api_key) };
-            Ok(Outcome::Failed(classify(&message), message))
+            let message = if stderr.trim().is_empty() { "codex app-server exited" } else { &stderr };
+            Ok(Outcome::failed(message, &prep.api_key))
         }
         Err(e) => Err(e),
     }
@@ -417,20 +414,24 @@ async fn follow(
     stop_rx: &mut oneshot::Receiver<()>,
     answer_rx: &mut mpsc::UnboundedReceiver<Answer>,
     child: &mut tokio::process::Child,
+    streams: &mut DeltaStreams,
 ) -> Result<Option<Outcome>> {
-    conn.call("initialize", initialize_params()).await?;
+    conn.call("initialize", initialize_params(), &prep.api_key).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
     let text = instructions::for_codex(opts, work, prep, session);
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
-    let started = conn.call(method, params).await?;
+    let started = conn.call(method, params, &prep.api_key).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
+    if protocol::scrub_with_key(&thread, &prep.api_key) != thread {
+        return Err(Error::Other("Invalid Codex thread id".into()));
+    }
     if session.thread_id.as_deref() != Some(thread.as_str()) {
         session.thread_id = Some(thread.clone());
         store::save_if_present(root, session)?;
     }
 
-    let turn = conn.call("turn/start", turn_params(&thread, &opts.prompt, images, &opts.model, &opts.effort)).await?;
+    let turn = conn.call("turn/start", turn_params(&thread, &opts.prompt, images, &opts.model, &opts.effort), &prep.api_key).await?;
     let mut turn_id = turn.pointer("/turn/id").and_then(Value::as_str).unwrap_or("").to_string();
 
     let mut began: HashMap<String, i64> = HashMap::new();
@@ -442,7 +443,6 @@ async fn follow(
     let mut last_error: Option<String> = None;
     let mut kill_at: Option<Instant> = None;
     let mut stopped = false;
-    let mut scrubbers: HashMap<(String, &'static str), StreamScrubber> = HashMap::new();
 
     loop {
         let next = match conn.backlog.pop_front() {
@@ -474,7 +474,7 @@ async fn follow(
                     conn.write(&json!({ "id": rpc_id, "result": answer_result(&answers) })).await?;
                     let items = &mut session.turns.last_mut().expect("turn").items;
                     if let Some(item) = items.iter_mut().find(|x| x["type"] == "question" && x["request"] == request.as_str()) {
-                        mark_answered(item, &answers);
+                        mark_answered(item, &answers, &prep.api_key);
                         let _ = ch.send(Event::Item { item: item.clone() });
                     }
                     store::save_if_present(root, session)?;
@@ -510,6 +510,7 @@ async fn follow(
                     Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
+                let request = protocol::scrub_with_key(&request, &prep.api_key);
                 let item = match question_item(&request, &p) {
                     Ok(item) => item,
                     Err(error) => {
@@ -538,12 +539,8 @@ async fn follow(
                 if let (Some(id), Some(at)) = (item.get("id").and_then(Value::as_str), p.get("startedAtMs").and_then(Value::as_i64)) {
                     began.insert(id.to_string(), at);
                 }
-                // A streamed item may already exist from its first delta; keep that text.
-                let exists = session.turns.last().expect("turn").items.iter().any(|x| x.get("id") == item.get("id"));
-                if !exists {
-                    if let Some(v) = convert(item, false, None) {
-                        emit_with_key(session, ch, v, &prep.api_key);
-                    }
+                if let Some(v) = convert(item, false, None) {
+                    streams.start(session, ch, v, &prep.api_key);
                 }
             }
             "item/completed" => {
@@ -552,43 +549,32 @@ async fn follow(
                 let start = item.get("id").and_then(Value::as_str).and_then(|id| began.get(id).copied());
                 let start = if item["type"] == "reasoning" { Some(start.map_or(mark, |s| s.min(mark))) } else { start };
                 let ms = start.zip(done).map(|(a, b)| (b - a).max(0));
+                let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), &prep.api_key);
+                streams.finish_item(session, ch, &id);
                 if let Some(v) = convert(item, true, ms) {
-                emit_with_key(session, ch, v, &prep.api_key);
+                    emit_with_key(session, ch, v, &prep.api_key);
                 }
-                let completed_id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                scrubbers.retain(|(id, _), scrubber| {
-                    if id == completed_id {
-                        let _ = scrubber.reset();
-                        false
-                    } else {
-                        true
-                    }
-                });
                 if let Some(done) = done {
                     mark = done;
                 }
             }
-            "item/agentMessage/delta" => {
-                let id = p["itemId"].as_str().unwrap_or("").to_owned();
-                let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
-                append(session, ch, &id, "agent_message", "text", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
-            }
-            "item/reasoning/summaryPartAdded" => {
-                if p["summaryIndex"].as_i64().unwrap_or(0) > 0 {
-                    let id = p["itemId"].as_str().unwrap_or("").to_owned();
-                    let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
-                    append(session, ch, &id, "reasoning", "text", "\n\n", &prep.api_key, scrubber);
-                }
-            }
-            "item/reasoning/summaryTextDelta" => {
-                let id = p["itemId"].as_str().unwrap_or("").to_owned();
-                let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
-                append(session, ch, &id, "reasoning", "text", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
-            }
-            "item/commandExecution/outputDelta" => {
-                let id = p["itemId"].as_str().unwrap_or("").to_owned();
-                let scrubber = scrubbers.entry((id.clone(), "aggregated_output")).or_default();
-                append(session, ch, &id, "command_execution", "aggregated_output", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta"
+            | "item/commandExecution/outputDelta" | "item/reasoning/summaryPartAdded" => {
+                let id = p["itemId"].as_str().unwrap_or("");
+                let mut delta = p["delta"].as_str().unwrap_or("");
+                let kind = match method {
+                    "item/agentMessage/delta" => "agent_message",
+                    "item/commandExecution/outputDelta" => "command_execution",
+                    "item/reasoning/summaryPartAdded" => {
+                        if p["summaryIndex"].as_i64().unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        delta = "\n\n";
+                        "reasoning"
+                    }
+                    _ => "reasoning",
+                };
+                streams.append(session, ch, id, kind, delta, &prep.api_key);
             }
             "turn/plan/updated" => {
                 let turn = p["turnId"].as_str().unwrap_or(&turn_id).to_string();
@@ -597,7 +583,7 @@ async fn follow(
             "error" => {
                 if p["willRetry"].as_bool() != Some(true) {
                     if let Some(m) = p.pointer("/error/message").and_then(Value::as_str) {
-                        last_error = Some(m.to_string());
+                        last_error = Some(protocol::scrub_with_key(m, &prep.api_key));
                     }
                 }
             }
@@ -609,7 +595,7 @@ async fn follow(
                     _ if stopped => Outcome::Stopped,
                     _ => {
                         let m = t.pointer("/error/message").and_then(Value::as_str).map(str::to_string).or(last_error).unwrap_or_else(|| "turn failed".into());
-                        Outcome::Failed(classify(&m), m)
+                        Outcome::failed(&m, &prep.api_key)
                     }
                 }));
             }
@@ -621,6 +607,123 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_and_events() -> (store::Session, Channel<Event>, mpsc::UnboundedReceiver<Value>) {
+        let session = serde_json::from_value(json!({
+            "id":uuid::Uuid::new_v4().to_string(), "title":"test", "updated_at":0,
+            "turns":[{"prompt":"test","status":"running"}]
+        })).unwrap();
+        let (sender, events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            sender.send(serde_json::from_str(&raw).unwrap()).unwrap();
+            Ok(())
+        });
+        (session, ch, events)
+    }
+
+    fn saved_json(session: &store::Session) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        store::save(tmp.path(), session).unwrap();
+        std::fs::read_to_string(tmp.path().join("sessions").join(format!("{}.json", session.id))).unwrap()
+    }
+
+    #[test]
+    fn codex_deltas_and_items_match_redacted_ipc_and_disk_even_without_completion() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let mut streams = DeltaStreams::default();
+        let command = convert(&json!({
+            "id":"cmd", "type":"commandExecution", "command":"echo cb_dt_COMMAND xcb_dt_LITERAL",
+            "aggregatedOutput":"cb_d"
+        }), false, None).unwrap();
+        streams.start(&mut session, &ch, command, key);
+        streams.append(&mut session, &ch, "cmd", "command_execution", "t_SECRET abc", key);
+        for part in ["ccb_dt_", "TEST_ONLY ssk-", "123456 xcb_", "dt_LITERAL success"] {
+            streams.append(&mut session, &ch, "msg", "agent_message", part, key);
+        }
+        for ch_in in "cb_dt_HIDDEN.1 final c".chars() {
+            streams.append(&mut session, &ch, "why", "reasoning", &ch_in.to_string(), key);
+        }
+        streams.finish_item(&mut session, &ch, "msg");
+        streams.finish(&mut session, &ch);
+        let mut deltas = BTreeMap::<String, String>::new();
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains("cb_dt_"));
+            if event["type"] == "delta" {
+                let id = event["id"].as_str().unwrap().to_owned();
+                deltas.entry(id).or_default().push_str(event["text"].as_str().unwrap());
+            } else {
+                assert_eq!(event["item"]["command"], "echo [redacted] x[redacted]");
+                assert_eq!(event["item"]["aggregated_output"], "");
+            }
+        }
+        assert_eq!(deltas["cmd"], "[redacted] abc");
+        assert_eq!(deltas["msg"], "c[redacted] s[redacted] x[redacted] success");
+        assert_eq!(deltas["why"], "[redacted] final c");
+        let raw = saved_json(&session);
+        for forbidden in ["cb_dt_", "sk-", "COMMAND", "SECRET", "TEST_ONLY", "123456", "LITERAL", "HIDDEN"] {
+            assert!(!raw.contains(forbidden));
+        }
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        for item in persisted["turns"][0]["items"].as_array().unwrap() {
+            let field = DeltaStreams::field(item["type"].as_str().unwrap());
+            assert_eq!(item[field], deltas[item["id"].as_str().unwrap()]);
+        }
+    }
+
+    #[test]
+    fn answered_questions_keep_raw_rpc_values_and_scrub_ipc_and_disk() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let question = question_item("7", &json!({"questions":[
+            {"id":"choice","question":"Choose cb_dt_QUESTION"},
+            {"id":"pin","question":"PIN?","isSecret":true}
+        ]})).unwrap();
+        emit_with_key(&mut session, &ch, question, key);
+        let answers = BTreeMap::from([
+            ("choice".into(), vec!["ok cb_dt_ANSWER xcb_dt_LITERAL".into()]),
+            ("pin".into(), vec!["private".into()]),
+        ]);
+        let item = &mut session.turns[0].items[0];
+        mark_answered(item, &answers, key);
+        ch.send(Event::Item { item: item.clone() }).unwrap();
+        let rpc = answer_result(&answers);
+        assert_eq!(rpc["answers"]["choice"]["answers"][0], "ok cb_dt_ANSWER xcb_dt_LITERAL");
+        assert_eq!(rpc["answers"]["pin"]["answers"][0], "private");
+        let pending = events.try_recv().unwrap();
+        let answered = events.try_recv().unwrap();
+        assert_eq!(answered["item"]["answers"]["choice"][0], "ok [redacted] x[redacted]");
+        assert_eq!(answered["item"], session.turns[0].items[0]);
+        for output in [pending.to_string(), answered.to_string(), saved_json(&session)] {
+            assert!(!output.contains("cb_dt_") && !output.contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_rpc_stderr_and_turn_failures_redact_ipc_and_saved_json() {
+        let key = "cb_dt_LITERAL";
+        let raw = "HTTP 401 cb_dt_OTHER sk-TEST xcb_dt_LITERAL";
+        let error = rpc_result(&json!({"error":{"message":raw}}), key).unwrap_err();
+        assert!(!error.to_string().contains("cb_dt_"));
+        let stderr = super::super::tail(raw.as_bytes()).await;
+        for outcome in [
+            Outcome::failed(&error.to_string(), key),
+            Outcome::failed(&stderr, key),
+            Outcome::Failed("auth", raw.into()),
+        ] {
+            let (mut session, ch, mut events) = session_and_events();
+            let event = super::super::finish_turn(&mut session.turns[0], outcome, key);
+            ch.send(event).unwrap();
+            let failure = events.try_recv().unwrap();
+            assert_eq!(failure["kind"], "auth");
+            assert_eq!(failure["message"], session.turns[0].failure.as_ref().unwrap().message);
+            for output in [failure.to_string(), saved_json(&session)] {
+                assert!(output.contains("HTTP 401 [redacted] [redacted] x[redacted]"));
+                assert!(!output.contains("cb_dt_") && !output.contains("sk-"));
+            }
+        }
+    }
 
     #[test]
     fn converts_items_to_the_exec_shape() {
@@ -687,7 +790,7 @@ mod tests {
         assert_eq!(item["request"], "7");
         assert_eq!(item["status"], "pending");
         let answers = BTreeMap::from([("dir".to_string(), vec!["A (Recommended)".to_string()]), ("pin".to_string(), vec!["1234".to_string()])]);
-        mark_answered(&mut item, &answers);
+        mark_answered(&mut item, &answers, "");
         assert_eq!(item["status"], "answered");
         assert_eq!(item["answers"]["dir"], json!(["A (Recommended)"]));
         assert_ne!(item["answers"]["pin"], json!(["1234"]));

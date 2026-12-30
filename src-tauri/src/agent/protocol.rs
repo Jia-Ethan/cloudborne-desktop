@@ -1506,7 +1506,7 @@ mod tests {
         mark_answered(&mut question, &BTreeMap::from([
             ("style".into(), vec!["simple".into(), "sk-test_12-34".into()]),
             ("secret".into(), vec!["hidden answer".into()]),
-        ]));
+        ]), "");
         question["rawAnswers"] = json!({"secret":"unmasked"});
         let session: store::Session = serde_json::from_value(json!({
             "id":"session","title":"test","updated_at":1,

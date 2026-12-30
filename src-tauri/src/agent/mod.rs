@@ -505,7 +505,7 @@ pub async fn run_turn(registered: Registered, opts: SendOptions, prep: Prepared,
 async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
     let turn = store::Turn {
-        prompt: opts.prompt.clone(),
+        prompt: protocol::scrub_with_key(&opts.prompt, &prep.api_key),
         model: Some(opts.model.clone()),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
         workspace_changed: Some(false),
@@ -518,7 +518,7 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         // Hold the turn lock through begin_turn so delete cannot race task creation.
         let state = reservation.runs.state();
         if state.turns.get(&reservation.key).is_some_and(|t| t.stop.is_some()) {
-            Some(store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?)
+            Some(store::begin_turn(&root, &opts.session, title_of(&turn.prompt), &prep.owner, turn)?)
         } else {
             None
         }
@@ -551,39 +551,25 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         }
     }.await;
     let turn = session.turns.last_mut().expect("turn just pushed");
-    let event = match outcome {
-        Ok(Outcome::Done) => {
-            turn.status = "done".into();
-            Event::Done
+    let outcome = outcome.unwrap_or_else(|error| {
+        let message = scrub_failure(error.to_string(), &prep.api_key);
+        let kind = classify(&message);
+        let kind = if kind != "auth" && opts.harness.as_deref() == Some("codex")
+            && turn.items.is_empty() && runtime::installed(&root).is_none()
+        {
+            "runtime"
+        } else {
+            kind
+        };
+        Outcome::Failed(kind, message)
+    });
+    // Builtin handles its own 401 with the exact token used for that loop iteration.
+    if matches!(outcome, Outcome::Failed("auth", _)) && opts.harness.as_deref() != Some("builtin") {
+        if let Some(station) = &prep.gateway_session {
+            station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
         }
-        Ok(Outcome::Stopped) => {
-            turn.status = "stopped".into();
-            Event::Stopped
-        }
-        Ok(Outcome::Failed(kind, message)) => {
-            if kind == "auth" {
-                if let Some(station) = &prep.gateway_session {
-                    station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
-                }
-            }
-            let message = scrub_failure(message, &prep.api_key);
-            turn.status = "failed".into();
-            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
-            Event::Failed { kind, message }
-        }
-        Err(e) => {
-            let message = scrub_failure(e.to_string(), &prep.api_key);
-            let kind = if opts.harness.as_deref()==Some("codex") && turn.items.is_empty() && runtime::installed(&root).is_none() { "runtime" } else { classify(&message) };
-            if kind == "auth" {
-                if let Some(station) = &prep.gateway_session {
-                    station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
-                }
-            }
-            turn.status = "failed".into();
-            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
-            Event::Failed { kind, message }
-        }
-    };
+    }
+    let event = finish_turn(turn, outcome, &prep.api_key);
     session.updated_at = chrono::Utc::now().timestamp();
     let saved = store::save_if_present(&root, &session);
     if let Some(tx) = reservation.runs.state().turns.get_mut(&reservation.key).and_then(|t| t.deleted.take()) {
@@ -595,10 +581,36 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
     Ok(())
 }
 
+fn finish_turn(turn: &mut store::Turn, outcome: Outcome, api_key: &str) -> Event {
+    match outcome {
+        Outcome::Done => {
+            turn.status = "done".into();
+            Event::Done
+        }
+        Outcome::Stopped => {
+            turn.status = "stopped".into();
+            Event::Stopped
+        }
+        Outcome::Failed(kind, message) => {
+            let message = scrub_failure(message, api_key);
+            turn.status = "failed".into();
+            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
+            Event::Failed { kind, message }
+        }
+    }
+}
+
 enum Outcome {
     Done,
     Stopped,
     Failed(&'static str, String),
+}
+
+impl Outcome {
+    fn failed(message: &str, api_key: &str) -> Self {
+        let message = scrub_failure(message, api_key);
+        Self::Failed(classify(&message), message)
+    }
 }
 
 /// Our Codex binary, downloading it first if this is the first task.
@@ -756,6 +768,9 @@ async fn drive_exec(
                 match v.get("type").and_then(Value::as_str).unwrap_or("") {
                     "thread.started" => {
                         if let Some(id) = v.get("thread_id").and_then(Value::as_str) {
+                            if protocol::scrub_with_key(id, &prep.api_key) != id {
+                                return Err(Error::Other("Invalid Codex thread id".into()));
+                            }
                             if session.thread_id.as_deref() != Some(id) {
                                 session.thread_id = Some(id.to_string());
                                 store::save_if_present(root, session)?;
@@ -768,10 +783,7 @@ async fn drive_exec(
                             if item.get("type").and_then(Value::as_str) == Some("error") {
                                 continue;
                             }
-                            let mut item = item.clone();
-                            scrub_value(&mut item, &prep.api_key);
-                            upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
-                            let _ = ch.send(Event::Item { item });
+                            appserver::emit_with_key(session, ch, item.clone(), &prep.api_key);
                         }
                     }
                     "turn.completed" => completed = true,
@@ -798,14 +810,14 @@ async fn drive_exec(
         return Ok(Outcome::Stopped);
     }
     if let Some(m) = failure.or(last_error) {
-        return Ok(Outcome::Failed(classify(&m), m));
+        return Ok(Outcome::failed(&m, &prep.api_key));
     }
     if completed {
         return Ok(Outcome::Done);
     }
     let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-    let message = if stderr.trim().is_empty() { format!("codex exited ({code})") } else { scrub_failure(&stderr, &prep.api_key) };
-    Ok(Outcome::Failed(classify(&message), message))
+    let message = if stderr.trim().is_empty() { format!("codex exited ({code})") } else { stderr };
+    Ok(Outcome::failed(&message, &prep.api_key))
 }
 
 /// Codex re-sends an item as it changes; keep the latest by id.
