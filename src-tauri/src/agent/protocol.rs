@@ -1150,9 +1150,10 @@ impl Reply {
             Wire::Chat => {
                 if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
                     self.set_usage(usage, false);
-                    return Ok(());
                 }
-                let choice = &v["choices"][0];
+                let Some(choice) = v["choices"].as_array().and_then(|choices| choices.first()) else {
+                    return Ok(());
+                };
                 let d = if choice["delta"].is_object() {
                     &choice["delta"]
                 } else {
@@ -1297,7 +1298,7 @@ impl Reply {
                     }
                     "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v, api_key)),
                     "message_delta" => {
-                        if let Some(usage) = d.get("usage").filter(|u| u.is_object()) {
+                        if let Some(usage) = v.get("usage").or_else(|| d.get("usage")).filter(|u| u.is_object()) {
                             self.set_usage(usage, true);
                         }
                     }
@@ -1332,9 +1333,12 @@ impl Reply {
         let output = usage[if anthropic { "output_tokens" } else { "completion_tokens" }].as_u64()
             .or_else(|| usage["output_tokens"].as_u64()).unwrap_or(0);
         let cache_read = usage["cache_read_input_tokens"].as_u64()
-            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64()).unwrap_or(0);
+            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["prompt_cache_hit_tokens"].as_u64()).unwrap_or(0);
         let cache_creation = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
         let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64()
+            .or_else(|| usage["output_tokens_details"]["reasoning_tokens"].as_u64())
             .or_else(|| usage["reasoning_tokens"].as_u64()).unwrap_or(0);
         let total_input = if anthropic {
             input.saturating_add(cache_read).saturating_add(cache_creation)
@@ -1413,6 +1417,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn usage_accepts_same_chunk_chat_and_provider_specific_fields() {
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let mut reply = Reply::default();
+        let mut out = String::new();
+        reply.accept(Wire::Chat, &json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_cache_hit_tokens":4}}), "", &mut activity, &mut |_, t| out.push_str(t)).unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(reply.usage.as_ref().unwrap().input_tokens, 12);
+        assert_eq!(reply.usage.as_ref().unwrap().cache_read_tokens, 4);
+        reply.accept(Wire::Responses, &json!({"type":"response.completed","response":{"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":5},"output_tokens":4,"output_tokens_details":{"reasoning_tokens":2}},"output":[]}}), "", &mut activity, &mut |_, _| {}).unwrap();
+        assert_eq!(reply.usage.as_ref().unwrap().input_tokens, 20);
+        assert_eq!(reply.usage.as_ref().unwrap().reasoning_tokens, 2);
+        reply.accept(Wire::Messages, &json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":3}}), "", &mut activity, &mut |_, _| {}).unwrap();
+        assert_eq!(reply.usage.as_ref().unwrap().input_tokens, 16);
+        assert_eq!(reply.usage.as_ref().unwrap().context_tokens, 19);
+    }
+
+    #[test]
+    fn chat_trailing_usage_chunk_is_read_after_finish_reason() {
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let mut reply = Reply::default();
+        reply.accept(Wire::Chat, &json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}), "", &mut activity, &mut |_, _| {}).unwrap();
+        reply.accept(Wire::Chat, &json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}), "", &mut activity, &mut |_, _| {}).unwrap();
+        assert_eq!(reply.usage.as_ref().unwrap().input_tokens, 9);
+        assert_eq!(reply.usage.as_ref().unwrap().output_tokens, 2);
     }
 
     #[test]

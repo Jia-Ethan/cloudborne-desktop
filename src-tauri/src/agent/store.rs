@@ -326,6 +326,9 @@ pub fn set_workdir(root: &Path, id: &str, owner: &Owner, workdir: String) -> Res
 pub fn truncate_turns(root: &Path, id: &str, owner: &Owner, keep_turns: usize) -> Result<Session> {
     let _guard = lock_writes()?;
     let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    if keep_turns > s.turns.len() {
+        return Err(Error::Other("Invalid turn count".into()));
+    }
     s.turns.truncate(keep_turns);
     s.thread_id = None;
     s.updated_at = chrono::Utc::now().timestamp();
@@ -336,12 +339,18 @@ pub fn truncate_turns(root: &Path, id: &str, owner: &Owner, keep_turns: usize) -
 pub fn fork_session(root: &Path, id: &str, owner: &Owner, through_turn: usize, title: Option<String>) -> Result<Session> {
     let _guard = lock_writes()?;
     let source = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    if through_turn >= source.turns.len() {
+        return Err(Error::Other("Invalid turn index".into()));
+    }
     let mut fork = source.clone();
     fork.id = uuid::Uuid::new_v4().to_string();
     fork.title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| format!("{} (fork)", source.title));
     fork.title = fork.title.chars().take(TITLE_MAX).collect();
-    fork.turns.truncate(through_turn);
+    fork.turns.truncate(through_turn + 1);
     fork.thread_id = None;
+    fork.pinned = false;
+    fork.archived = false;
+    settle_interrupted(&mut fork);
     fork.updated_at = chrono::Utc::now().timestamp();
     let managed = source.worktree_branch.is_some();
     if managed {
@@ -607,5 +616,46 @@ mod tests {
     fn rejects_ids_that_are_not_uuids() {
         let root = tempfile::tempdir().unwrap();
         assert!(load(root.path(), "../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn truncate_and_fork_validate_indices_and_reset_state() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut source = session(&id, 1);
+        source.thread_id = Some("thread".into());
+        source.pinned = true;
+        source.archived = true;
+        source.turns = (0..2).map(|i| Turn { prompt: format!("p{i}"), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: if i == 1 { "running".into() } else { "done".into() }, failure: None, usage: None }).collect();
+        save(root.path(), &source).unwrap();
+        assert!(truncate_turns(root.path(), &id, &owner, 3).unwrap_err().to_string().contains("Invalid turn count"));
+        let fork = fork_session(root.path(), &id, &owner, 0, None).unwrap();
+        assert_eq!(fork.turns.len(), 1);
+        assert_eq!(fork.thread_id, None);
+        assert!(!fork.pinned && !fork.archived);
+        assert_eq!(fork.turns[0].status, "done");
+        assert!(fork_session(root.path(), &id, &owner, 2, None).unwrap_err().to_string().contains("Invalid turn index"));
+        let other = Owner { account_id: 99, ..owner.clone() };
+        assert!(truncate_turns(root.path(), &id, &other, 1).is_err());
+        assert!(fork_session(root.path(), &id, &other, 0, None).is_err());
+    }
+
+    #[test]
+    fn fork_handles_managed_and_scratch_workdirs() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut source = session(&id, 1);
+        source.workdir = Some("/tmp/cloudborne-worktree".into());
+        source.base_workdir = Some("/tmp/base".into());
+        source.worktree_branch = Some("cloudborne/cloudborne-task".into());
+        source.turns = vec![Turn { prompt: "p".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None }];
+        save(root.path(), &source).unwrap();
+        let fork = fork_session(root.path(), &id, &owner, 0, Some("copy".into())).unwrap();
+        assert_eq!(fork.workdir.as_deref(), Some("/tmp/base"));
+        assert!(fork.base_workdir.is_none() && fork.worktree_branch.is_none());
+        assert_eq!(fork.turns[0].workspace_changed, Some(true));
+        assert_eq!(fork.turns[0].status, "stopped");
     }
 }

@@ -1955,9 +1955,9 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
         };
         let path = string(rel);
         let status = entry[..2].trim().to_owned();
-        let staged = entry.as_bytes().first().is_some_and(|b| *b != b' ' && *b != b'?');
-        let unstaged = entry.as_bytes().get(1).is_some_and(|b| *b != b' ' && *b != b'?');
         let untracked = status == "??";
+        let staged = entry.as_bytes().first().is_some_and(|b| *b != b' ' && *b != b'?');
+        let unstaged = untracked || entry.as_bytes().get(1).is_some_and(|b| *b != b' ');
         if staged { info.staged_count += 1; }
         if unstaged || untracked { info.unstaged_count += 1; }
         let mut diff = String::new();
@@ -2019,22 +2019,19 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
 
 fn validate_git_path(root: &Path, rel: &str) -> Result<String> {
     let p = Path::new(rel);
-    if p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) || sensitive(p) {
+    if rel.trim().is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) || sensitive(p) {
         return Err(fail("Unsafe Git path"));
     }
-    let candidate = root.join(p);
-    if candidate.symlink_metadata().is_ok() {
-        let resolved = resolve(root, rel, false)?;
-        if linked(&resolved.symlink_metadata().map_err(|e| Error::io(&resolved, e))?) {
-            return Err(fail("Linked Git path"));
-        }
+    let resolved = resolve(root, rel, true)?;
+    if let Ok(meta) = resolved.symlink_metadata() {
+        if linked(&meta) { return Err(fail("Linked Git path")); }
     }
     Ok(rel.replace('\\', "/"))
 }
 
 pub async fn git_stage(root: &Path, paths: Option<&[String]>) -> Result<GitStatusInfo> {
     let root = directory(&string(root))?;
-    let mut args = vec!["add", "--"];
+    let mut args = vec!["add", "-A", "--"];
     let mut owned: Vec<String> = paths.unwrap_or(&[]).iter().map(|p| validate_git_path(&root, p)).collect::<Result<_>>()?;
     if paths.is_none() {
         let info = status(&root).await?;
@@ -2049,10 +2046,10 @@ pub async fn git_stage(root: &Path, paths: Option<&[String]>) -> Result<GitStatu
 
 pub async fn git_unstage(root: &Path, paths: Option<&[String]>) -> Result<GitStatusInfo> {
     let root = directory(&string(root))?;
-    let mut args = vec!["reset", "--"];
+    let info = status(&root).await?;
+    let mut args = if info.has_head { vec!["reset", "-q", "HEAD", "--"] } else { vec!["rm", "--cached", "-q", "--"] };
     let mut owned: Vec<String> = paths.unwrap_or(&[]).iter().map(|p| validate_git_path(&root, p)).collect::<Result<_>>()?;
     if paths.is_none() {
-        let info = status(&root).await?;
         owned = info.files.iter().filter(|f| !sensitive(Path::new(&f.path))).map(|f| f.path.clone()).collect();
     }
     args.extend(owned.iter().map(String::as_str));
@@ -2074,7 +2071,9 @@ pub async fn git_discard(root: &Path, path: &str) -> Result<GitStatusInfo> {
         }
     } else {
         let target = root.join(&path);
-        if target.exists() { fs::remove_file(target).map_err(|e| Error::Other(e.to_string()))?; }
+        let meta = target.symlink_metadata().map_err(|e| Error::io(&target, e))?;
+        if !meta.is_file() || linked(&meta) { return Err(fail("Cannot discard linked or non-file path")); }
+        fs::remove_file(target).map_err(|e| Error::Other(e.to_string()))?;
     }
     status(&root).await
 }
@@ -2088,8 +2087,8 @@ pub async fn git_commit(root: &Path, message: &str, stage_all: bool) -> Result<G
     if stage_all { git_stage(&root, None).await?; }
     let status_before = status(&root).await?;
     if status_before.staged_count == 0 { return Err(fail("No staged changes to commit")); }
-    checked(git(&root, &["commit", "-m", message, "--"]).await?)?;
-    let hash = checked(git(&root, &["rev-parse", "HEAD"]).await?)?.trim().to_owned();
+    checked(git(&root, &["commit", "-m", message]).await?)?;
+    let hash = checked(git(&root, &["rev-parse", "--short", "HEAD"]).await?)?.trim().to_owned();
     let status = status(&root).await?;
     Ok(GitCommitResult { hash, branch: status.branch.clone(), status })
 }
@@ -2470,6 +2469,53 @@ mod tests {
         let path = directory(&tree.worktree_path).unwrap();
         remove(&path).await.unwrap();
         assert!(!path.exists());
+    }
+
+    async fn git_test_repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo"); fs::create_dir(&root).unwrap(); let root = root.canonicalize().unwrap();
+        checked(git(&root, &["init", "-b", "main"]).await.unwrap()).unwrap();
+        fs::write(root.join("tracked.txt"), "one\n").unwrap(); checked(git(&root, &["add", "."]).await.unwrap()).unwrap(); checked(git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]).await.unwrap()).unwrap();
+        (tmp, root)
+    }
+
+    #[tokio::test]
+    async fn git_mutations_cover_untracked_deleted_sensitive_and_unborn_cases() {
+        let (_tmp, root) = git_test_repo().await;
+        fs::write(root.join("new.txt"), "new").unwrap(); fs::write(root.join(".env.local"), "secret").unwrap();
+        let before = status(&root).await.unwrap(); let new = before.files.iter().find(|f| f.path == "new.txt").unwrap(); assert!(new.untracked && new.unstaged);
+        git_stage(&root, None).await.unwrap(); assert!(status(&root).await.unwrap().files.iter().any(|f| f.path == "new.txt" && f.staged)); assert!(!git_stage(&root, Some(&[".env.local".into()])).await.is_ok());
+        git_unstage(&root, Some(&["new.txt".into()])).await.unwrap(); fs::remove_file(root.join("tracked.txt")).unwrap(); git_stage(&root, Some(&["tracked.txt".into()])).await.unwrap(); assert!(git_commit(&root, "delete", false).await.is_ok());
+        let unborn = tempfile::tempdir().unwrap(); checked(git(unborn.path(), &["init", "-b", "main"]).await.unwrap()).unwrap(); fs::write(unborn.path().join("new.txt"), "new").unwrap(); git_stage(unborn.path(), None).await.unwrap(); git_unstage(unborn.path(), Some(&["new.txt".into()])).await.unwrap(); let unborn_status = status(unborn.path()).await.unwrap(); assert_eq!(unborn_status.staged_count, 0); assert!(unborn.path().join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_discard_rejects_symlinks_and_discards_files() {
+        let (_tmp, root) = git_test_repo().await;
+        fs::write(root.join("tracked.txt"), "changed").unwrap(); git_discard(&root, "tracked.txt").await.unwrap(); assert_eq!(fs::read_to_string(root.join("tracked.txt")).unwrap(), "one\n");
+        fs::write(root.join("new.txt"), "new").unwrap(); git_discard(&root, "new.txt").await.unwrap(); assert!(!root.join("new.txt").exists());
+        std::os::unix::fs::symlink(root.join("tracked.txt"), root.join("link.txt")).unwrap(); assert!(git_discard(&root, "link.txt").await.is_err()); assert!(root.join("link.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn managed_worktree_merge_cleans_up_and_aborts_conflicts() {
+        let (_tmp, root) = git_test_repo().await;
+        let tree = create(&root, Some("merge")).await.unwrap();
+        let worktree = directory(&tree.worktree_path).unwrap();
+        fs::write(worktree.join("merged.txt"), "merged\n").unwrap();
+        checked(git(&worktree, &["add", "-A", "--", "merged.txt"]).await.unwrap()).unwrap();
+        checked(git(&worktree, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "merge"]).await.unwrap()).unwrap();
+        let (target, removed) = merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, true).await.unwrap();
+        assert_eq!(target.as_deref(), Some("main")); assert!(removed); assert!(!worktree.exists()); assert!(git(&root, &["show-ref", "--verify", &format!("refs/heads/{}", tree.branch)]).await.unwrap().exit_code != 0); assert!(root.join("merged.txt").exists());
+
+        let tree = create(&root, Some("dirty")).await.unwrap(); let dirty = directory(&tree.worktree_path).unwrap(); fs::write(dirty.join("dirty.txt"), "dirty").unwrap();
+        assert!(merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, false).await.is_err()); fs::remove_file(dirty.join("dirty.txt")).unwrap(); remove(&dirty).await.unwrap();
+
+        let tree = create(&root, Some("conflict")).await.unwrap(); let conflict = directory(&tree.worktree_path).unwrap();
+        fs::write(root.join("tracked.txt"), "base change\n").unwrap(); checked(git(&root, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]).await.unwrap()).unwrap();
+        fs::write(conflict.join("tracked.txt"), "worktree change\n").unwrap(); checked(git(&conflict, &["add", "-A", "--", "tracked.txt"]).await.unwrap()).unwrap(); checked(git(&conflict, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "worktree"]).await.unwrap()).unwrap();
+        assert!(merge_managed_worktree(&tree.worktree_path, &tree.base_workdir, &tree.branch, false).await.is_err()); assert!(git(&root, &["status", "--porcelain"]).await.unwrap().stdout.is_empty()); assert!(git(&root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await.unwrap().exit_code != 0); remove(&conflict).await.unwrap();
     }
     #[cfg(unix)]
     #[tokio::test]

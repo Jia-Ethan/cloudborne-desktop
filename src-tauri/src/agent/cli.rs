@@ -7,13 +7,187 @@ use crate::{
     workbench,
 };
 use serde_json::json;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::HashMap, path::Path, process::Stdio, time::{Duration, Instant}};
 use tauri::ipc::Channel;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::oneshot,
 };
+
+#[derive(Debug, Default)]
+struct PendingClaudeTool {
+    id: String,
+    name: String,
+    args_json: String,
+}
+
+struct ClaudeStreamState {
+    reasoning_id: Option<String>,
+    reasoning_started: Option<Instant>,
+    stream_started: Instant,
+    message_id: Option<String>,
+    streamed_text: String,
+    tool_blocks: HashMap<u64, PendingClaudeTool>,
+    emitted_tool_ids: std::collections::HashSet<String>,
+    latest_round_context: Option<u64>,
+    agent_message_emitted: bool,
+    failure: Option<String>,
+}
+
+impl ClaudeStreamState {
+    fn new() -> Self {
+        Self {
+            reasoning_id: None,
+            reasoning_started: None,
+            stream_started: Instant::now(),
+            message_id: None,
+            streamed_text: String::new(),
+            tool_blocks: HashMap::new(),
+            emitted_tool_ids: std::collections::HashSet::new(),
+            latest_round_context: None,
+            agent_message_emitted: false,
+            failure: None,
+        }
+    }
+
+    fn finish_reasoning(&mut self, session: &mut store::Session, ch: &Channel<Event>) {
+        let Some(id) = self.reasoning_id.take() else { return };
+        let duration_ms = self.reasoning_started.take().map(|start| start.elapsed().as_millis().max(1) as u64).unwrap_or_else(|| self.stream_started.elapsed().as_millis().max(1) as u64);
+        if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["id"] == id)) {
+            item["status"] = "completed".into();
+            item["duration_ms"] = duration_ms.into();
+            let _ = ch.send(Event::Item { item: item.clone() });
+        }
+    }
+
+    fn reasoning_delta(&mut self, session: &mut store::Session, ch: &Channel<Event>, text: &str, api_key: &str) {
+        if text.is_empty() { return; }
+        if self.reasoning_id.is_none() {
+            self.reasoning_id = Some(uuid::Uuid::new_v4().to_string());
+            self.reasoning_started = Some(Instant::now());
+        }
+        let id = self.reasoning_id.as_ref().unwrap().clone();
+        appserver::append(session, ch, &id, "reasoning", "text", &super::protocol::scrub(&text.replace(api_key, "[redacted]")));
+    }
+
+    fn emit_tool(&mut self, session: &mut store::Session, ch: &Channel<Event>, tool: PendingClaudeTool) {
+        if tool.id.is_empty() || self.emitted_tool_ids.contains(&tool.id) { return; }
+        let input = serde_json::from_str::<serde_json::Value>(&tool.args_json).unwrap_or_else(|_| json!({}));
+        let name = tool.name.as_str();
+        let item = match name {
+            "Bash" | "bash" | "exec" | "command" => json!({"id":tool.id,"type":"command_execution","command":input["command"].as_str().unwrap_or(""),"aggregated_output":"","exit_code":null,"status":"in_progress"}),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit_file" | "write_file" => json!({"id":tool.id,"type":"file_change","changes":[{"path":input["file_path"].as_str().or_else(|| input["path"].as_str()).unwrap_or(""),"kind":if matches!(name, "Write" | "write_file") {"add"} else {"update"}}],"status":"in_progress"}),
+            "Read" | "Glob" | "Grep" | "LS" | "read_file" | "glob" | "grep" | "list_files" => {
+                let kind = match name { "Glob" | "glob" => "glob", "Grep" | "grep" => "grep", "LS" | "list_files" => "list", _ => "read" };
+                json!({"id":tool.id,"type":"explore","kind":kind,"target":input["file_path"].as_str().or_else(|| input["pattern"].as_str()).or_else(|| input["path"].as_str()).unwrap_or("."),"status":"in_progress"})
+            }
+            "WebSearch" | "WebFetch" | "web_fetch" => json!({"id":tool.id,"type":"web_search","query":input["query"].as_str().or_else(|| input["url"].as_str()).unwrap_or("")}),
+            "TodoWrite" | "todo_write" => {
+                let items = input["items"].as_array().or_else(|| input["todos"].as_array()).into_iter().flatten().map(|v| json!({"text":v["text"].as_str().unwrap_or(""),"completed":v["completed"].as_bool().unwrap_or(false)})).collect::<Vec<_>>();
+                json!({"id":tool.id,"type":"todo_list","items":items,"status":"in_progress"})
+            }
+            _ => {
+                let server = name.strip_prefix("mcp__").and_then(|v| v.split_once("__").map(|(s, _)| s)).unwrap_or("claude");
+                json!({"id":tool.id,"type":"mcp_tool_call","server":server,"tool":name,"status":"in_progress"})
+            }
+        };
+        self.emitted_tool_ids.insert(tool.id);
+        appserver::emit(session, ch, item);
+    }
+
+    fn tool_stop(&mut self, session: &mut store::Session, ch: &Channel<Event>, index: u64) {
+        if let Some(tool) = self.tool_blocks.remove(&index) { self.emit_tool(session, ch, tool); }
+    }
+
+    fn process(&mut self, root: &Path, session: &mut store::Session, ch: &Channel<Event>, v: &serde_json::Value, api_key: &str) -> Result<()> {
+        let kind = v["type"].as_str().unwrap_or("");
+        if v["parent_tool_use_id"].is_string() { return Ok(()); }
+        match kind {
+            "system" => {
+                if let Some(id) = v["session_id"].as_str() { session.thread_id = Some(id.into()); store::save_if_present(root, session)?; }
+            }
+            "stream_event" => {
+                let event = v.get("event").unwrap_or(v);
+                let event_type = event["type"].as_str().unwrap_or("");
+                match event_type {
+                    "message_start" => {
+                        self.message_id = event["message"]["id"].as_str().map(str::to_owned);
+                        if let Some(u) = event["message"].get("usage") { self.update_usage(session, ch, u, true, None); }
+                    }
+                    "message_delta" => {
+                        if let Some(u) = v.get("usage").or_else(|| event.get("usage")) { self.update_usage(session, ch, u, true, None); }
+                    }
+                    "content_block_start" => {
+                        let index = event["index"].as_u64().unwrap_or(0);
+                        if event["content_block"]["type"] == "thinking" { self.reasoning_id = Some(uuid::Uuid::new_v4().to_string()); self.reasoning_started = Some(Instant::now()); }
+                        if event["content_block"]["type"] == "tool_use" {
+                            self.finish_reasoning(session, ch);
+                            let initial = if event["content_block"]["input"].as_object().is_some_and(|o| o.is_empty()) || event["content_block"]["input"].is_null() { String::new() } else { event["content_block"]["input"].to_string() };
+                            self.tool_blocks.insert(index, PendingClaudeTool { id:event["content_block"]["id"].as_str().unwrap_or("").into(), name:event["content_block"]["name"].as_str().unwrap_or("").into(), args_json:initial });
+                        }
+                    }
+                    "content_block_delta" => match event["delta"]["type"].as_str().unwrap_or("") {
+                        "thinking_delta" => self.reasoning_delta(session, ch, event["delta"]["thinking"].as_str().unwrap_or(""), api_key),
+                        "text_delta" => { self.finish_reasoning(session, ch); let text = event["delta"]["text"].as_str().unwrap_or(""); self.streamed_text.push_str(text); emit_external_delta(session, ch, &text.replace(api_key, "[redacted]")); self.agent_message_emitted = true; }
+                        "input_json_delta" => { if let Some(tool) = self.tool_blocks.get_mut(&event["index"].as_u64().unwrap_or(0)) { tool.args_json.push_str(event["delta"]["partial_json"].as_str().unwrap_or("")); let _ = ch.send(Event::Activity { phase:"thinking", tool:Some(tool.name.clone()), target:None, streamed_chars:tool.args_json.chars().count() }); } }
+                        _ => ()
+                    },
+                    "content_block_stop" => { let index = event["index"].as_u64().unwrap_or(0); self.finish_reasoning(session, ch); self.tool_stop(session, ch, index); }
+                    _ => ()
+                }
+            }
+            "assistant" => {
+                if !self.agent_message_emitted {
+                    if let Some(content) = v["message"]["content"].as_array() { let full = content.iter().filter_map(|b| b["text"].as_str()).collect::<String>(); if !full.is_empty() { emit_external_delta(session, ch, &full.replace(api_key, "[redacted]")); self.agent_message_emitted = true; } for (index, block) in content.iter().enumerate().filter(|(_, b)| b["type"] == "tool_use") { self.emit_tool(session, ch, PendingClaudeTool { id:block["id"].as_str().unwrap_or("").into(), name:block["name"].as_str().unwrap_or("").into(), args_json:block["input"].to_string() }); let _ = index; } }
+                }
+            }
+            "user" => {
+                if let Some(content) = v["message"]["content"].as_array() { for result in content.iter().filter(|b| b["type"] == "tool_result") { let id = result["tool_use_id"].as_str().unwrap_or(""); let output = tool_result_text(&result["content"], api_key); if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["id"] == id)) { item["status"] = if result["is_error"] == true { "failed" } else { "completed" }.into(); if item["type"] == "command_execution" { item["aggregated_output"] = output.into(); item["exit_code"] = if result["is_error"] == true { 1.into() } else { 0.into() }; } else { item["output"] = output.into(); } let _ = ch.send(Event::Item { item:item.clone() }); } } }
+            }
+            "result" => {
+                if let Some(id) = v["session_id"].as_str() { session.thread_id = Some(id.into()); store::save_if_present(root, session)?; }
+                if let Some(u) = v.get("usage") { self.update_usage(session, ch, u, true, self.latest_round_context); }
+                if let Some(cost) = v["total_cost_usd"].as_f64() { let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default); usage.cost_usd = Some(cost); let _ = ch.send(Event::Usage { usage:usage.clone() }); }
+                if !self.agent_message_emitted { if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) { emit_external_delta(session, ch, &text.replace(api_key, "[redacted]")); self.agent_message_emitted = true; } }
+                if v["is_error"] == true { let err = super::protocol::scrub(&v["result"].as_str().unwrap_or("Claude Code failed").replace(api_key, "[redacted]")); self.failure = Some(err); }
+            }
+            _ => ()
+        }
+        Ok(())
+    }
+
+    fn update_usage(&mut self, session: &mut store::Session, ch: &Channel<Event>, u: &serde_json::Value, anthropic: bool, context: Option<u64>) {
+        let old = session.turns.last().and_then(|t| t.usage.clone()).unwrap_or_default();
+        let input_present = u.get("input_tokens").is_some();
+        let output_present = u.get("output_tokens").is_some();
+        let input = if input_present { u["input_tokens"].as_u64().unwrap_or(0) } else { old.input_tokens };
+        let output = if output_present { u["output_tokens"].as_u64().unwrap_or(0) } else { old.output_tokens };
+        let cache_read = if u.get("cache_read_input_tokens").is_some() { u["cache_read_input_tokens"].as_u64().unwrap_or(0) } else { old.cache_read_tokens };
+        let cache_creation = if u.get("cache_creation_input_tokens").is_some() { u["cache_creation_input_tokens"].as_u64().unwrap_or(0) } else { old.cache_creation_tokens };
+        let total_input = if anthropic { input.saturating_add(cache_read).saturating_add(cache_creation) } else { input };
+        let round_context = context.unwrap_or_else(|| total_input.saturating_add(output));
+        if context.is_none() { self.latest_round_context = Some(round_context); }
+        let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
+        usage.input_tokens = total_input;
+        usage.output_tokens = output;
+        usage.cache_read_tokens = cache_read;
+        usage.cache_creation_tokens = cache_creation;
+        usage.context_tokens = round_context;
+        let _ = ch.send(Event::Usage { usage:usage.clone() });
+    }
+
+    fn finish(&mut self, session: &mut store::Session, ch: &Channel<Event>) { self.finish_reasoning(session, ch); for (_, tool) in std::mem::take(&mut self.tool_blocks) { self.emit_tool(session, ch, tool); } for item in session.turns.last_mut().expect("turn").items.iter_mut().filter(|i| i["status"] == "in_progress" && i["type"] == "agent_message") { item["status"] = "completed".into(); let _ = ch.send(Event::Item { item:item.clone() }); } }
+}
+
+fn tool_result_text(content: &serde_json::Value, api_key: &str) -> String {
+    let text = if let Some(s) = content.as_str() { s.to_owned() } else { content.as_array().into_iter().flatten().filter_map(|v| v["text"].as_str()).collect::<Vec<_>>().join("") };
+    super::protocol::scrub(&text.replace(api_key, "[redacted]")).chars().take(workbench::OUTPUT_LIMIT).collect()
+}
+
+fn decode_utf8_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes); let valid = match std::str::from_utf8(carry) { Ok(_) => carry.len(), Err(e) => e.valid_up_to() }; let text = String::from_utf8_lossy(&carry[..valid]).to_string(); carry.drain(..valid); text
+}
 
 fn configure(
     tool: ToolId,
@@ -185,6 +359,8 @@ pub(super) async fn drive(
             input.push_str(&format!("\nAttached image: {}", path.display()));
         }
     }
+    let mut claude_state = ClaudeStreamState::new();
+    let mut utf8_carry = Vec::new();
     let run = async {
         let mut child = cmd.spawn().map_err(|e| Error::io(&bin, e))?;
         let mut group = workbench::ProcessGroup(child.id());
@@ -211,14 +387,23 @@ pub(super) async fn drive(
                     while let Some(pos) = line.iter().position(|b| *b == b'\n') {
                         let raw: Vec<u8> = line.drain(..=pos).collect();
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                            emit_claude_event(session, ch, &v, &prep.api_key)
+                            claude_state.process(root, session, ch, &v, &prep.api_key)
                                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                         }
                     }
                 } else {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).replace(&prep.api_key, "[redacted]");
+                    let chunk = decode_utf8_chunk(&mut utf8_carry, &buf[..n]).replace(&prep.api_key, "[redacted]");
                     emit_external_delta(session, ch, &chunk);
                 }
+            }
+            if tool == ToolId::Claude && !line.is_empty() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                    claude_state.process(root, session, ch, &v, &prep.api_key).map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+                line.clear();
+            } else if tool != ToolId::Claude && !utf8_carry.is_empty() {
+                let chunk = decode_utf8_chunk(&mut utf8_carry, &[]).replace(&prep.api_key, "[redacted]");
+                emit_external_delta(session, ch, &chunk);
             }
             Ok::<_, std::io::Error>(bytes)
         };
@@ -241,16 +426,14 @@ pub(super) async fn drive(
         .map_err(|e| Error::io(&bin, e))?;
         group.0 = None;
         if !status.success() || bytes.is_empty() {
-            let detail = String::from_utf8_lossy(&stderr_tail).replace(&prep.api_key, "[redacted]");
+            let detail = super::protocol::scrub(&String::from_utf8_lossy(&stderr_tail).replace(&prep.api_key, "[redacted]"));
             return Err(Error::Other(if detail.trim().is_empty() {
                 format!("{} CLI failed ({status})", tool.display_name())
             } else { detail.trim().to_owned() }));
         }
         if tool == ToolId::Claude {
-            if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["type"] == "agent_message")) {
-                item["status"] = "completed".into();
-                let _ = ch.send(Event::Item { item: item.clone() });
-            }
+            claude_state.finish(session, ch);
+            if let Some(err) = claude_state.failure.take() { return Ok(Outcome::Failed(super::classify(&err), err)); }
             return Ok(Outcome::Done);
         }
         let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]).replace(&prep.api_key, "[redacted]");
@@ -268,7 +451,7 @@ pub(super) async fn drive(
     };
     tokio::select! {
         biased;
-        _=stop=>Ok(Outcome::Stopped),
+        _=stop=>{ for item in session.turns.last_mut().expect("turn").items.iter_mut().filter(|i| i["status"] == "in_progress") { item["status"] = "stopped".into(); let _ = ch.send(Event::Item { item:item.clone() }); } Ok(Outcome::Stopped) },
         out=tokio::time::timeout(Duration::from_secs(1800),run)=>out.map_err(|_|Error::Other("CLI time limit reached".into()))?
     }
 }
@@ -290,81 +473,6 @@ fn emit_external_delta(session: &mut store::Session, ch: &Channel<Event>, text: 
     let _ = ch.send(Event::Activity { phase: "responding", tool: None, target: None, streamed_chars: session.turns.last().and_then(|t| t.items.iter().find(|i| i["type"] == "agent_message")).and_then(|i| i["text"].as_str()).map_or(0, |s| s.chars().count()) });
 }
 
-fn emit_claude_event(session: &mut store::Session, ch: &Channel<Event>, v: &serde_json::Value, api_key: &str) -> Result<()> {
-    let kind = v["type"].as_str().unwrap_or("");
-    if kind == "result" && (v["is_error"] == true || matches!(v["subtype"].as_str(), Some("error" | "failure"))) {
-        return Err(Error::Other(super::protocol::scrub(v["result"].as_str().unwrap_or("Claude Code failed"))));
-    }
-    if kind == "system" {
-        if let Some(id) = v["session_id"].as_str() { session.thread_id = Some(id.to_owned()); }
-    }
-    if kind == "result" {
-        if let Some(cost) = v["total_cost_usd"].as_f64() {
-            let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
-            usage.cost_usd = Some(cost);
-            let _ = ch.send(Event::Usage { usage: usage.clone() });
-        }
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
-            let input = u["input_tokens"].as_u64().unwrap_or(0);
-            let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-            let cache_creation = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-            usage.input_tokens = usage.input_tokens.saturating_add(input).saturating_add(cache_read).saturating_add(cache_creation);
-            usage.output_tokens = usage.output_tokens.saturating_add(u["output_tokens"].as_u64().unwrap_or(0));
-            usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(cache_read);
-            usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(cache_creation);
-            usage.context_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-            let _ = ch.send(Event::Usage { usage: usage.clone() });
-        }
-    }
-    let event = v.get("event").unwrap_or(v);
-    if kind == "stream_event" {
-        if event["type"] == "content_block_start" && event["content_block"]["type"] == "tool_use" {
-            let block = &event["content_block"];
-            let id = block["id"].as_str().unwrap_or("");
-            let name = block["name"].as_str().unwrap_or("");
-            if !id.is_empty() {
-                let item_type = match name { "exec" | "bash" | "command" => "command_execution", "edit_file" | "write_file" | "delete_file" | "move_file" => "file_change", "glob" | "grep" | "read_file" | "list_files" => "explore", "web_fetch" => "web_search", "todo_write" => "todo_list", _ if name.starts_with("mcp__") => "mcp_tool_call", _ => "command_execution" };
-                appserver::emit(session, ch, json!({"id":id,"type":item_type,"tool":name,"command":if item_type == "command_execution" { name } else { "" },"status":"in_progress"}));
-            }
-        }
-    }
-    if kind == "user" {
-        if let Some(content) = v["message"]["content"].as_array() {
-            for result in content.iter().filter(|b| b["type"] == "tool_result") {
-                let id = result["tool_use_id"].as_str().unwrap_or("");
-                if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["id"] == id)) {
-                    item["status"] = "completed".into();
-                    item["aggregated_output"] = result["content"].clone();
-                    if item["type"] == "command_execution" { item["exit_code"] = if result["is_error"] == true { (-1).into() } else { 0.into() }; }
-                    let _ = ch.send(Event::Item { item: item.clone() });
-                }
-            }
-        }
-    }
-    let d = event.get("delta").or_else(|| v.get("delta"));
-    let text = d.and_then(|d| d["text"].as_str()).unwrap_or("");
-    let thinking = d.and_then(|d| d["thinking"].as_str()).unwrap_or("");
-    let partial = d.and_then(|d| d["partial_json"].as_str()).unwrap_or("");
-    if !text.is_empty() { emit_external_delta(session, ch, &text.replace(api_key, "[redacted]")); }
-    if !thinking.is_empty() {
-        let id = uuid::Uuid::new_v4().to_string();
-        appserver::append(session, ch, &id, "reasoning", "text", &thinking.replace(api_key, "[redacted]"));
-        appserver::emit(session, ch, json!({"id":id,"type":"reasoning","text":thinking.replace(api_key, "[redacted]"),"status":"completed","duration_ms":1}));
-    }
-    if !partial.is_empty() {
-        let id = uuid::Uuid::new_v4().to_string();
-        appserver::append(session, ch, &id, "command_execution", "aggregated_output", &partial.replace(api_key, "[redacted]"));
-    }
-    if kind == "assistant" {
-        if let Some(content) = v["message"]["content"].as_array() {
-            let already = session.turns.last().and_then(|t| t.items.iter().find(|i| i["type"] == "agent_message")).and_then(|i| i["text"].as_str()).unwrap_or("");
-            let full = content.iter().filter_map(|b| b["text"].as_str()).collect::<String>();
-            if full.len() > already.len() { emit_external_delta(session, ch, &full[already.len()..].replace(api_key, "[redacted]")); }
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -418,5 +526,43 @@ mod tests {
                     .contains(&prep.api_key));
             }
         }
+    }
+
+    #[test]
+    fn claude_state_streams_reasoning_text_tools_and_redacted_results() {
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = store::Owner { account_id: 1, origin: "https://relay.invalid".into() };
+        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images:vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false };
+        store::save(root.path(), &session).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| { if let tauri::ipc::InvokeResponseBody::Json(raw) = body { let _ = tx.send(raw); } Ok(()) });
+        let mut state = ClaudeStreamState::new();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"system","session_id":"claude-1"}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"思考"}}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo hi\"}"}}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_stop","index":1}}), "secret").unwrap();
+        state.process(root.path(), &mut session, &ch, &json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","is_error":false,"content":[{"type":"text","text":"secret output"}]}]}}), "secret").unwrap();
+        state.finish(&mut session, &ch);
+        assert_eq!(session.thread_id.as_deref(), Some("claude-1"));
+        let items = &session.turns[0].items;
+        assert!(items.iter().any(|i| i["type"] == "reasoning" && i["status"] == "completed" && i["duration_ms"].as_u64().unwrap() >= 1));
+        let command = items.iter().find(|i| i["type"] == "command_execution").unwrap();
+        assert_eq!(command["command"], "echo hi");
+        assert_eq!(command["aggregated_output"], "[redacted] output");
+        assert_eq!(command["status"], "completed");
+        drop(rx);
+    }
+
+    #[test]
+    fn split_utf8_decoder_preserves_codepoints() {
+        let bytes = "猫".as_bytes();
+        let mut carry = Vec::new();
+        assert_eq!(decode_utf8_chunk(&mut carry, &bytes[..1]), "");
+        assert_eq!(decode_utf8_chunk(&mut carry, &bytes[1..2]), "");
+        assert_eq!(decode_utf8_chunk(&mut carry, &bytes[2..]), "猫");
     }
 }

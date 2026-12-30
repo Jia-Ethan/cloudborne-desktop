@@ -1560,13 +1560,13 @@ pub async fn agent_merge_worktree(s: State<'_, Session>, runs: State<'_, agent::
     let s = &*s.current().await;
     let owner = agent_owner(s).await?;
     let _change = runs.try_begin_workdir_change(&owner, &session)?;
-    let stored = agent::store::load_visible(&agent::root(), &session, &owner)?;
+    let stored = agent::store::for_turn(&agent::root(), &session, &owner)?.ok_or_else(|| Error::Other("Task not found".into()))?;
     let (worktree, base, branch) = (stored.workdir.clone().ok_or_else(|| Error::Other("Missing worktree".into()))?, stored.base_workdir.clone().ok_or_else(|| Error::Other("Missing base workdir".into()))?, stored.worktree_branch.clone().ok_or_else(|| Error::Other("Missing worktree branch".into()))?);
     let (target_branch, removed) = workbench::merge_managed_worktree(&worktree, &base, &branch, delete_after.unwrap_or(false)).await?;
     let summary = if removed {
         agent::store::detach_worktree(&agent::root(), &session, &owner, base)?
     } else {
-        agent::store::load_visible(&agent::root(), &session, &owner).map(|s| agent::store::summary(&agent::root(), &s))?
+        agent::store::for_turn(&agent::root(), &session, &owner)?.map(|s| agent::store::summary(&agent::root(), &s)).ok_or_else(|| Error::Other("Task not found".into()))?
     };
     Ok(WorktreeMergeResult { target_branch, merged_branch: branch, removed, summary })
 }
@@ -1576,7 +1576,7 @@ pub async fn agent_remove_worktree(s: State<'_, Session>, runs: State<'_, agent:
     let s = &*s.current().await;
     let owner = agent_owner(s).await?;
     let _change = runs.try_begin_workdir_change(&owner, &session)?;
-    let stored = agent::store::load_visible(&agent::root(), &session, &owner)?;
+    let stored = agent::store::for_turn(&agent::root(), &session, &owner)?.ok_or_else(|| Error::Other("Task not found".into()))?;
     let path = stored.workdir.clone().ok_or_else(|| Error::Other("Missing worktree".into()))?;
     let branch = stored.worktree_branch.clone().ok_or_else(|| Error::Other("Missing worktree branch".into()))?;
     workbench::remove_managed(&path, &branch).await?;

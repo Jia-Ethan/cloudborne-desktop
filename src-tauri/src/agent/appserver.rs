@@ -478,14 +478,8 @@ async fn follow(
         match method {
             "thread/tokenUsage/updated" | "thread/token_usage/updated" => {
                 if let Some(round) = parse_usage(&p) {
-                    let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
-                    usage.input_tokens = usage.input_tokens.saturating_add(round.input_tokens);
-                    usage.output_tokens = usage.output_tokens.saturating_add(round.output_tokens);
-                    usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(round.cache_read_tokens);
-                    usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(round.cache_creation_tokens);
-                    usage.reasoning_tokens = usage.reasoning_tokens.saturating_add(round.reasoning_tokens);
-                    usage.context_tokens = round.context_tokens;
-                    let _ = ch.send(Event::Usage { usage: usage.clone() });
+                    session.turns.last_mut().expect("turn").usage = Some(round.clone());
+                    let _ = ch.send(Event::Usage { usage: round });
                     store::save_if_present(root, session)?;
                 }
             }
@@ -557,14 +551,8 @@ async fn follow(
             "turn/completed" => {
                 let t = &p["turn"];
                 if let Some(round) = parse_usage(t).or_else(|| parse_usage(&p)) {
-                    let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
-                    usage.input_tokens = usage.input_tokens.saturating_add(round.input_tokens);
-                    usage.output_tokens = usage.output_tokens.saturating_add(round.output_tokens);
-                    usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(round.cache_read_tokens);
-                    usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(round.cache_creation_tokens);
-                    usage.reasoning_tokens = usage.reasoning_tokens.saturating_add(round.reasoning_tokens);
-                    usage.context_tokens = round.context_tokens;
-                    let _ = ch.send(Event::Usage { usage: usage.clone() });
+                    session.turns.last_mut().expect("turn").usage = Some(round.clone());
+                    let _ = ch.send(Event::Usage { usage: round });
                 }
                 return Ok(Some(match t["status"].as_str().unwrap_or("") {
                     "completed" => Outcome::Done,
@@ -582,14 +570,26 @@ async fn follow(
 }
 
 fn parse_usage(v: &Value) -> Option<store::TurnUsage> {
-    let u = v.get("usage").or_else(|| v.get("tokenUsage")).or_else(|| v.get("token_usage"))?;
-    let input = u.get("input_tokens").or_else(|| u.get("inputTokens")).or_else(|| u.get("prompt_tokens")).and_then(Value::as_u64).unwrap_or(0);
-    let output = u.get("output_tokens").or_else(|| u.get("outputTokens")).or_else(|| u.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = u.get("cache_read_input_tokens").or_else(|| u.get("cacheReadInputTokens")).or_else(|| u.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
-    let cache_creation = u.get("cache_creation_input_tokens").or_else(|| u.get("cacheCreationInputTokens")).and_then(Value::as_u64).unwrap_or(0);
-    let reasoning = u.get("reasoning_tokens").or_else(|| u.get("reasoningTokens")).and_then(Value::as_u64).unwrap_or(0);
-    let input = input.saturating_add(cache_read).saturating_add(cache_creation);
-    Some(store::TurnUsage { input_tokens: input, output_tokens: output, cache_read_tokens: cache_read, cache_creation_tokens: cache_creation, reasoning_tokens: reasoning, context_tokens: input.saturating_add(output), cost_usd: u.get("cost_usd").and_then(Value::as_f64) })
+    let u = v.get("tokenUsage").or_else(|| v.get("token_usage")).or_else(|| v.get("usage"))?;
+    let total = u.get("total").filter(|v| v.is_object()).unwrap_or(u);
+    let last = u.get("last").filter(|v| v.is_object()).unwrap_or(total);
+    let number = |obj: &Value, names: &[&str]| names.iter().find_map(|name| obj.get(*name).and_then(Value::as_u64)).unwrap_or(0);
+    let input = number(total, &["inputTokens", "input_tokens", "prompt_tokens"]);
+    let output = number(total, &["outputTokens", "output_tokens", "completion_tokens"]);
+    let cache_read = number(total, &["cachedInputTokens", "cache_read_input_tokens", "cached_tokens"]);
+    let cache_creation = number(total, &["cacheCreationInputTokens", "cache_creation_input_tokens"]);
+    let reasoning = number(total, &["reasoningOutputTokens", "reasoning_tokens", "reasoningTokens"]);
+    let last_input = number(last, &["inputTokens", "input_tokens", "prompt_tokens"]);
+    let last_output = number(last, &["outputTokens", "output_tokens", "completion_tokens"]);
+    Some(store::TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        reasoning_tokens: reasoning,
+        context_tokens: last_input.saturating_add(last_output),
+        cost_usd: u.get("cost_usd").and_then(Value::as_f64),
+    })
 }
 
 #[cfg(test)]
@@ -630,6 +630,17 @@ mod tests {
         assert_eq!(convert(&json!({"type": "webSearch", "id": "w", "query": "q"}), true, None).unwrap()["query"], "q");
         assert_eq!(convert(&json!({"type": "mcpToolCall", "id": "t", "server": "s", "tool": "x", "status": "failed", "arguments": {}}), true, None).unwrap()["status"], "failed");
         assert!(convert(&json!({"type": "userMessage", "id": "u", "content": []}), true, None).is_none());
+    }
+
+    #[test]
+    fn parse_usage_uses_cumulative_openai_totals_without_double_counting_cache() {
+        let first = parse_usage(&json!({"tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":40,"outputTokens":20,"reasoningOutputTokens":5},"last":{"inputTokens":30,"outputTokens":7}}})).unwrap();
+        let second = parse_usage(&json!({"tokenUsage":{"total":{"inputTokens":120,"cachedInputTokens":50,"outputTokens":25,"reasoningOutputTokens":8},"last":{"inputTokens":20,"outputTokens":5}}})).unwrap();
+        assert_eq!(first.input_tokens, 100);
+        assert_eq!(first.cache_read_tokens, 40);
+        assert_eq!(first.context_tokens, 37);
+        assert_eq!(second.input_tokens, 120);
+        assert_eq!(second.context_tokens, 25);
     }
 
     #[test]
