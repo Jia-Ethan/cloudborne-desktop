@@ -556,7 +556,7 @@ impl Turn<'_> {
             }
             let reasoning = uid();
             let message = uid();
-            let reply = tokio::select! {
+            let stream_result = tokio::select! {
                 biased;
                 steers = self.reservation.interrupted() => {
                     // Dropping the stream discards incomplete calls and signatures.
@@ -581,7 +581,18 @@ impl Turn<'_> {
                         &message
                     };
                     appserver::append(self.session, self.ch, id, kind, "text", text, &prep.api_key, self.stream_scrubbers.entry((id.to_owned(), "text")).or_default());
-                }) => result?,
+                }) => result,
+            };
+            let reply = match stream_result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if super::classify(&error.to_string()) == "auth" {
+                        if let Some(station) = &prep.gateway_session {
+                            station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
+                        }
+                    }
+                    return Err(error);
+                }
             };
             for (id, kind, text) in [
                 (reasoning, "reasoning", &reply.reasoning),
