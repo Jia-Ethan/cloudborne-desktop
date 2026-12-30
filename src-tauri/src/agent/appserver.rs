@@ -119,8 +119,10 @@ pub fn convert(item: &Value, done: bool, ms: Option<i64>) -> Option<Value> {
                         if scrubbed.len() <= 16 * 1024 {
                             change["diff"] = scrubbed.into();
                         }
-                        for key in ["additions", "deletions"] {
-                            if let Some(count) = c.get(key).and_then(Value::as_u64) { change[key] = count.into(); }
+                    }
+                    for key in ["additions", "deletions"] {
+                        if let Some(count) = c.get(key).and_then(Value::as_u64) {
+                            change[key] = count.into();
                         }
                     }
                     change
