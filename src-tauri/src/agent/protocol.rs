@@ -105,7 +105,7 @@ fn specs(wire: Wire, clarify: Option<bool>) -> Vec<Value> {
         ("todo_write","Replace the task checklist",json!({"items":{"type":"array","items":{"type":"object","required":["text","completed"],"properties":{"text":{"type":"string"},"completed":{"type":"boolean"}}}},"todos":{"type":"array","items":{"type":"object"}}}),vec!["items"]),
         ("web_fetch","Fetch public HTTP or HTTPS content as plain text",json!({"url":{"type":"string"}}),vec!["url"]),
         ("set_workspace","Ask the user to switch the project workspace",json!({"path":{"type":"string"}}),vec![]),
-        ("request_user_input","When clarification is enabled, inspect relevant files first. If product behavior, visual style, UI/UX flow, scope, trade-offs or edge cases are ambiguous, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
+        ("request_user_input","Never ask for clear, factual, diagnostic, read-only or small single-step work. Only if material product ambiguity remains after inspection, ask before editing files. Ask 1-3 short, plain-language, non-technical multiple-choice questions in one round with 2-4 options each. Put the recommended option first, suffixed with (Recommended) or （推荐）.",
             json!({"questions":questions}),vec!["questions"]),
     ].into_iter()
     .filter(|(name, ..)| clarify != Some(false) || *name != "request_user_input")

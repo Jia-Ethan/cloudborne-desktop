@@ -503,6 +503,24 @@ fn ignored_by_gitignore(rules: &IgnoreRules, rel: &str) -> bool {
     rules.0.iter().any(|rule| rule.is_match(&path))
 }
 
+pub(crate) fn digest_tree(root: &Path, deadline: Instant) -> Vec<String> {
+    let rules = load_gitignore(root);
+    let mut tree = vec![];
+    let mut dirs = vec![String::new()];
+    let cancelled = || Instant::now() >= deadline;
+    while let Some(dir) = dirs.pop() {
+        if cancelled() { break; }
+        let Ok(entries) = list_cancellable(root,&dir,&cancelled) else { continue };
+        for entry in entries {
+            if skipped(&entry.name) || ignored_by_gitignore(&rules,&entry.rel_path) { continue; }
+            if dir.is_empty() && entry.is_dir { dirs.push(entry.rel_path.clone()); }
+            tree.push(format!("{}{}",entry.rel_path,if entry.is_dir { "/" } else { "" }));
+            if tree.len() == 80 { return tree; }
+        }
+    }
+    tree
+}
+
 // list resolves every directory (including an explicit search base) and
 // excludes links and special files. Re-resolve each grep file before opening.
 fn visit_files(

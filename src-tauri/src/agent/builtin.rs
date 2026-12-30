@@ -688,10 +688,15 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn system_prompt(&self) -> Result<String> {
-        let (lang, work, clarify) = (self.opts.lang.clone(), self.work.clone(), self.opts.clarify);
-        tokio::task::spawn_blocking(move || instructions::for_builtin(&lang, &work, clarify))
-            .await.map_err(|e| Error::Other(e.to_string()))
+    async fn system_prompt(&self) -> Result<instructions::Digest> {
+        let (lang, work, clarify, mode) = (self.opts.lang.clone(), self.project().map(Path::to_owned), self.opts.clarify, self.opts.mode());
+        let memory = self.memory().snapshot().ok();
+        let mut context = tokio::task::spawn_blocking(move || {
+            let skills = super::skills::list(work.as_deref());
+            instructions::builtin_context(&lang,work.as_deref(),clarify,mode,memory,skills)
+        }).await.map_err(|e| Error::Other(e.to_string()))?;
+        context.text = protocol::scrub_with_key(&context.text,&self.api_key);
+        Ok(context)
     }
 
     async fn run(&mut self, prep: &Prepared) -> Result<Outcome> {
@@ -745,7 +750,7 @@ impl Turn<'_> {
                     self.consume(wire, &mut history, Some(&partial), steers)?;
                     continue;
                 }
-                result = wire.stream(&prep, opts, &history, &system, &mut self.activity, |kind, text| {
+                result = wire.stream(&prep, opts, &history, &system.text, &mut self.activity, |kind, text| {
                     match kind {
                         "reasoning" => {
                             if !reasoning_active {
