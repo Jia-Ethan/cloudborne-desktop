@@ -1537,6 +1537,53 @@ pub async fn agent_set_workdir(
 }
 
 #[tauri::command]
+pub async fn agent_truncate_turns(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, keep_turns: usize) -> Result<agent::StoredSession> {
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
+    let _change = runs.try_begin_workdir_change(&owner, &session)?;
+    agent::store::truncate_turns(&agent::root(), &session, &owner, keep_turns)
+}
+
+#[tauri::command]
+pub async fn agent_fork_session(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, through_turn: usize, title: Option<String>) -> Result<agent::StoredSession> {
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
+    let _change = runs.try_begin_workdir_change(&owner, &session)?;
+    agent::store::fork_session(&agent::root(), &session, &owner, through_turn, title)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct WorktreeMergeResult { pub target_branch: Option<String>, pub merged_branch: String, pub removed: bool, pub summary: agent::Summary }
+
+#[tauri::command]
+pub async fn agent_merge_worktree(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String, delete_after: Option<bool>) -> Result<WorktreeMergeResult> {
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
+    let _change = runs.try_begin_workdir_change(&owner, &session)?;
+    let stored = agent::store::load_visible(&agent::root(), &session, &owner)?;
+    let (worktree, base, branch) = (stored.workdir.clone().ok_or_else(|| Error::Other("Missing worktree".into()))?, stored.base_workdir.clone().ok_or_else(|| Error::Other("Missing base workdir".into()))?, stored.worktree_branch.clone().ok_or_else(|| Error::Other("Missing worktree branch".into()))?);
+    let (target_branch, removed) = workbench::merge_managed_worktree(&worktree, &base, &branch, delete_after.unwrap_or(false)).await?;
+    let summary = if removed {
+        agent::store::detach_worktree(&agent::root(), &session, &owner, base)?
+    } else {
+        agent::store::load_visible(&agent::root(), &session, &owner).map(|s| agent::store::summary(&agent::root(), &s))?
+    };
+    Ok(WorktreeMergeResult { target_branch, merged_branch: branch, removed, summary })
+}
+
+#[tauri::command]
+pub async fn agent_remove_worktree(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, session: String) -> Result<agent::Summary> {
+    let s = &*s.current().await;
+    let owner = agent_owner(s).await?;
+    let _change = runs.try_begin_workdir_change(&owner, &session)?;
+    let stored = agent::store::load_visible(&agent::root(), &session, &owner)?;
+    let path = stored.workdir.clone().ok_or_else(|| Error::Other("Missing worktree".into()))?;
+    let branch = stored.worktree_branch.clone().ok_or_else(|| Error::Other("Missing worktree branch".into()))?;
+    workbench::remove_managed(&path, &branch).await?;
+    agent::store::detach_worktree(&agent::root(), &session, &owner, stored.base_workdir.clone().unwrap_or(path))
+}
+
+#[tauri::command]
 pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, id: String) -> Result<()> {
     let s = &*s.current().await;
     agent::delete(&runs, agent_owner(s).await?, id).await
@@ -2009,7 +2056,7 @@ mod agent_tests {
     }
 }
 
-use crate::workbench::{self, GitStatusInfo, WorktreeCreated, WorkbenchFileEntry, WorkbenchFileContent, WorkbenchExecResult};
+use crate::workbench::{self, GitStatusInfo, GitCommitResult, WorktreeCreated, WorkbenchFileEntry, WorkbenchFileContent, WorkbenchExecResult};
 
 #[tauri::command]
 pub async fn workbench_pick_folder() -> Result<Option<String>> {
@@ -2020,6 +2067,15 @@ pub async fn workbench_pick_folder() -> Result<Option<String>> {
 pub async fn workbench_git_status(workdir: String) -> Result<GitStatusInfo> {
     workbench::status(&workbench::directory(&workdir)?).await
 }
+
+#[tauri::command]
+pub async fn workbench_git_stage(workdir: String, paths: Option<Vec<String>>) -> Result<GitStatusInfo> { workbench::git_stage(&workbench::directory(&workdir)?, paths.as_deref()).await }
+#[tauri::command]
+pub async fn workbench_git_unstage(workdir: String, paths: Option<Vec<String>>) -> Result<GitStatusInfo> { workbench::git_unstage(&workbench::directory(&workdir)?, paths.as_deref()).await }
+#[tauri::command]
+pub async fn workbench_git_discard(workdir: String, path: String) -> Result<GitStatusInfo> { workbench::git_discard(&workbench::directory(&workdir)?, &path).await }
+#[tauri::command]
+pub async fn workbench_git_commit(workdir: String, message: String, stage_all: Option<bool>) -> Result<GitCommitResult> { workbench::git_commit(&workbench::directory(&workdir)?, &message, stage_all.unwrap_or(false)).await }
 
 #[tauri::command]
 pub async fn workbench_create_worktree(workdir: String, label: Option<String>) -> Result<WorktreeCreated> {

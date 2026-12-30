@@ -492,6 +492,7 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         items: vec![],
         status: "running".into(),
         failure: None,
+        usage: None,
     };
 
     let session = {

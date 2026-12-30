@@ -37,6 +37,24 @@ pub struct Turn {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TurnUsage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +148,10 @@ impl Summary {
     fn of(root: &Path, s: &Session) -> Self {
         Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), workdir_is_scratch: is_scratch_workdir(root, s.workdir.as_deref()), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
     }
+}
+
+pub fn summary(root: &Path, session: &Session) -> Summary {
+    Summary::of(root, session)
 }
 
 /// Returns true only for the generated per-session project directory. Paths
@@ -301,6 +323,53 @@ pub fn set_workdir(root: &Path, id: &str, owner: &Owner, workdir: String) -> Res
     Ok(Summary::of(root, &s))
 }
 
+pub fn truncate_turns(root: &Path, id: &str, owner: &Owner, keep_turns: usize) -> Result<Session> {
+    let _guard = lock_writes()?;
+    let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    s.turns.truncate(keep_turns);
+    s.thread_id = None;
+    s.updated_at = chrono::Utc::now().timestamp();
+    save(root, &s)?;
+    Ok(s)
+}
+
+pub fn fork_session(root: &Path, id: &str, owner: &Owner, through_turn: usize, title: Option<String>) -> Result<Session> {
+    let _guard = lock_writes()?;
+    let source = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    let mut fork = source.clone();
+    fork.id = uuid::Uuid::new_v4().to_string();
+    fork.title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| format!("{} (fork)", source.title));
+    fork.title = fork.title.chars().take(TITLE_MAX).collect();
+    fork.turns.truncate(through_turn);
+    fork.thread_id = None;
+    fork.updated_at = chrono::Utc::now().timestamp();
+    let managed = source.worktree_branch.is_some();
+    if managed {
+        fork.workdir = source.base_workdir.clone();
+        fork.base_workdir = None;
+        fork.worktree_branch = None;
+        if let Some(turn) = fork.turns.last_mut() { turn.workspace_changed = Some(true); }
+    } else if is_scratch_workdir(root, source.workdir.as_deref()) {
+        fork.workdir = None;
+        fork.workdir_is_scratch = false;
+    }
+    save(root, &fork)?;
+    Ok(fork)
+}
+
+pub fn detach_worktree(root: &Path, id: &str, owner: &Owner, next_workdir: String) -> Result<Summary> {
+    let _guard = lock_writes()?;
+    let mut s = load(root, id)?.filter(|s| owner.owns(s)).ok_or_else(task_not_found)?;
+    s.workdir = Some(next_workdir);
+    s.base_workdir = None;
+    s.worktree_branch = None;
+    s.thread_id = None;
+    s.workdir_is_scratch = false;
+    if let Some(turn) = s.turns.last_mut() { turn.workspace_changed = Some(true); }
+    save(root, &s)?;
+    Ok(Summary::of(root, &s))
+}
+
 pub fn delete(root: &Path, id: &str, owner: &Owner) -> Result<Option<Session>> {
     let _guard = lock_writes()?;
     let Some(session) = load(root, id)? else { return Ok(None) };
@@ -442,6 +511,7 @@ mod tests {
             items: vec![serde_json::json!({"type": "agent_message", "text": format!("{} The CODEX provider block was missing.", "x ".repeat(40))})],
             status: "done".into(),
             failure: None,
+            usage: None,
         });
         let c = session(&uuid::Uuid::new_v4().to_string(), 3);
         for s in [&a, &b, &c] {
@@ -471,7 +541,7 @@ mod tests {
         let root = root.path();
         let owner = owner();
         let id = uuid::Uuid::new_v4().to_string();
-        let turn = || Turn { prompt: "private task".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None };
+        let turn = || Turn { prompt: "private task".into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None };
         let mut started = begin_turn(root, &id, "private task".into(), &owner, turn()).unwrap();
         assert_eq!(started.account_id, Some(owner.account_id));
         assert_eq!(started.origin.as_deref(), Some(owner.origin.as_str()));

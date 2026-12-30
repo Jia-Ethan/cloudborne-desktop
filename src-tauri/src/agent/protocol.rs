@@ -34,6 +34,7 @@ pub enum Event {
     /// Streamed text for an item: `field` of the item with `id` grows by
     /// `text`, and the item is created with `item_type` if it isn't there yet.
     Delta { id: String, item_type: &'static str, field: &'static str, text: String },
+    Usage { usage: store::TurnUsage },
     Done,
     Stopped,
     Failed { kind: &'static str, message: String },
@@ -496,6 +497,7 @@ pub(super) struct Reply {
     inline_pending: String,
     response_summary_parts: usize,
     complete: bool,
+    pub usage: Option<store::TurnUsage>,
 }
 
 impl Attachment {
@@ -709,6 +711,7 @@ impl Wire {
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {
             Self::Chat => {
+                body["stream_options"] = json!({"include_usage": true});
                 let mut messages = vec![json!({"role":"system","content":system})];
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
@@ -849,12 +852,12 @@ impl Wire {
                 let v: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
                 data.clear();
                 reply.accept(self, &v, &prep.api_key, activity, &mut emit)?;
-                if reply.complete {
+                if reply.complete && self != Wire::Chat {
                     break;
                 }
             }
             buffer.drain(..consumed);
-            if reply.complete || chunk.is_none() {
+            if (reply.complete && self != Wire::Chat) || chunk.is_none() {
                 break;
             }
         }
@@ -1145,6 +1148,10 @@ impl Reply {
         let mut thinking = String::new();
         match wire {
             Wire::Chat => {
+                if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
+                    self.set_usage(usage, false);
+                    return Ok(());
+                }
                 let choice = &v["choices"][0];
                 let d = if choice["delta"].is_object() {
                     &choice["delta"]
@@ -1207,6 +1214,9 @@ impl Reply {
                     }
                     "response.completed" => {
                         self.complete = true;
+                        if let Some(usage) = v["response"].get("usage").filter(|u| u.is_object()) {
+                            self.set_usage(usage, false);
+                        }
                         if let Some(items) = v["response"]["output"].as_array() {
                             self.response_items = items.clone();
                             for (i, item) in items.iter().enumerate() {
@@ -1286,6 +1296,16 @@ impl Reply {
                         }
                     }
                     "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v, api_key)),
+                    "message_delta" => {
+                        if let Some(usage) = d.get("usage").filter(|u| u.is_object()) {
+                            self.set_usage(usage, true);
+                        }
+                    }
+                    "message_start" => {
+                        if let Some(usage) = v["message"].get("usage").filter(|u| u.is_object()) {
+                            self.set_usage(usage, true);
+                        }
+                    }
                     "message_stop" => self.complete = true,
                     _ => (),
                 }
@@ -1304,6 +1324,35 @@ impl Reply {
             }
         }
         Ok(())
+    }
+
+    fn set_usage(&mut self, usage: &Value, anthropic: bool) {
+        let input = usage[if anthropic { "input_tokens" } else { "prompt_tokens" }].as_u64()
+            .or_else(|| usage["input_tokens"].as_u64()).unwrap_or(0);
+        let output = usage[if anthropic { "output_tokens" } else { "completion_tokens" }].as_u64()
+            .or_else(|| usage["output_tokens"].as_u64()).unwrap_or(0);
+        let cache_read = usage["cache_read_input_tokens"].as_u64()
+            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64()).unwrap_or(0);
+        let cache_creation = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64()
+            .or_else(|| usage["reasoning_tokens"].as_u64()).unwrap_or(0);
+        let total_input = if anthropic {
+            input.saturating_add(cache_read).saturating_add(cache_creation)
+        } else {
+            input
+        };
+        let prior = self.usage.clone().unwrap_or_default();
+        let input_tokens = if anthropic && total_input == 0 { prior.input_tokens } else { total_input };
+        let output_tokens = if anthropic && output == 0 { prior.output_tokens } else { output };
+        self.usage = Some(store::TurnUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: if cache_read == 0 { prior.cache_read_tokens } else { cache_read },
+            cache_creation_tokens: if cache_creation == 0 { prior.cache_creation_tokens } else { cache_creation },
+            reasoning_tokens: if reasoning == 0 { prior.reasoning_tokens } else { reasoning },
+            context_tokens: input_tokens.saturating_add(output_tokens),
+            cost_usd: usage["cost_usd"].as_f64().or(prior.cost_usd),
+        });
     }
 }
 

@@ -620,6 +620,17 @@ impl Turn<'_> {
                     return Err(error);
                 }
             };
+            if let Some(round) = reply.usage.clone() {
+                let usage = self.session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
+                usage.input_tokens = usage.input_tokens.saturating_add(round.input_tokens);
+                usage.output_tokens = usage.output_tokens.saturating_add(round.output_tokens);
+                usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(round.cache_read_tokens);
+                usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(round.cache_creation_tokens);
+                usage.reasoning_tokens = usage.reasoning_tokens.saturating_add(round.reasoning_tokens);
+                usage.context_tokens = round.context_tokens;
+                if round.cost_usd.is_some() { usage.cost_usd = round.cost_usd; }
+                let _ = self.ch.send(Event::Usage { usage: usage.clone() });
+            }
             if reasoning_active {
                 let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
                 let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();

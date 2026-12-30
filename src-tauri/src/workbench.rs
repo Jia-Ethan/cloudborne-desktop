@@ -1890,6 +1890,9 @@ pub struct GitFileDiff {
     pub additions: usize,
     pub deletions: usize,
     pub diff: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
 }
 #[derive(Debug, Default, Serialize)]
 pub struct GitStatusInfo {
@@ -1898,6 +1901,9 @@ pub struct GitStatusInfo {
     pub clean: bool,
     pub files: Vec<GitFileDiff>,
     pub summary_diff: String,
+    pub staged_count: usize,
+    pub unstaged_count: usize,
+    pub has_head: bool,
 }
 
 pub async fn status(root: &Path) -> Result<GitStatusInfo> {
@@ -1932,6 +1938,7 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
         is_git: true,
         branch: (!branch.trim().is_empty()).then(|| branch.trim().into()),
         clean: raw.is_empty(),
+        has_head: head,
         ..Default::default()
     };
     if raw.ends_with("[truncated]") {
@@ -1948,6 +1955,11 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
         };
         let path = string(rel);
         let status = entry[..2].trim().to_owned();
+        let staged = entry.as_bytes().first().is_some_and(|b| *b != b' ' && *b != b'?');
+        let unstaged = entry.as_bytes().get(1).is_some_and(|b| *b != b' ' && *b != b'?');
+        let untracked = status == "??";
+        if staged { info.staged_count += 1; }
+        if unstaged || untracked { info.unstaged_count += 1; }
         let mut diff = String::new();
         if info.summary_diff.len() < DIFF_LIMIT {
             if status == "??" || (!head && status.contains('A')) {
@@ -1997,9 +2009,103 @@ pub async fn status(root: &Path) -> Result<GitStatusInfo> {
             additions,
             deletions,
             diff,
+            staged,
+            unstaged,
+            untracked,
         });
     }
     Ok(info)
+}
+
+fn validate_git_path(root: &Path, rel: &str) -> Result<String> {
+    let p = Path::new(rel);
+    if p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) || sensitive(p) {
+        return Err(fail("Unsafe Git path"));
+    }
+    let candidate = root.join(p);
+    if candidate.symlink_metadata().is_ok() {
+        let resolved = resolve(root, rel, false)?;
+        if linked(&resolved.symlink_metadata().map_err(|e| Error::io(&resolved, e))?) {
+            return Err(fail("Linked Git path"));
+        }
+    }
+    Ok(rel.replace('\\', "/"))
+}
+
+pub async fn git_stage(root: &Path, paths: Option<&[String]>) -> Result<GitStatusInfo> {
+    let root = directory(&string(root))?;
+    let mut args = vec!["add", "--"];
+    let mut owned: Vec<String> = paths.unwrap_or(&[]).iter().map(|p| validate_git_path(&root, p)).collect::<Result<_>>()?;
+    if paths.is_none() {
+        let info = status(&root).await?;
+        owned = info.files.iter().filter(|f| !sensitive(Path::new(&f.path))).map(|f| f.path.clone()).collect();
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    if refs.is_empty() { return status(&root).await; }
+    args.extend(refs);
+    checked(git(&root, &args).await?)?;
+    status(&root).await
+}
+
+pub async fn git_unstage(root: &Path, paths: Option<&[String]>) -> Result<GitStatusInfo> {
+    let root = directory(&string(root))?;
+    let mut args = vec!["reset", "--"];
+    let mut owned: Vec<String> = paths.unwrap_or(&[]).iter().map(|p| validate_git_path(&root, p)).collect::<Result<_>>()?;
+    if paths.is_none() {
+        let info = status(&root).await?;
+        owned = info.files.iter().filter(|f| !sensitive(Path::new(&f.path))).map(|f| f.path.clone()).collect();
+    }
+    args.extend(owned.iter().map(String::as_str));
+    if owned.is_empty() { return status(&root).await; }
+    checked(git(&root, &args).await?)?;
+    status(&root).await
+}
+
+pub async fn git_discard(root: &Path, path: &str) -> Result<GitStatusInfo> {
+    let root = directory(&string(root))?;
+    let path = validate_git_path(&root, path)?;
+    let out = git(&root, &["ls-files", "--error-unmatch", "--", &path]).await?;
+    if out.exit_code == 0 {
+        let in_head = !git(&root, &["ls-tree", "-r", "--name-only", "HEAD", "--", &path]).await?.stdout.trim().is_empty();
+        if in_head {
+            checked(git(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", &path]).await?)?;
+        } else {
+            checked(git(&root, &["rm", "-f", "--", &path]).await?)?;
+        }
+    } else {
+        let target = root.join(&path);
+        if target.exists() { fs::remove_file(target).map_err(|e| Error::Other(e.to_string()))?; }
+    }
+    status(&root).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitCommitResult { pub hash: String, pub branch: Option<String>, pub status: GitStatusInfo }
+
+pub async fn git_commit(root: &Path, message: &str, stage_all: bool) -> Result<GitCommitResult> {
+    let root = directory(&string(root))?;
+    if message.trim().is_empty() { return Err(fail("Commit message is required")); }
+    if stage_all { git_stage(&root, None).await?; }
+    let status_before = status(&root).await?;
+    if status_before.staged_count == 0 { return Err(fail("No staged changes to commit")); }
+    checked(git(&root, &["commit", "-m", message, "--"]).await?)?;
+    let hash = checked(git(&root, &["rev-parse", "HEAD"]).await?)?.trim().to_owned();
+    let status = status(&root).await?;
+    Ok(GitCommitResult { hash, branch: status.branch.clone(), status })
+}
+
+pub async fn merge_managed_worktree(worktree_path: &str, base_workdir: &str, branch: &str, delete_after: bool) -> Result<(Option<String>, bool)> {
+    let worktree = directory(worktree_path)?;
+    let base = directory(base_workdir)?;
+    let name = worktree.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !name.starts_with("cloudborne-") || branch != format!("cloudborne/{name}")
+        || checked(git(&worktree, &["branch", "--show-current"]).await?)?.trim() != branch { return Err(fail("Worktree is no longer managed by this session")); }
+    if !checked(git(&worktree, &["status", "--porcelain"]).await?)?.is_empty() || !checked(git(&base, &["status", "--porcelain"]).await?)?.is_empty() { return Err(fail("Worktree or base has uncommitted changes")); }
+    let target = checked(git(&base, &["branch", "--show-current"]).await?)?.trim().to_owned();
+    let merged = git(&base, &["merge", "--no-edit", branch]).await?;
+    if merged.exit_code != 0 { let _ = git(&base, &["merge", "--abort"]).await; return Err(fail("Merge failed and was aborted")); }
+    if delete_after { remove_managed(worktree_path, branch).await?; checked(git(&base, &["branch", "-d", "--", branch]).await?)?; }
+    Ok(((!target.is_empty()).then_some(target), delete_after))
 }
 
 #[derive(Debug, Serialize)]
@@ -2046,7 +2152,7 @@ pub async fn create(root: &Path, label: Option<&str>) -> Result<WorktreeCreated>
         base_workdir: string(&base),
     })
 }
-pub(super) async fn remove_managed(path: &str, branch: &str) -> Result<()> {
+pub(crate) async fn remove_managed(path: &str, branch: &str) -> Result<()> {
     let root = directory(path)?;
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     if !name.starts_with("cloudborne-") || branch != format!("cloudborne/{name}")

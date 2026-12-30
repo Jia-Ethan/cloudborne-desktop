@@ -476,6 +476,19 @@ async fn follow(
         }
 
         match method {
+            "thread/tokenUsage/updated" | "thread/token_usage/updated" => {
+                if let Some(round) = parse_usage(&p) {
+                    let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
+                    usage.input_tokens = usage.input_tokens.saturating_add(round.input_tokens);
+                    usage.output_tokens = usage.output_tokens.saturating_add(round.output_tokens);
+                    usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(round.cache_read_tokens);
+                    usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(round.cache_creation_tokens);
+                    usage.reasoning_tokens = usage.reasoning_tokens.saturating_add(round.reasoning_tokens);
+                    usage.context_tokens = round.context_tokens;
+                    let _ = ch.send(Event::Usage { usage: usage.clone() });
+                    store::save_if_present(root, session)?;
+                }
+            }
             "turn/started" => {
                 if let Some(id) = p.pointer("/turn/id").and_then(Value::as_str) {
                     turn_id = id.to_string();
@@ -543,6 +556,16 @@ async fn follow(
             }
             "turn/completed" => {
                 let t = &p["turn"];
+                if let Some(round) = parse_usage(t).or_else(|| parse_usage(&p)) {
+                    let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default);
+                    usage.input_tokens = usage.input_tokens.saturating_add(round.input_tokens);
+                    usage.output_tokens = usage.output_tokens.saturating_add(round.output_tokens);
+                    usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(round.cache_read_tokens);
+                    usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(round.cache_creation_tokens);
+                    usage.reasoning_tokens = usage.reasoning_tokens.saturating_add(round.reasoning_tokens);
+                    usage.context_tokens = round.context_tokens;
+                    let _ = ch.send(Event::Usage { usage: usage.clone() });
+                }
                 return Ok(Some(match t["status"].as_str().unwrap_or("") {
                     "completed" => Outcome::Done,
                     "interrupted" => Outcome::Stopped,
@@ -556,6 +579,17 @@ async fn follow(
             _ => {}
         }
     }
+}
+
+fn parse_usage(v: &Value) -> Option<store::TurnUsage> {
+    let u = v.get("usage").or_else(|| v.get("tokenUsage")).or_else(|| v.get("token_usage"))?;
+    let input = u.get("input_tokens").or_else(|| u.get("inputTokens")).or_else(|| u.get("prompt_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    let output = u.get("output_tokens").or_else(|| u.get("outputTokens")).or_else(|| u.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = u.get("cache_read_input_tokens").or_else(|| u.get("cacheReadInputTokens")).or_else(|| u.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    let cache_creation = u.get("cache_creation_input_tokens").or_else(|| u.get("cacheCreationInputTokens")).and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = u.get("reasoning_tokens").or_else(|| u.get("reasoningTokens")).and_then(Value::as_u64).unwrap_or(0);
+    let input = input.saturating_add(cache_read).saturating_add(cache_creation);
+    Some(store::TurnUsage { input_tokens: input, output_tokens: output, cache_read_tokens: cache_read, cache_creation_tokens: cache_creation, reasoning_tokens: reasoning, context_tokens: input.saturating_add(output), cost_usd: u.get("cost_usd").and_then(Value::as_f64) })
 }
 
 #[cfg(test)]
@@ -664,7 +698,7 @@ mod tests {
             harness: None, workdir: None, use_worktree: None, clarify: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
-            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None })
+            s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
         };
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
 
@@ -761,7 +795,7 @@ mod tests {
             lang: "zh-CN".into(),
             harness: None, workdir: None, use_worktree: None, clarify: None,
         };
-        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None });
+        session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
         let (answer_tx, answer_rx) = mpsc::unbounded_channel::<Answer>();
         let seen = events.clone();
