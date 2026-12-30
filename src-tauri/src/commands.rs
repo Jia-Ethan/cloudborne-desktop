@@ -1566,7 +1566,7 @@ async fn prepare_agent_turn(
         api_key: key,
         owner,
         agent_pat,
-        http: s.client.http(),
+        http: s.client.no_redirect_http(),
         vendor: selected.vendor,
         gateway_session: Some(s.clone()),
     })

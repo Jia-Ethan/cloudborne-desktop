@@ -396,7 +396,9 @@ fn save_images(dir: &Path, images: &[Attachment]) -> Result<Vec<PathBuf>> {
 /// Sorts a Codex failure message into what the user can do about it.
 pub fn classify(message: &str) -> &'static str {
     let m = message.to_ascii_lowercase();
-    if m.contains(" 402") || m.contains("insufficient balance") || m.contains("quota exceeded") || m.contains("insufficient_quota") {
+    if m.starts_with("401 ") || m.contains("http 401") || m.contains("status 401") {
+        "auth"
+    } else if m.contains(" 402") || m.contains("insufficient balance") || m.contains("quota exceeded") || m.contains("insufficient_quota") {
         "balance"
     } else if m.contains(" 401") || m.contains("unauthorized") || m.contains("invalid api key") {
         "auth"
@@ -1344,6 +1346,7 @@ mod tests {
         assert_eq!(classify("unexpected status 402 Payment Required: Insufficient balance, url: x"), "balance");
         assert_eq!(classify("Quota exceeded. Check your plan and billing details."), "balance");
         assert_eq!(classify("unexpected status 401 Unauthorized: bad key"), "auth");
+        assert_eq!(classify("Relay HTTP 401 Unauthorized: quota exceeded"), "auth");
         assert_eq!(classify("unexpected status 429 Too Many Requests"), "rate");
         assert_eq!(classify("Connection failed: error sending request"), "network");
         assert_eq!(classify("something else"), "other");

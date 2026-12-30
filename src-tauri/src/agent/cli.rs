@@ -238,14 +238,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let prep = Prepared {
             vendor: "deepseek".into(),
-            network: Default::default(),
-            http: reqwest::Client::new(),
-            api_key: "dummy-session-value".into(),
+            network: Default::default(), http: reqwest::Client::new(),
+            api_key: "cb_dt_test-cli".into(),
+            agent_pat: None, gateway_session: None,
             owner: store::Owner {
                 account_id: 1,
                 origin: "https://test.invalid".into(),
             },
-            agent_pat: None, gateway_session: None,
         };
         let opts: SendOptions =
             serde_json::from_value(json!({"prompt":"hi","session":"test","model":"deepseek-chat"}))

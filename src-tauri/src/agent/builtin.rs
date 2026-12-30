@@ -1255,6 +1255,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builtin_renews_between_rounds_and_evicts_the_token_rejected_by_inference() {
+        use crate::{api::test_relay::ok, session::tests::{gateway, session, sign_in}};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let (origin, seen) = serve(vec![
+            // Exactly at the threshold when minted, below it by the next tool round.
+            ok(json!({"token":"cb_dt_initial", "expires_in":1800, "expires_at":"2099-01-01T00:00:00Z"})),
+            stream(vec![json!({"choices":[{"delta":{"tool_calls":[{"id":"one","function":{
+                "name":"list_files","arguments":"{}"
+            }}]},"finish_reason":"tool_calls"}]})]),
+            gateway("cb_dt_second"),
+            ("401 Unauthorized", json!({"message":"denied xcb_dt_second cb_dt_OTHER"}).to_string()),
+            gateway("cb_dt_next"),
+        ]).await;
+        let station = Arc::new(session(&root, &origin));
+        sign_in(&station, 1).await;
+        let (_, opts, mut prep) = test_session(&root, origin, "deepseek");
+        prep.gateway_session = Some(station.clone());
+        let id = opts.session.clone();
+        let owner = prep.owner.clone();
+        let registered = reserve(SharedRuns::default(), &owner, &id).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            assert!(!raw.contains("cb_dt_"));
+            tx.send(serde_json::from_str::<Value>(&raw).unwrap()).unwrap();
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(10),
+            super::super::run_turn_at(root.clone(), registered, opts, prep, ch)
+        ).await.unwrap().unwrap();
+        let saved = store::load_visible(&root, &id, &owner).unwrap();
+        let failure = saved.turns[0].failure.as_ref().unwrap();
+        assert_eq!(failure.kind, "auth");
+        assert!(failure.message.contains("denied x[redacted] [redacted]"));
+        assert!(!serde_json::to_string(&saved).unwrap().contains("cb_dt_"));
+        let mut last = Value::Null;
+        while let Ok(event) = events.try_recv() { last = event; }
+        assert_eq!(last["type"], "failed");
+        assert_eq!(last["message"], failure.message);
+        assert_eq!(station.desktop_gateway_token(1, Duration::ZERO, false).await.unwrap(), "cb_dt_next");
+        let requests = seen.await.unwrap();
+        for (index, token) in [(1, "cb_dt_initial"), (3, "cb_dt_second")] {
+            assert!(requests[index].starts_with("POST /v1/chat/completions "));
+            assert!(requests[index].lines().any(|line| {
+                line.eq_ignore_ascii_case(&format!("authorization: Bearer {token}"))
+            }));
+        }
+        for index in [0, 2, 4] {
+            assert!(requests[index].starts_with("POST /api/v1/desktop/gateway-token "));
+        }
+    }
+
+    #[tokio::test]
     async fn builtin_flushes_pending_text_on_stream_error_and_stop() {
         use crate::api::test_relay::read_request;
         use tokio::{io::AsyncWriteExt, net::TcpListener};
