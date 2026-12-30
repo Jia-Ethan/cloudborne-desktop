@@ -1066,24 +1066,17 @@ impl Reply {
                     self.finish_reasoning(emit);
                     continue;
                 }
-                let keep = CLOSE.len() - 1;
-                if self.inline_pending.len() > keep {
-                    let suffix = (1..CLOSE.len())
-                        .rev()
-                        .find(|n| self.inline_pending.ends_with(&CLOSE[..*n]))
-                        .unwrap_or(0);
-                    let boundary = self.inline_pending.len().saturating_sub(suffix);
-                    if boundary > 0 {
-                        let boundary = self.inline_pending.floor_char_boundary(boundary);
-                        if boundary > 0 {
-                            let reasoning = self.inline_pending[..boundary].to_owned();
-                            self.inline_pending.drain(..boundary);
-                            self.emit_reasoning(&reasoning, activity, emit);
-                        }
-                    }
-                } else {
-                    break;
+                let suffix = (1..CLOSE.len())
+                    .rev()
+                    .find(|n| self.inline_pending.ends_with(&CLOSE[..*n]))
+                    .unwrap_or(0);
+                let boundary = self.inline_pending.floor_char_boundary(self.inline_pending.len().saturating_sub(suffix));
+                if boundary > 0 {
+                    let reasoning = self.inline_pending[..boundary].to_owned();
+                    self.inline_pending.drain(..boundary);
+                    self.emit_reasoning(&reasoning, activity, emit);
                 }
+                break;
             } else if let Some(start) = self.inline_pending.find(OPEN) {
                 let visible = self.inline_pending[..start].to_owned();
                 self.inline_pending.drain(..start + OPEN.len());

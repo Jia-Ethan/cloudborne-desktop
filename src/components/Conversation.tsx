@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { parseAnsiSegments } from '../ansi';
 import { api, errorText } from '../api';
-import { toBlocks, type AgentItem, type Block, type Question, type Session, type Turn } from '../agent';
+import {
+  extractThinkingSummary,
+  toBlocks,
+  type AgentItem,
+  type Block,
+  type Question,
+  type Session,
+  type Turn,
+} from '../agent';
 import { useI18n, type MessageKey } from '../i18n';
-import { AgentStatusLine } from './AgentStatusLine';
+import { AgentStatusLine, formatElapsed } from './AgentStatusLine';
 import { Icon, type IconName } from './Icon';
 import { Markdown } from './Markdown';
 
@@ -13,20 +22,47 @@ interface FoldSignal {
   sessionId: string;
 }
 
+const AnsiOutput = memo(function AnsiOutput({ text }: { text: string }) {
+  const segments = useMemo(() => parseAnsiSegments(text), [text]);
+  return (
+    <>
+      {segments.map((seg, i) => {
+        const cls: string[] = [];
+        if (seg.fg) cls.push(seg.fg);
+        if (seg.bg) cls.push(seg.bg);
+        if (seg.bold) cls.push('ansi-bold');
+        if (seg.dim) cls.push('ansi-dim');
+        if (seg.italic) cls.push('ansi-italic');
+        if (seg.underline) cls.push('ansi-underline');
+        if (cls.length === 0) return <span key={i}>{seg.text}</span>;
+        return (
+          <span key={i} className={cls.join(' ')}>
+            {seg.text}
+          </span>
+        );
+      })}
+    </>
+  );
+});
+
 /** Collapsible row: a quiet one-line summary that opens to the details. */
 function Fold({
   icon,
   label,
+  meta,
   running,
   failed,
   foldSignal,
+  preview,
   children,
 }: {
   icon: IconName;
   label: string;
+  meta?: ReactNode;
   running?: boolean;
   failed?: boolean;
   foldSignal?: FoldSignal;
+  preview?: ReactNode;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -43,11 +79,13 @@ function Fold({
 
   return (
     <div className={`fold ${open ? 'open' : ''} ${failed ? 'failed' : ''}`}>
-      <button className="fold-head" disabled={!children} onClick={() => setOpen((o) => !o)}>
+      <button type="button" className="fold-head" disabled={!children} onClick={() => setOpen((o) => !o)}>
         <Icon name={icon} className="size-[15px]" />
         <b className={running ? 'shimmer' : ''}>{label}</b>
+        {meta}
         {children && <Icon name="chevronDown" className="fold-chevron size-3.5" />}
       </button>
+      {!open && preview}
       {open && children && <div className="fold-body">{children}</div>}
     </div>
   );
@@ -62,10 +100,13 @@ type SteerMsg = Extract<AgentItem, { type: 'steer_message' }>;
 type OnAnswer = (request: string, answers: Record<string, string[]>) => Promise<void>;
 
 /**
- * The thinking summary. While it is being written it stays open and shows its
- * latest lines under a fade; once done it folds to "Thought for N s".
+ * Reasoning card:
+ * - While streaming: shows a live Porcelain card with elapsed timer, compact
+ *   auto-scrolling preview, and one-click toggle to expand full view live.
+ * - Once completed: auto-collapses to "Thought for Ns · <summary>" (default
+ *   collapsed per user preference), expandable on click or Cmd/Ctrl+O.
  */
-function Thinking({
+const Thinking = memo(function Thinking({
   item,
   live,
   foldSignal,
@@ -75,37 +116,144 @@ function Thinking({
   foldSignal?: FoldSignal;
 }) {
   const { t } = useI18n();
-  const box = useRef<HTMLDivElement>(null);
-  const [clipped, setClipped] = useState(false);
   const streaming = live && item.status === 'in_progress';
-  // Fade the top only once older lines are actually cut off.
-  useLayoutEffect(() => {
-    const el = box.current;
-    const inner = el?.firstElementChild as HTMLElement | null;
-    setClipped(!!el && !!inner && inner.offsetHeight > el.clientHeight + 1);
-  }, [item.text, streaming]);
+  const [liveExpanded, setLiveExpanded] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [liveElapsed, setLiveElapsed] = useState(0);
+  const startedAtRef = useRef<number | null>(null);
+  const liveBodyRef = useRef<HTMLDivElement>(null);
+  const livePinnedRef = useRef(true);
+  const [liveScrolled, setLiveScrolled] = useState(false);
+  const lastAppliedKey = useRef('');
+
+  useEffect(() => {
+    if (!streaming) {
+      startedAtRef.current = null;
+      return;
+    }
+    if (startedAtRef.current === null) {
+      startedAtRef.current = Date.now();
+      setLiveElapsed(0);
+    }
+    const timer = window.setInterval(() => {
+      if (startedAtRef.current !== null) {
+        setLiveElapsed(Math.max(0, Math.floor((Date.now() - startedAtRef.current) / 1000)));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
+
+  // Auto-follow the compact live thinking viewport unless the reader scrolled up.
+  useEffect(() => {
+    if (!streaming || liveExpanded) return;
+    const el = liveBodyRef.current;
+    if (!el) return;
+    if (livePinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    setLiveScrolled(el.scrollTop > 4);
+  }, [item.text, streaming, liveExpanded]);
+
+  // Respect global Cmd/Ctrl+O expand/collapse signal once reasoning finishes.
+  useEffect(() => {
+    if (!foldSignal || foldSignal.gen <= 0 || streaming) return;
+    const key = `${foldSignal.sessionId}:${foldSignal.gen}`;
+    if (key !== lastAppliedKey.current) {
+      lastAppliedKey.current = key;
+      setOpen(foldSignal.open);
+    }
+  }, [foldSignal, streaming]);
+
+  const summary = useMemo(() => extractThinkingSummary(item.text), [item.text]);
+
+  if (!item.text.trim()) return null;
+
   if (streaming) {
-    if (!item.text.trim()) return null;
+    const liveTitle =
+      liveElapsed >= 1
+        ? t('thinking.liveTitleFor', { s: formatElapsed(liveElapsed) })
+        : t('thinking.liveTitle');
     return (
-      <div className="thinking-live">
-        <div ref={box} className={`thinking-live-text ${clipped ? 'clipped' : ''}`}>
-          <Markdown text={item.text} />
+      <div className={`cb-think-card is-live ${liveExpanded ? 'is-expanded' : ''}`}>
+        <button
+          type="button"
+          className="cb-think-head"
+          aria-expanded={liveExpanded}
+          onClick={() => setLiveExpanded((v) => !v)}
+        >
+          <span className="cb-think-spark" aria-hidden>
+            <Icon name="sparkle" className="size-3.5" />
+          </span>
+          <b className="shimmer">{liveTitle}</b>
+          <span className="cb-think-toggle ml-auto">
+            <span>{t(liveExpanded ? 'thinking.collapse' : 'thinking.expand')}</span>
+            <Icon name="chevronDown" className={`fold-chevron size-3.5 ${liveExpanded ? 'rotate-180' : ''}`} />
+          </span>
+        </button>
+        <div
+          ref={liveBodyRef}
+          className={`cb-think-body ${liveExpanded ? 'is-expanded' : 'is-compact'} ${!liveExpanded && liveScrolled ? 'is-faded-top' : ''}`}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            livePinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+            setLiveScrolled(el.scrollTop > 4);
+          }}
+        >
+          <Markdown text={item.text} streaming />
         </div>
       </div>
     );
   }
-  if (!item.text.trim()) return null;
+
   const secs = item.duration_ms ? Math.max(1, Math.round(item.duration_ms / 1000)) : 0;
+  const doneLabel = secs ? t('agent.thoughtFor', { s: secs }) : t('agent.thought');
+
   return (
-    <Fold
-      icon="sparkle"
-      label={secs ? t('agent.thoughtFor', { s: secs }) : t('agent.thought')}
-      foldSignal={foldSignal}
-    >
-      <Markdown text={item.text} />
-    </Fold>
+    <div className={`cb-think-card is-done ${open ? 'is-open' : ''}`}>
+      <div className="cb-think-head-row">
+        <button
+          type="button"
+          className="cb-think-head"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <Icon name="sparkle" className="size-3.5 shrink-0 text-ink-3" />
+          <b className="shrink-0">{doneLabel}</b>
+          {!open && summary && (
+            <>
+              <span className="cb-think-dot" aria-hidden>
+                ·
+              </span>
+              <span className="cb-think-summary">{summary}</span>
+            </>
+          )}
+          <Icon name="chevronDown" className={`fold-chevron ml-auto size-3.5 shrink-0 ${open ? 'rotate-180' : ''}`} />
+        </button>
+        {open && (
+          <button
+            type="button"
+            className="cb-think-copy"
+            title={t('thinking.copy')}
+            aria-label={t('thinking.copy')}
+            onClick={async () => {
+              await navigator.clipboard.writeText(item.text).catch(() => {});
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1200);
+            }}
+          >
+            <Icon name={copied ? 'check' : 'copy'} className="size-3.5" />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="cb-think-body is-done-body">
+          <Markdown text={item.text} />
+        </div>
+      )}
+    </div>
   );
-}
+});
 
 const RECOMMENDED = /\s*[(（](recommended|推荐)[)）]\s*$/i;
 const OTHER = '\u0000other';
@@ -275,7 +423,7 @@ function QuestionCard({ item, live, onAnswer }: { item: Ask; live: boolean; onAn
   );
 }
 
-function SteerBubble({ item }: { item: SteerMsg }) {
+const SteerBubble = memo(function SteerBubble({ item }: { item: SteerMsg }) {
   const { t } = useI18n();
   const imgs = item.images ?? [];
   return (
@@ -293,9 +441,53 @@ function SteerBubble({ item }: { item: SteerMsg }) {
       {item.text && <p>{item.text}</p>}
     </div>
   );
+});
+
+const AgentMessage = memo(function AgentMessage({
+  text,
+  streaming,
+  onInspectFile,
+}: {
+  text: string;
+  streaming: boolean;
+  onInspectFile?: (path: string) => void;
+}) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <div className="cb-agent-msg">
+      <Markdown text={text} streaming={streaming} onInspectFile={onInspectFile} />
+      {!streaming && text.trim() && (
+        <div className="cb-msg-actions">
+          <button
+            type="button"
+            className={`cb-msg-action ${copied ? 'is-copied' : ''}`}
+            aria-label={t('stream.copyMessage')}
+            title={t('stream.copyMessage')}
+            onClick={async () => {
+              await navigator.clipboard.writeText(text).catch(() => {});
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1400);
+            }}
+          >
+            <Icon name={copied ? 'check' : 'copy'} className="size-3.5" />
+            <span>{t(copied ? 'stream.copied' : 'stream.copyMessage')}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+function tailLines(text: string, maxLines = 8): string {
+  const trimmed = text.replace(/\s+$/, '');
+  if (!trimmed) return '';
+  const lines = trimmed.split('\n');
+  return lines.length <= maxLines ? trimmed : lines.slice(-maxLines).join('\n');
 }
 
-function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal }) {
+const Commands = memo(function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((c) => c.status === 'in_progress');
   const stopped = !running && items.some((c) => c.status === 'stopped');
@@ -307,19 +499,45 @@ function Commands({ items, foldSignal }: { items: Cmd[]; foldSignal?: FoldSignal
       : items.length === 1 && stopped
         ? t('wb.cmdStopped')
         : t('agent.cmdsDone', { n: items.length });
+
+  const activeCmd = running ? [...items].reverse().find((c) => c.status === 'in_progress') : undefined;
+  const liveTail = activeCmd ? tailLines(activeCmd.aggregated_output, 8) : '';
+
+  const preview = activeCmd ? (
+    <div className="cb-cmd-live-preview">
+      <code className="cmd-line">$ {activeCmd.command}</code>
+      {liveTail && (
+        <pre className="cmd-output cb-cmd-tail">
+          <AnsiOutput text={liveTail} />
+        </pre>
+      )}
+    </div>
+  ) : undefined;
+
   return (
-    <Fold icon="terminal" label={label} running={running} failed={failed} foldSignal={foldSignal}>
+    <Fold icon="terminal" label={label} running={running} failed={failed} foldSignal={foldSignal} preview={preview}>
       {items.map((c) => (
         <div key={c.id} className="cmd">
-          <code className="cmd-line">{c.command}</code>
-          {c.aggregated_output.trim() && <pre className="cmd-output">{c.aggregated_output.trim()}</pre>}
+          <div className="cb-cmd-row-head">
+            <code className="cmd-line flex-1">$ {c.command}</code>
+            {c.status !== 'in_progress' && c.exit_code !== null && (
+              <span className={`cb-cmd-exit ${c.exit_code === 0 ? 'is-ok' : 'is-fail'}`}>
+                {c.exit_code === 0 ? t('cmd.exitOk') : t('cmd.exitFail', { code: c.exit_code })}
+              </span>
+            )}
+          </div>
+          {c.aggregated_output.trim() && (
+            <pre className="cmd-output">
+              <AnsiOutput text={c.aggregated_output.trim()} />
+            </pre>
+          )}
         </div>
       ))}
     </Fold>
   );
-}
+});
 
-function Explores({ items, foldSignal }: { items: ExploreItem[]; foldSignal?: FoldSignal }) {
+const Explores = memo(function Explores({ items, foldSignal }: { items: ExploreItem[]; foldSignal?: FoldSignal }) {
   const { t } = useI18n();
   const running = items.some((x) => x.status === 'in_progress');
   const failedCount = items.filter((x) => x.status === 'failed').length;
@@ -342,9 +560,30 @@ function Explores({ items, foldSignal }: { items: ExploreItem[]; foldSignal?: Fo
       </ul>
     </Fold>
   );
-}
+});
 
-function Files({
+const InlineUnifiedDiff = memo(function InlineUnifiedDiff({ diff }: { diff: string }) {
+  const lines = useMemo(() => diff.split('\n'), [diff]);
+  return (
+    <div className="cb-inline-diff">
+      {lines.map((line, i) => {
+        const isAdd = line.startsWith('+') && !line.startsWith('+++');
+        const isDel = line.startsWith('-') && !line.startsWith('---');
+        const isHunk = line.startsWith('@@');
+        return (
+          <div
+            key={i}
+            className={`cb-inline-diff-line ${isAdd ? 'is-add' : isDel ? 'is-del' : isHunk ? 'is-hunk' : ''}`}
+          >
+            {line || ' '}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+const Files = memo(function Files({
   items,
   onInspectFile,
   foldSignal,
@@ -354,54 +593,106 @@ function Files({
   foldSignal?: FoldSignal;
 }) {
   const { t } = useI18n();
+  const [openDiffs, setOpenDiffs] = useState<Record<string, boolean>>({});
   const running = items.some((f) => f.status === 'in_progress');
-  const changes = items.flatMap((f) => f.changes);
-  const paths = new Set(changes.map((c) => c.path));
+  const changes = useMemo(() => items.flatMap((f) => f.changes), [items]);
+  const paths = useMemo(() => new Set(changes.map((c) => c.path)), [changes]);
+  const totals = useMemo(() => {
+    let add = 0;
+    let del = 0;
+    for (const c of changes) {
+      if (typeof c.additions === 'number') add += c.additions;
+      if (typeof c.deletions === 'number') del += c.deletions;
+    }
+    return { add, del };
+  }, [changes]);
+
+  const meta =
+    totals.add > 0 || totals.del > 0 ? (
+      <span className="cb-file-stats">
+        {totals.add > 0 && <em className="is-add">+{totals.add}</em>}
+        {totals.del > 0 && <em className="is-del">-{totals.del}</em>}
+      </span>
+    ) : undefined;
+
   return (
     <Fold
       icon="file"
       label={running ? t('agent.filesRunning') : t('agent.filesDone', { n: paths.size })}
+      meta={meta}
       running={running}
       failed={items.some((f) => f.status === 'failed')}
       foldSignal={foldSignal}
     >
       <ul className="file-list">
-        {changes.map((c, i) => (
-          <li key={i}>
-            <span className={`change-kind ${c.kind}`}>{t(`change.${c.kind}` as MessageKey)}</span>
-            {onInspectFile ? (
-              <button
-                type="button"
-                className="min-w-0 truncate text-left hover:underline cursor-pointer"
-                onClick={() => onInspectFile(c.path)}
-              >
-                <code>{c.path}</code>
-              </button>
-            ) : (
-              <code>{c.path}</code>
-            )}
-          </li>
-        ))}
+        {changes.map((c, i) => {
+          const rowKey = `${c.path}:${i}`;
+          const hasDiff = Boolean(c.diff && c.diff.trim());
+          const diffOpen = Boolean(openDiffs[rowKey]);
+          return (
+            <li key={rowKey} className="cb-file-change-entry">
+              <div className="cb-file-change-row">
+                <span className={`change-kind ${c.kind}`}>{t(`change.${c.kind}` as MessageKey)}</span>
+                {onInspectFile ? (
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 truncate text-left hover:underline cursor-pointer"
+                    title={t('file.openInspector')}
+                    onClick={() => onInspectFile(c.path)}
+                  >
+                    <code>{c.path}</code>
+                  </button>
+                ) : (
+                  <code className="min-w-0 flex-1">{c.path}</code>
+                )}
+                {(typeof c.additions === 'number' || typeof c.deletions === 'number') && (
+                  <span className="cb-file-stats">
+                    {(c.additions ?? 0) > 0 && <em className="is-add">+{c.additions}</em>}
+                    {(c.deletions ?? 0) > 0 && <em className="is-del">-{c.deletions}</em>}
+                  </span>
+                )}
+                {hasDiff && (
+                  <button
+                    type="button"
+                    className={`cb-file-diff-btn ${diffOpen ? 'is-on' : ''}`}
+                    onClick={() => setOpenDiffs((m) => ({ ...m, [rowKey]: !m[rowKey] }))}
+                  >
+                    {t('file.viewDiff')}
+                  </button>
+                )}
+              </div>
+              {hasDiff && diffOpen && <InlineUnifiedDiff diff={c.diff!} />}
+            </li>
+          );
+        })}
       </ul>
     </Fold>
   );
-}
+});
 
-function Item({
+const Item = memo(function Item({
   item,
   live,
   onAnswer,
+  onOpenFile,
   foldSignal,
 }: {
   item: AgentItem;
   live: boolean;
   onAnswer: OnAnswer;
+  onOpenFile?: (path: string) => void;
   foldSignal?: FoldSignal;
 }) {
   const { t } = useI18n();
   switch (item.type) {
     case 'agent_message':
-      return <Markdown text={item.text} />;
+      return (
+        <AgentMessage
+          text={item.text}
+          streaming={live && item.status === 'in_progress'}
+          onInspectFile={onOpenFile}
+        />
+      );
     case 'reasoning':
       return <Thinking item={item} live={live} foldSignal={foldSignal} />;
     case 'question':
@@ -439,25 +730,60 @@ function Item({
     default:
       return null;
   }
-}
+});
 
-function BlockView({
-  block,
-  live,
-  onAnswer,
-  onInspectFile,
-  foldSignal,
-}: {
-  block: Block;
-  live: boolean;
-  onAnswer: OnAnswer;
-  onInspectFile?: (path: string) => void;
-  foldSignal?: FoldSignal;
-}) {
-  if (block.kind === 'commands') return <Commands items={block.items} foldSignal={foldSignal} />;
-  if (block.kind === 'files') return <Files items={block.items} onInspectFile={onInspectFile} foldSignal={foldSignal} />;
-  if (block.kind === 'explores') return <Explores items={block.items} foldSignal={foldSignal} />;
-  return <Item item={block.item} live={live} onAnswer={onAnswer} foldSignal={foldSignal} />;
+const BlockView = memo(
+  function BlockView({
+    block,
+    live,
+    onAnswer,
+    onInspectFile,
+    onOpenFile,
+    foldSignal,
+  }: {
+    block: Block;
+    live: boolean;
+    onAnswer: OnAnswer;
+    onInspectFile?: (path: string) => void;
+    onOpenFile?: (path: string) => void;
+    foldSignal?: FoldSignal;
+  }) {
+    if (block.kind === 'commands') return <Commands items={block.items} foldSignal={foldSignal} />;
+    if (block.kind === 'files') return <Files items={block.items} onInspectFile={onInspectFile} foldSignal={foldSignal} />;
+    if (block.kind === 'explores') return <Explores items={block.items} foldSignal={foldSignal} />;
+    return <Item item={block.item} live={live} onAnswer={onAnswer} onOpenFile={onOpenFile} foldSignal={foldSignal} />;
+  },
+  (prev, next) => {
+    if (
+      prev.live !== next.live ||
+      prev.foldSignal !== next.foldSignal ||
+      prev.onAnswer !== next.onAnswer ||
+      prev.onInspectFile !== next.onInspectFile ||
+      prev.onOpenFile !== next.onOpenFile ||
+      prev.block.kind !== next.block.kind
+    ) {
+      return false;
+    }
+    if (prev.block.kind === 'single' && next.block.kind === 'single') {
+      return prev.block.item === next.block.item;
+    }
+    if (prev.block.kind !== 'single' && next.block.kind !== 'single') {
+      const a = prev.block.items;
+      const b = next.block.items;
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+    return false;
+  },
+);
+
+function blockKey(block: Block, fallbackIndex: number): string {
+  if (block.kind === 'single') return `s:${block.item.id}`;
+  const firstId = block.items[0]?.id;
+  return firstId ? `${block.kind[0]}:${firstId}` : `${block.kind}:${fallbackIndex}`;
 }
 
 function Failure({ turn, onSignIn }: { turn: Turn; onSignIn: () => void }) {
@@ -501,11 +827,12 @@ function turnHasFoldables(blocks: Block[], live: boolean): boolean {
   });
 }
 
-function TurnView({
+const TurnView = memo(function TurnView({
   turn,
   onSignIn,
   onAnswer,
   onInspectFile,
+  onOpenFile,
   onStop,
   foldSignal,
   onToggleFolds,
@@ -514,14 +841,17 @@ function TurnView({
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
   onStop?: () => void;
   foldSignal: FoldSignal;
   onToggleFolds: () => void;
 }) {
   const { t } = useI18n();
   // Models sometimes send a whitespace-only message before the real one; it would only leave a gap.
-  const shown = turn.items.filter((x) => !(x.type === 'agent_message' && !x.text.trim()));
-  const blocks = useMemo(() => toBlocks(shown), [shown]);
+  const blocks = useMemo(() => {
+    const shown = turn.items.filter((x) => !(x.type === 'agent_message' && !x.text.trim()));
+    return toBlocks(shown);
+  }, [turn.items]);
   const live = turn.status === 'running';
   const hasFolds = useMemo(() => turnHasFoldables(blocks, live), [blocks, live]);
 
@@ -538,12 +868,13 @@ function TurnView({
         {turn.prompt && <p>{turn.prompt}</p>}
       </div>
       {blocks.map((b, i) => (
-        <div key={i} className="turn-block">
+        <div key={blockKey(b, i)} className="turn-block">
           <BlockView
             block={b}
             live={live}
             onAnswer={onAnswer}
             onInspectFile={onInspectFile}
+            onOpenFile={onOpenFile}
             foldSignal={foldSignal}
           />
         </div>
@@ -566,13 +897,14 @@ function TurnView({
       {turn.status === 'failed' && turn.failure && <Failure turn={turn} onSignIn={onSignIn} />}
     </div>
   );
-}
+});
 
 export function Conversation({
   session,
   onSignIn,
   onAnswer,
   onInspectFile,
+  onOpenFile,
   onStop,
   isPrimary = true,
 }: {
@@ -580,11 +912,38 @@ export function Conversation({
   onSignIn: () => void;
   onAnswer: OnAnswer;
   onInspectFile?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
   onStop?: () => void;
   isPrimary?: boolean;
 }) {
+  const { t } = useI18n();
   const scroller = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const scrollRaf = useRef<number | null>(null);
+  const [showJump, setShowJump] = useState(false);
+
+  // Stabilize callback references so React.memo(TurnView) skips historical turns during streaming.
+  const onSignInRef = useRef(onSignIn);
+  onSignInRef.current = onSignIn;
+  const onAnswerRef = useRef(onAnswer);
+  onAnswerRef.current = onAnswer;
+  const onInspectFileRef = useRef(onInspectFile);
+  onInspectFileRef.current = onInspectFile;
+  const onOpenFileRef = useRef(onOpenFile);
+  onOpenFileRef.current = onOpenFile;
+  const onStopRef = useRef(onStop);
+  onStopRef.current = onStop;
+
+  const stableSignIn = useCallback(() => onSignInRef.current(), []);
+  const stableAnswer = useCallback<OnAnswer>((req, ans) => onAnswerRef.current(req, ans), []);
+  const hasInspectFile = Boolean(onInspectFile);
+  const stableInspectFile = useCallback((path: string) => onInspectFileRef.current?.(path), []);
+  const hasOpenFile = Boolean(onOpenFile);
+  const stableOpenFile = useCallback((path: string) => onOpenFileRef.current?.(path), []);
+  const hasStop = Boolean(onStop);
+  const stableStop = useCallback(() => onStopRef.current?.(), []);
+
   const last = session.turns[session.turns.length - 1];
   const isRunning = last?.status === 'running';
   const [foldSignal, setFoldSignal] = useState<FoldSignal>({
@@ -592,6 +951,32 @@ export function Conversation({
     open: false,
     sessionId: session.id,
   });
+
+  const scheduleStickToBottom = useCallback(() => {
+    if (!pinned.current) return;
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      const el = scroller.current;
+      if (el && pinned.current) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (scrollRaf.current !== null) return;
+    scrollRaf.current = window.requestAnimationFrame(() => {
+      scrollRaf.current = null;
+      const el = scroller.current;
+      if (el && pinned.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, []);
+
+  const jumpToBottom = useCallback(() => {
+    pinned.current = true;
+    setShowJump(false);
+    const el = scroller.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  }, []);
 
   const toggleAllFolds = useCallback(() => {
     setFoldSignal((prev) => ({
@@ -641,39 +1026,70 @@ export function Conversation({
     return () => document.removeEventListener('keydown', onKey);
   }, [isPrimary, isRunning, onStop, toggleAllFolds]);
 
-  // Follow the output while the reader is at the bottom; leave them be if they scrolled up.
+  // Observe column height changes (code blocks, expanded cards, streaming growth) to stay smoothly pinned.
   useEffect(() => {
-    const el = scroller.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  });
+    const col = columnRef.current;
+    if (!col || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (pinned.current) scheduleStickToBottom();
+    });
+    ro.observe(col);
+    return () => {
+      ro.disconnect();
+      if (scrollRaf.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(scrollRaf.current);
+        scrollRaf.current = null;
+      }
+    };
+  }, [scheduleStickToBottom]);
+
   useEffect(() => {
     pinned.current = true;
-  }, [session.id, session.turns.length]);
+    setShowJump(false);
+    scheduleStickToBottom();
+  }, [session.id, session.turns.length, scheduleStickToBottom]);
+
+  // Also follow streaming turn updates when ResizeObserver is absent (e.g. unit tests) or between ticks.
+  useEffect(() => {
+    if (pinned.current) scheduleStickToBottom();
+  }, [last, scheduleStickToBottom]);
 
   return (
-    <div
-      ref={scroller}
-      className="conversation"
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-      }}
-    >
-      <div className="conversation-column">
-        {session.turns.map((turn, i) => (
-          <TurnView
-            key={`${session.id}-${i}`}
-            turn={turn}
-            onSignIn={onSignIn}
-            onAnswer={onAnswer}
-            onInspectFile={onInspectFile}
-            onStop={i === session.turns.length - 1 ? onStop : undefined}
-            foldSignal={foldSignal}
-            onToggleFolds={toggleAllFolds}
-          />
-        ))}
-        {last && <div className="h-2" />}
+    <div className="conversation-stage">
+      <div
+        ref={scroller}
+        className="conversation"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const atBottom = dist < 48;
+          pinned.current = atBottom;
+          setShowJump(dist > 140);
+        }}
+      >
+        <div ref={columnRef} className="conversation-column">
+          {session.turns.map((turn, i) => (
+            <TurnView
+              key={`${session.id}-${i}`}
+              turn={turn}
+              onSignIn={stableSignIn}
+              onAnswer={stableAnswer}
+              onInspectFile={hasInspectFile ? stableInspectFile : undefined}
+              onOpenFile={hasOpenFile ? stableOpenFile : undefined}
+              onStop={hasStop && i === session.turns.length - 1 ? stableStop : undefined}
+              foldSignal={foldSignal}
+              onToggleFolds={toggleAllFolds}
+            />
+          ))}
+          {last && <div className="h-2" />}
+        </div>
       </div>
+      {showJump && (
+        <button type="button" className="cb-jump-bottom" onClick={jumpToBottom}>
+          <Icon name="arrowDown" className="size-3.5" />
+          <span>{t(isRunning ? 'stream.newOutput' : 'stream.jumpBottom')}</span>
+        </button>
+      )}
     </div>
   );
 }

@@ -55,6 +55,7 @@ export function InspectorDrawer({
   agentBusy = false,
   tab,
   focusDiffFile,
+  focusOpenFile,
   onTabChange,
   onClose,
   onSendReviewToAgent,
@@ -68,6 +69,7 @@ export function InspectorDrawer({
   agentBusy?: boolean;
   tab: InspectorTab;
   focusDiffFile?: { seq: number; path: string } | null;
+  focusOpenFile?: { seq: number; path: string } | null;
   onTabChange: (t: InspectorTab) => void;
   onClose: () => void;
   onSendReviewToAgent: (formattedPrompt: string) => Promise<boolean> | boolean;
@@ -85,6 +87,7 @@ export function InspectorDrawer({
   const fileReadReqRef = useRef(0);
   const pendingFocusPathRef = useRef<string | null>(null);
   const consumedFocusSeqRef = useRef(0);
+  const consumedOpenFileSeqRef = useRef(0);
   const onGitCountChangeRef = useRef(onGitCountChange);
   onGitCountChangeRef.current = onGitCountChange;
   // Preserves unsaved file drafts and diff review comments per workdir so mid-turn workspace switches never discard them (M06).
@@ -315,6 +318,22 @@ export function InspectorDrawer({
     pendingFocusPathRef.current = focusDiffFile.path;
   }, [focusDiffFile, gitInfo, gitBusy, matchDiffPath]);
 
+  const handleOpenFileRef = useRef<(entry: WorkbenchFileEntry) => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    if (!focusOpenFile || focusOpenFile.seq <= consumedOpenFileSeqRef.current) return;
+    if (!workdir || worktreePending) return;
+    consumedOpenFileSeqRef.current = focusOpenFile.seq;
+    const normalized = normalizeRelPath(focusOpenFile.path).replace(/^\.\//, '');
+    if (!normalized) return;
+    void handleOpenFileRef.current({
+      name: normalized.split('/').pop() || normalized,
+      rel_path: normalized,
+      is_dir: false,
+      size: 0,
+    });
+  }, [focusOpenFile, workdir, worktreePending]);
+
   useEffect(() => {
     if (workdir && tab === 'diff') void loadGit();
   }, [refreshTrigger, tab, workdir, loadGit]);
@@ -402,6 +421,7 @@ export function InspectorDrawer({
       if (reqId === fileReadReqRef.current) setFilesBusy(false);
     }
   }
+  handleOpenFileRef.current = handleOpenFile;
 
   function handleEditContent(nextContent: string) {
     setOpenDoc((cur) => {

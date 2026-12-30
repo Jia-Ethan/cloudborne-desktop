@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   agentApi,
   applyEvent,
+  applyEvents,
   confirmsTurnPersistence,
   isScratchPath,
   isTurnAwaitingInput,
@@ -422,6 +423,98 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const splitSelectSeqRef = useRef(0);
   const sessionTurnEpochRef = useRef<Record<string, number>>({});
 
+  type DeltaEvent = Extract<AgentEvent, { type: 'delta' }>;
+  const deltaQueueRef = useRef<{
+    rafId: number | null;
+    batches: Map<string, { scope: string | number | null; events: DeltaEvent[] }>;
+  }>({ rafId: null, batches: new Map() });
+
+  const clearDeltaQueue = useCallback(() => {
+    const q = deltaQueueRef.current;
+    if (q.rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(q.rafId);
+    }
+    q.rafId = null;
+    q.batches.clear();
+  }, []);
+
+  const flushAllDeltas = useCallback(() => {
+    const q = deltaQueueRef.current;
+    q.rafId = null;
+    if (q.batches.size === 0) return;
+    const activeScope = accountKeyRef.current;
+    const entries = [...q.batches.entries()];
+    q.batches.clear();
+    const activeEntries = entries.filter(([, batch]) => batch.scope === activeScope && batch.events.length > 0);
+    if (activeEntries.length === 0) return;
+    setOpen((o) => {
+      let changed = false;
+      const next = { ...o };
+      for (const [sessionId, batch] of activeEntries) {
+        const s = next[sessionId];
+        if (!s || s.turns.length === 0) continue;
+        const turns = s.turns.slice();
+        turns[turns.length - 1] = applyEvents(turns[turns.length - 1], batch.events);
+        next[sessionId] = { ...s, turns };
+        changed = true;
+      }
+      return changed ? next : o;
+    });
+  }, []);
+
+  const flushDeltasFor = useCallback((sessionId: string, scope: string | number | null) => {
+    const q = deltaQueueRef.current;
+    const batch = q.batches.get(sessionId);
+    if (!batch) return;
+    q.batches.delete(sessionId);
+    if (q.batches.size === 0 && q.rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(q.rafId);
+      q.rafId = null;
+    }
+    if (batch.scope !== scope || accountKeyRef.current !== scope || batch.events.length === 0) return;
+    setOpen((o) => {
+      const s = o[sessionId];
+      if (!s || s.turns.length === 0) return o;
+      const turns = s.turns.slice();
+      turns[turns.length - 1] = applyEvents(turns[turns.length - 1], batch.events);
+      return { ...o, [sessionId]: { ...s, turns } };
+    });
+  }, []);
+
+  const enqueueDelta = useCallback(
+    (sessionId: string, scope: string | number | null, event: DeltaEvent) => {
+      if (accountKeyRef.current !== scope) return;
+      if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        setOpen((o) => {
+          const s = o[sessionId];
+          if (!s || s.turns.length === 0) return o;
+          const turns = s.turns.slice();
+          turns[turns.length - 1] = applyEvent(turns[turns.length - 1], event);
+          return { ...o, [sessionId]: { ...s, turns } };
+        });
+        return;
+      }
+      const q = deltaQueueRef.current;
+      let batch = q.batches.get(sessionId);
+      if (!batch || batch.scope !== scope) {
+        batch = { scope, events: [] };
+        q.batches.set(sessionId, batch);
+      }
+      const last = batch.events[batch.events.length - 1];
+      if (last && last.id === event.id && last.item_type === event.item_type && last.field === event.field) {
+        batch.events[batch.events.length - 1] = { ...last, text: last.text + event.text };
+      } else {
+        batch.events.push(event);
+      }
+      if (q.rafId === null) {
+        q.rafId = window.requestAnimationFrame(flushAllDeltas);
+      }
+    },
+    [flushAllDeltas],
+  );
+
+  useEffect(() => clearDeltaQueue, [clearDeltaQueue]);
+
   const syncQueueState = useCallback(() => {
     setQueuedSteers(queueCtl.current!.snapshotAllVisible(accountKeyRef.current));
     bump((n) => n + 1);
@@ -452,6 +545,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   }, []);
 
   useEffect(() => {
+    clearDeltaQueue();
     const gen = ++genRef.current;
     primarySelectSeqRef.current++;
     splitSelectSeqRef.current++;
@@ -1033,6 +1127,11 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           (e) => {
             if (settledOnce) return;
             if (confirmsTurnPersistence(e)) turnPersisted = true;
+            if (e.type === 'delta') {
+              enqueueDelta(id, scope, e);
+              return;
+            }
+            flushDeltasFor(id, scope);
             if (e.type === 'failed') return fail(e);
             if (e.type === 'done' || e.type === 'stopped') {
               if (accountKeyRef.current === scope) {

@@ -46,6 +46,7 @@ export function WorkbenchView({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('diff');
   const [focusDiffFile, setFocusDiffFile] = useState<{ seq: number; path: string } | null>(null);
+  const [focusOpenFile, setFocusOpenFile] = useState<{ seq: number; path: string } | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [gitChangedCount, setGitChangedCount] = useState(0);
   const toolbarRef = useRef<HTMLElement>(null);
@@ -104,6 +105,7 @@ export function WorkbenchView({
 
   useEffect(() => {
     setFocusDiffFile(null);
+    setFocusOpenFile(null);
   }, [effectiveWorkdir]);
 
   useEffect(() => {
@@ -130,6 +132,13 @@ export function WorkbenchView({
   function inspectChangedFile(path: string) {
     setFocusDiffFile((prev) => ({ seq: (prev?.seq ?? 0) + 1, path }));
     setInspectorTab('diff');
+    setInspectorOpen(true);
+  }
+
+  function openReferencedFile(path: string) {
+    if (!effectiveWorkdir || worktreePending) return;
+    setFocusOpenFile((prev) => ({ seq: (prev?.seq ?? 0) + 1, path }));
+    setInspectorTab('files');
     setInspectorOpen(true);
   }
 
@@ -412,6 +421,7 @@ export function WorkbenchView({
                 onSignIn={onSignIn}
                 onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
                 onInspectFile={inspectChangedFile}
+                onOpenFile={openReferencedFile}
                 onStop={() => agent.stop(session.id)}
                 isPrimary
               />
@@ -476,6 +486,9 @@ export function WorkbenchView({
                   onInspectFile={
                     splitSession.workdir && splitSession.workdir === effectiveWorkdir ? inspectChangedFile : undefined
                   }
+                  onOpenFile={
+                    splitSession.workdir && splitSession.workdir === effectiveWorkdir ? openReferencedFile : undefined
+                  }
                   onStop={() => agent.stop(splitSession.id)}
                   isPrimary={false}
                 />
@@ -495,6 +508,7 @@ export function WorkbenchView({
             agentBusy={primaryRunning}
             tab={inspectorTab}
             focusDiffFile={focusDiffFile}
+            focusOpenFile={focusOpenFile}
             onTabChange={setInspectorTab}
             onClose={() => setInspectorOpen(false)}
             onSendReviewToAgent={(reviewPrompt) =>

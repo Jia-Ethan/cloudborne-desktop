@@ -29,7 +29,13 @@ export type AgentItem =
   | {
       id: string;
       type: 'file_change';
-      changes: { path: string; kind: 'add' | 'delete' | 'update' }[];
+      changes: {
+        path: string;
+        kind: 'add' | 'delete' | 'update';
+        diff?: string;
+        additions?: number;
+        deletions?: number;
+      }[];
       status: 'in_progress' | 'completed' | 'failed';
     }
   | {
@@ -396,6 +402,93 @@ export function applyEvent(turn: Turn, e: AgentEvent): Turn {
     case 'failed':
       return { ...turn, status: 'failed', runtime: undefined, activity: undefined, failure: { kind: e.kind, message: e.message } };
   }
+}
+
+/** Applies a coalesced batch of events to a turn in a single immutable pass. */
+export function applyEvents(turn: Turn, events: readonly AgentEvent[]): Turn {
+  let next = turn;
+  for (const e of events) {
+    next = applyEvent(next, e);
+  }
+  return next;
+}
+
+/**
+ * Extracts a clean one-line summary from model reasoning text for the collapsed
+ * thinking pill ("Thought for Ns · <summary>"). Prefers a markdown bold/heading
+ * phrase when present, otherwise takes the first meaningful clause.
+ */
+export function extractThinkingSummary(raw: string, maxChars = 64): string {
+  const text = raw.trim();
+  if (!text) return '';
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Prefer the first standalone bold heading (**Checking config**) or ATX heading (### Plan).
+  let candidate = '';
+  for (const line of lines.slice(0, 6)) {
+    const boldHeading = line.match(/^\*\*([^*]{2,90})\*\*[.:：。!?！？]*$/);
+    if (boldHeading) {
+      candidate = boldHeading[1];
+      break;
+    }
+    const atxHeading = line.match(/^#{1,6}\s+(.+)$/);
+    if (atxHeading) {
+      candidate = atxHeading[1];
+      break;
+    }
+  }
+  if (!candidate) {
+    candidate = lines[0] ?? '';
+  }
+
+  // Strip lightweight Markdown syntax so the pill stays clean plain text.
+  const cleaned = candidate
+    .replace(/^[-*+]\s+/, '')
+    .replace(/^\d+[.)]\s+/, '')
+    .replace(/^>\s*/, '')
+    .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Recognizes likely relative workspace file paths inside inline code (such as
+ * `src/components/Markdown.tsx` or `src-tauri/src/agent/protocol.rs:758`) and
+ * returns the normalized file path without trailing line/column suffixes.
+ */
+export function parseInlineFilePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 220 || /\s/.test(trimmed)) return null;
+  if (/^[a-z]+:\/\//i.test(trimmed) || trimmed.startsWith('http:') || trimmed.startsWith('mailto:')) return null;
+  if (trimmed.includes('..') || trimmed.startsWith('/') || trimmed.startsWith('~') || trimmed.startsWith('-')) return null;
+
+  const stripped = trimmed.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
+  if (!stripped || stripped.startsWith('.') && !stripped.includes('/')) return null;
+
+  // Require either a directory separator + file extension or a known source filename with extension.
+  const hasSlash = stripped.includes('/');
+  const extMatch = stripped.match(/\.([a-zA-Z0-9]{1,10})$/);
+  if (!extMatch) return null;
+  const ext = extMatch[1].toLowerCase();
+  const CODE_EXTS = new Set([
+    'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'rs', 'go', 'py', 'rb', 'java', 'kt', 'swift',
+    'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'php', 'css', 'scss', 'less', 'html', 'htm', 'vue', 'svelte',
+    'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'md', 'mdx', 'txt', 'sql', 'sh', 'zsh', 'bash', 'ps1',
+    'xml', 'svg', 'env', 'lock', 'cfg', 'conf', 'dockerfile', 'prisma', 'graphql', 'proto',
+  ]);
+  if (!CODE_EXTS.has(ext)) return null;
+  if (!hasSlash && !/^[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/.test(stripped)) return null;
+  if (!/^[A-Za-z0-9_@./-]+$/.test(stripped)) return null;
+  return stripped.replace(/^\.\//, '');
 }
 
 /** What the conversation view draws: runs of commands, file edits or code reads fold into one row. */
