@@ -2087,6 +2087,15 @@ pub async fn git_commit(root: &Path, message: &str, stage_all: bool) -> Result<G
     if stage_all { git_stage(&root, None).await?; }
     let status_before = status(&root).await?;
     if status_before.staged_count == 0 { return Err(fail("No staged changes to commit")); }
+    // Verify the full Git index directly so hidden sensitive paths staged externally
+    // can never be silently committed alongside visible changes.
+    let staged_raw = checked(git(&root, &["diff", "--cached", "--name-only", "-z"]).await?)?;
+    if staged_raw.ends_with("[truncated]") {
+        return Err(fail("Too many staged changes to verify safely before commit"));
+    }
+    if staged_raw.split_terminator('\0').any(|p| sensitive(Path::new(p))) {
+        return Err(fail("Refusing to commit while a sensitive file is staged in the Git index"));
+    }
     checked(git(&root, &["commit", "-m", message]).await?)?;
     let hash = checked(git(&root, &["rev-parse", "--short", "HEAD"]).await?)?.trim().to_owned();
     let status = status(&root).await?;
@@ -2500,6 +2509,28 @@ mod tests {
         let unborn_status = status(&unborn_root).await.unwrap();
         assert_eq!(unborn_status.staged_count, 0);
         assert!(unborn_root.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn git_commit_refuses_when_sensitive_file_is_already_staged_in_index() {
+        let (_tmp, root) = git_test_repo().await;
+        let head_before = checked(git(&root, &["rev-parse", "HEAD"]).await.unwrap()).unwrap();
+        fs::write(root.join(".env"), "TOKEN=top-secret\n").unwrap();
+        fs::write(root.join("normal.txt"), "hello\n").unwrap();
+        // Simulate an external `git add .env` putting a sensitive file into the index.
+        checked(git(&root, &["add", "--", ".env"]).await.unwrap()).unwrap();
+        git_stage(&root, Some(&["normal.txt".into()])).await.unwrap();
+        for stage_all in [false, true] {
+            let err = git_commit(&root, "should block", stage_all).await.unwrap_err();
+            assert!(err.to_string().contains("sensitive"), "{err}");
+        }
+        let head_after = checked(git(&root, &["rev-parse", "HEAD"]).await.unwrap()).unwrap();
+        assert_eq!(head_before, head_after);
+        // Once the sensitive file is unstaged externally, committing normal.txt succeeds.
+        checked(git(&root, &["reset", "-q", "HEAD", "--", ".env"]).await.unwrap()).unwrap();
+        let committed = git_commit(&root, "safe commit", false).await.unwrap();
+        assert!(!committed.hash.is_empty());
+        assert_ne!(checked(git(&root, &["rev-parse", "HEAD"]).await.unwrap()).unwrap(), head_before);
     }
 
     #[cfg(unix)]
