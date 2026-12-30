@@ -1,8 +1,8 @@
 //! Wire adapters for the built-in agent. Only the current turn needs provider
 //! tool call IDs, signatures and reasoning context. Keep them out of history.
 use super::{store, Attachment, Prepared, SendOptions, SteerOptions};
-use crate::error::{Error, Result};
 use base64::Engine;
+use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::LazyLock, time::Duration};
@@ -20,9 +20,7 @@ pub enum Event {
         model: Option<String>,
     },
     /// The Codex runtime is being downloaded; `percent` is None before the size is known.
-    Runtime {
-        percent: Option<u8>,
-    },
+    Runtime { percent: Option<u8> },
     Activity {
         phase: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,26 +29,14 @@ pub enum Event {
         target: Option<String>,
         streamed_chars: usize,
     },
-    Item {
-        item: Value,
-    },
-    SteerConsumed {
-        ids: Vec<String>,
-    },
+    Item { item: Value },
+    SteerConsumed { ids: Vec<String> },
     /// Streamed text for an item: `field` of the item with `id` grows by
     /// `text`, and the item is created with `item_type` if it isn't there yet.
-    Delta {
-        id: String,
-        item_type: &'static str,
-        field: &'static str,
-        text: String,
-    },
+    Delta { id: String, item_type: &'static str, field: &'static str, text: String },
     Done,
     Stopped,
-    Failed {
-        kind: &'static str,
-        message: String,
-    },
+    Failed { kind: &'static str, message: String },
 }
 
 impl Event {
@@ -137,7 +123,7 @@ fn stream_failure(v: &Value, api_key: &str) -> Error {
         .or_else(|| v["response"]["incomplete_details"]["reason"].as_str())
         .or_else(|| v["error"]["message"].as_str())
         .or_else(|| v["incomplete_details"]["reason"].as_str())
-        .map(scrub)
+        .map(|text| scrub_with_key(text, api_key))
         .filter(|s| !s.is_empty());
     if detail.is_none() {
         let stop = v["choices"][0]["finish_reason"]
@@ -151,12 +137,7 @@ fn stream_failure(v: &Value, api_key: &str) -> Error {
         }
     }
     match detail {
-        Some(mut text) => {
-            if !api_key.is_empty() {
-                text = text.replace(api_key, "[redacted]");
-            }
-            Error::Api(format!("Relay stream error: {text}"))
-        }
+        Some(text) => Error::Api(format!("Relay stream error: {text}")),
         None => invalid(),
     }
 }
@@ -165,82 +146,112 @@ fn s(v: &Value) -> &str {
 }
 
 fn effort(opts: &SendOptions) -> &'static str {
-    match opts.effort.as_str() {
-        "low" => "low",
-        "high" => "high",
-        "xhigh" => "xhigh",
-        _ => "medium",
-    }
+    match opts.effort.as_str() { "low" => "low", "high" => "high", "xhigh" => "xhigh", _ => "medium" }
 }
 
 fn claude_version(model: &str) -> Option<(u32, u32)> {
-    let nums: Vec<u32> = model
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty() && s.len() < 4)
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let nums: Vec<u32> = model.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty() && s.len() < 4).filter_map(|s| s.parse().ok()).collect();
     Some((*nums.first()?, *nums.get(1).unwrap_or(&0)))
 }
 
 fn adaptive_claude(model: &str) -> bool {
-    model.contains("mythos")
-        || claude_version(model)
-            .is_some_and(|(major, minor)| major >= 5 || (major == 4 && minor >= 6))
+    model.contains("mythos") || claude_version(model).is_some_and(|(major, minor)| major >= 5 || (major == 4 && minor >= 6))
 }
 
 // Redact before shortening or serializing so escaped whitespace or a
 // length cutoff cannot leave a token fragment in a transcript or failure.
 pub(super) fn scrub(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if rest
-            .get(..6)
-            .is_some_and(|v| v.eq_ignore_ascii_case("bearer"))
-        {
-            let tail = &rest[6..];
-            let token = tail.trim_start();
-            if token.len() < tail.len() && !token.is_empty() {
-                out.push_str("[redacted]");
-                rest = &token[token.find(char::is_whitespace).unwrap_or(token.len())..];
-                continue;
-            }
-        }
-        let start = text.len() - rest.len();
-        if let Some(key) = rest
-            .strip_prefix("sk-")
-            .filter(|_| start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric())
-        {
-            let len = key
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                .count();
-            if len > 0 || rest.starts_with("sk-") {
-                out.push_str("[redacted]");
-                rest = &key[len..];
-                continue;
-            }
-        }
-        let start = text.len() - rest.len();
-        if let Some(key) = rest
-            .strip_prefix("cb_dt_")
-            .filter(|_| start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric())
-        {
-            let len = key
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                .count();
-            if len > 0 || rest.starts_with("cb_dt_") {
-                out.push_str("[redacted]");
-                rest = &key[len..];
-                continue;
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
+    scrub_with_key(text, "")
+}
+
+pub(super) fn scrub_with_key(text: &str, api_key: &str) -> String {
+    let mut stream = StreamScrubber::default();
+    let mut out = stream.push(text, api_key);
+    out.push_str(&stream.finish());
     out
+}
+
+#[derive(Default)]
+enum Redacting {
+    #[default]
+    None,
+    Key,
+    Bearer,
+}
+
+/// Keep only an undecided prefix across chunks. Once a key is recognized,
+/// emit one marker and discard its remaining bytes, even on a later read.
+#[derive(Default)]
+pub(super) struct StreamScrubber {
+    pending: String,
+    inside_identifier: bool,
+    active: Redacting,
+}
+
+impl StreamScrubber {
+    pub fn push(&mut self, input: &str, api_key: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match self.active {
+                Redacting::Key if token_char(ch) => continue,
+                Redacting::Bearer if !ch.is_whitespace() => continue,
+                _ => self.active = Redacting::None,
+            }
+            self.pending.push(ch);
+            self.drain(&mut out, api_key, false);
+        }
+        out
+    }
+
+    fn drain(&mut self, out: &mut String, api_key: &str, finishing: bool) {
+        const PREFIXES: [&str; 2] = ["cb_dt_", "sk-"];
+        while !self.pending.is_empty() {
+            let rest = self.pending.as_str();
+            let bearer = rest.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+                && rest[6..].starts_with(char::is_whitespace);
+            let key = !self.inside_identifier && PREFIXES.iter().any(|prefix| {
+                rest.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(token_char))
+            });
+            if key || (bearer && !rest.ends_with(char::is_whitespace)) || rest == api_key {
+                out.push_str("[redacted]");
+                self.active = if bearer {
+                    Redacting::Bearer
+                } else if key {
+                    Redacting::Key
+                } else {
+                    Redacting::None
+                };
+                self.pending.clear();
+                self.inside_identifier = false;
+                return;
+            }
+            if !finishing && (bearer || api_key.starts_with(rest)
+                || "bearer".get(..rest.len()).is_some_and(|s| s.eq_ignore_ascii_case(rest))
+                || (!self.inside_identifier && PREFIXES.iter().any(|p| p.starts_with(rest))))
+            {
+                return;
+            }
+
+            // Retry every suffix, including a repeated first letter at a
+            // boundary ("ccb_dt_…" or "ssk-…"). Keep "task-list" intact.
+            let first = self.pending.remove(0);
+            let overlap = !self.inside_identifier && matches!(first, 'c' | 's')
+                && self.pending.starts_with(first);
+            self.inside_identifier = first.is_ascii_alphanumeric() && !overlap;
+            out.push(first);
+        }
+    }
+
+    pub fn finish(&mut self) -> String {
+        let mut tail = String::new();
+        self.drain(&mut tail, "", true);
+        *self = Self::default();
+        tail
+    }
+}
+
+fn token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
 }
 
 fn previous_reply(turn: &store::Turn) -> String {
@@ -255,35 +266,20 @@ fn previous_reply(turn: &store::Turn) -> String {
             }
             "question" if item["status"] == "answered" => {
                 // Only the transcript's masked values are eligible for replay.
-                let Some(answers) = item["answers"].as_object() else {
-                    continue;
-                };
+                let Some(answers) = item["answers"].as_object() else { continue };
                 for (id, values) in answers {
-                    let question = item["questions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    let question = item["questions"].as_array().into_iter().flatten()
                         .find(|q| q["id"] == id.as_str());
-                    if question.is_some_and(|q| {
-                        q["isSecret"] == true
-                            || q["is_secret"] == true
-                            || matches!(
-                                (id.as_str(), s(&q["header"])),
+                    if question.is_some_and(|q| q["isSecret"] == true || q["is_secret"] == true
+                        || matches!((id.as_str(), s(&q["header"])),
                             ("run", "Terminal" | "终端命令")
                             | ("workspace", "Workspace" | "工作区")
-                                    | ("delete", "Delete file" | "删除文件")
-                            )
-                    }) {
+                            | ("delete", "Delete file" | "删除文件"))) {
                         continue;
                     }
                     let label = question.and_then(|q| q["question"].as_str()).unwrap_or(id);
-                    let answer = values
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let answer = values.as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
                     if !answer.is_empty() {
                         parts.push(format!("User answered {label} — {answer}"));
                     }
@@ -299,27 +295,16 @@ fn previous_reply(turn: &store::Turn) -> String {
             "explore" if item["status"] != "failed" => {
                 let kind = s(&item["kind"]);
                 let target = s(&item["target"]);
-                if !target.is_empty() {
-                    parts.push(format!("Explored {kind}: {target}"));
-                }
+                if !target.is_empty() { parts.push(format!("Explored {kind}: {target}")); }
             }
             "command_execution" if item["status"] == "completed" || item["status"] == "failed" => {
                 let command = scrub(s(&item["command"]));
                 let code = item["exit_code"].as_i64().unwrap_or(-1);
                 let output = scrub(s(&item["aggregated_output"]));
                 let max = if code == 0 { 400 } else { 1200 };
-                parts.push(format!(
-                    "Command `{command}` exited {code}: {}",
-                    output.chars().take(max).collect::<String>()
-                ));
+                parts.push(format!("Command `{command}` exited {code}: {}", output.chars().take(max).collect::<String>()));
             }
-            "todo_list" => parts.push(format!(
-                "Latest todo list: {}",
-                scrub(&item.to_string())
-                    .chars()
-                    .take(1200)
-                    .collect::<String>()
-            )),
+            "todo_list" => parts.push(format!("Latest todo list: {}", scrub(&item.to_string()).chars().take(1200).collect::<String>())),
             _ => (),
         }
     }
@@ -340,9 +325,7 @@ pub(super) fn todo_result(mut todo: Value, limit: usize) -> String {
     if let Value::Array(items) = items {
         for item in items {
             let cost = item.to_string().len() + usize::from(!kept.is_empty());
-            if cost > remaining {
-                break;
-            }
+            if cost > remaining { break; }
             remaining -= cost;
             kept.push(item);
         }
@@ -351,26 +334,14 @@ pub(super) fn todo_result(mut todo: Value, limit: usize) -> String {
 }
 
 fn replay_images(session: &store::Session, model: &str) -> Vec<String> {
-    let Some(previous) = session.turns.iter().rev().nth(1) else {
-        return vec![];
-    };
-    if model.is_empty() || previous.model.as_deref() != Some(model) {
-        return vec![];
-    }
+    let Some(previous) = session.turns.iter().rev().nth(1) else { return vec![] };
+    if model.is_empty() || previous.model.as_deref() != Some(model) { return vec![] }
     // Legacy approvals didn't save the answer. Don't replay across a possible switch.
-    let switched = previous.workspace_changed.unwrap_or_else(|| {
-        previous.items.iter().any(|item| {
-            item["type"] == "question"
-                && item["questions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+    let switched = previous.workspace_changed.unwrap_or_else(|| previous.items.iter().any(|item| {
+        item["type"] == "question" && item["questions"].as_array().into_iter().flatten()
             .any(|q| q["id"] == "workspace")
-        })
-    });
-    if switched {
-        return vec![];
-    }
+    }));
+    if switched { return vec![] }
     previous.images.iter().take(4).cloned().collect()
 }
 
@@ -379,31 +350,14 @@ fn relay_detail(body: &str, api_key: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body);
     let message = match &parsed {
         Ok(value) => [
-            &value["error"]["message"],
-            &value["message"],
-            &value["error"]["detail"],
-            &value["detail"],
-            &value["error"],
-            value,
-        ]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or(""),
+            &value["error"]["message"], &value["message"], &value["error"]["detail"],
+            &value["detail"], &value["error"], value,
+        ].into_iter().filter_map(Value::as_str).find(|s| !s.trim().is_empty()).unwrap_or(""),
         Err(_) if body.starts_with(['{', '[', '<']) => "",
         Err(_) => body,
     };
-    let mut detail = scrub(message);
-    if !api_key.is_empty() {
-        detail = detail.replace(api_key, "[redacted]");
-    }
-    detail
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(512)
-        .collect()
+    let detail = scrub_with_key(message, api_key);
+    detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(512).collect()
 }
 
 async fn relay_error(mut response: reqwest::Response, api_key: &str) -> Error {
@@ -427,6 +381,7 @@ async fn relay_error(mut response: reqwest::Response, api_key: &str) -> Error {
 // enters the transcript, even when the channel is disconnected.
 pub(super) struct Activity<'a> {
     ch: &'a Channel<Event>,
+    api_key: String,
     chars: usize,
     sent: usize,
     phase: &'static str,
@@ -436,22 +391,17 @@ pub(super) struct Activity<'a> {
 
 impl<'a> Activity<'a> {
     pub fn new(ch: &'a Channel<Event>) -> Self {
-        Self {
-            ch,
-            chars: 0,
-            sent: 0,
-            phase: "",
-            tool: None,
-            target: None,
-        }
+        Self { ch, api_key: String::new(), chars: 0, sent: 0, phase: "", tool: None, target: None }
+    }
+
+    pub fn set_key(&mut self, key: &str) {
+        self.api_key.clear();
+        self.api_key.push_str(key);
     }
 
     fn update(&mut self, phase: &'static str, tool: Option<&str>, target: Option<&str>) {
-        if self.phase == phase
-            && self.tool.as_deref() == tool
-            && self.target.as_deref() == target
-            && self.chars - self.sent < 80
-        {
+        if self.phase == phase && self.tool.as_deref() == tool && self.target.as_deref() == target
+            && self.chars - self.sent < 80 {
             return;
         }
         self.phase = phase;
@@ -459,10 +409,7 @@ impl<'a> Activity<'a> {
         self.target = target.map(str::to_owned);
         self.sent = self.chars;
         let _ = self.ch.send(Event::Activity {
-            phase,
-            tool: self.tool.clone(),
-            target: self.target.clone(),
-            streamed_chars: self.chars,
+            phase, tool: self.tool.clone(), target: self.target.clone(), streamed_chars: self.chars,
         });
     }
 
@@ -479,8 +426,9 @@ impl<'a> Activity<'a> {
             "todo_write" => "thinking",
             _ => "exploring",
         };
-        let target = target.map(|v| scrub(v).chars().take(160).collect::<String>());
-        self.update(phase, Some(name), target.as_deref());
+        let target = target.map(|v| scrub_with_key(v, &self.api_key).chars().take(160).collect::<String>());
+        let name = scrub_with_key(name, &self.api_key);
+        self.update(phase, Some(&name), target.as_deref());
     }
 }
 
@@ -513,15 +461,9 @@ impl Preview {
                     if self.depth == 1 && self.key {
                         let field = &args[start..i];
                         self.capture = match name {
-                            "glob" => {
-                                field == "pattern" || (field == "path" && self.target.is_none())
-                            }
-                            "grep" => {
-                                field == "query" || (field == "path" && self.target.is_none())
-                            }
-                            "exec" | "run_command" | "exec_command" => {
-                                matches!(field, "command" | "cmd")
-                            }
+                            "glob" => field == "pattern" || (field == "path" && self.target.is_none()),
+                            "grep" => field == "query" || (field == "path" && self.target.is_none()),
+                            "exec" | "run_command" | "exec_command" => matches!(field, "command" | "cmd"),
                             _ => field == "path",
                         };
                     } else if self.depth == 1 && self.capture {
@@ -535,23 +477,15 @@ impl Preview {
                 b'"' => self.start = Some(i + 1),
                 b'{' | b'[' => {
                     self.depth += 1;
-                    if self.depth == 1 {
-                        self.key = true;
-                    }
+                    if self.depth == 1 { self.key = true; }
                 }
                 b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                b',' if self.depth == 1 => {
-                    self.key = true;
-                    self.capture = false;
-                }
+                b',' if self.depth == 1 => { self.key = true; self.capture = false; }
                 b':' if self.depth == 1 => self.key = false,
                 _ => (),
             }
         }
-        if let Some(start) = self
-            .start
-            .filter(|_| self.depth == 1 && !self.key && self.capture)
-        {
+        if let Some(start) = self.start.filter(|_| self.depth == 1 && !self.key && self.capture) {
             self.value(&args[start..]);
         }
     }
@@ -604,6 +538,7 @@ impl Call {
         activity.chars += delta.chars().count();
         if !self.name.is_empty() {
             self.preview.scan(&self.args, &self.name);
+            // Each activity replaces the entire preview, including its last character.
             activity.tool(&self.name, self.preview.target.as_deref());
         }
     }
@@ -623,15 +558,10 @@ pub(super) struct Reply {
 impl Attachment {
     pub(super) fn image_parts(&self) -> Result<(&str, &str)> {
         let (prefix, data) = self.data.split_once(";base64,").ok_or_else(invalid)?;
-        let mime = prefix
-            .strip_prefix("data:")
+        let mime = prefix.strip_prefix("data:")
             .filter(|m| m.starts_with("image/") && m.len() > "image/".len())
             .ok_or_else(invalid)?;
-        if data.is_empty()
-            || base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .is_err()
-        {
+        if data.is_empty() || base64::engine::general_purpose::STANDARD.decode(data).is_err() {
             return Err(Error::Other("Invalid base64 image".into()));
         }
         Ok((mime, data))
@@ -642,19 +572,18 @@ const MENTION_BUDGET: usize = 32 * 1024;
 
 fn extract_mentions(prompt: &str) -> impl Iterator<Item = Cow<'_, str>> {
     static MENTION: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?:^|[\s(\[（【「『])@(?:"((?:[^"\\\r\n]|\\[^\r\n])+)"|([^\s@"][^\s@]*))"#,
-        )
+        regex::Regex::new(r#"(?:^|[\s(\[（【「『])@(?:"((?:[^"\\\r\n]|\\[^\r\n])+)"|([^\s@"][^\s@]*))"#)
             .expect("mention regex")
     });
-    static ESCAPE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"\\(["\\])"#).expect("quoted mention escape"));
+    static ESCAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"\\(["\\])"#).expect("quoted mention escape")
+    });
     MENTION.captures_iter(prompt).filter_map(|caps| {
         let path = match caps.get(1) {
             Some(quoted) => ESCAPE.replace_all(quoted.as_str(), "$1"),
             None => Cow::Borrowed(caps.get(2)?.as_str().trim_end_matches([
-                '\u{60}', '"', '\'', ',', '.', ')', ']', '}', ':', ';', '!', '?', '，', '。', '）',
-                '】', '」', '』', '：', '；', '！', '？', '、', '”', '’',
+                '\u{60}', '"', '\'', ',', '.', ')', ']', '}', ':', ';', '!', '?',
+                '，', '。', '）', '】', '」', '』', '：', '；', '！', '？', '、', '”', '’',
             ])),
         };
         (!path.is_empty() && !crate::workbench::sensitive(Path::new(path.as_ref()))).then_some(path)
@@ -662,32 +591,22 @@ fn extract_mentions(prompt: &str) -> impl Iterator<Item = Cow<'_, str>> {
 }
 
 fn expand_mentions(prompt: &str, work: Option<&Path>) -> String {
-    let Some(work) = work else {
-        return prompt.to_owned();
-    };
+    let Some(work) = work else { return prompt.to_owned() };
     const OPEN: &str = "\n\n<mentioned_files>\n";
     const CLOSE: &str = "\n</mentioned_files>";
     let mut remaining = MENTION_BUDGET.saturating_sub(OPEN.len() + CLOSE.len());
     let mut files = Vec::new();
     for path in extract_mentions(prompt) {
-        if files.len() == 5 || remaining == 0 {
-            break;
-        }
+        if files.len() == 5 || remaining == 0 { break; }
         let overhead = path.len() + 1 + if files.is_empty() { 0 } else { 2 };
         let limit = remaining.saturating_sub(overhead);
-        if limit == 0 {
-            continue;
-        }
-        let Ok(file) = crate::workbench::read_limited(work, &path, limit) else {
-            continue;
-        };
+        if limit == 0 { continue; }
+        let Ok(file) = crate::workbench::read_limited(work, &path, limit) else { continue };
         let text = &file.content[..file.content.floor_char_boundary(limit)];
         remaining = remaining.saturating_sub(overhead + text.len());
         files.push(format!("{path}\n{text}"));
     }
-    if files.is_empty() {
-        return prompt.to_owned();
-    }
+    if files.is_empty() { return prompt.to_owned(); }
     format!("{prompt}{OPEN}{}{CLOSE}", files.join("\n\n"))
 }
 
@@ -713,30 +632,19 @@ impl Wire {
         let mut older = Vec::new();
         for turn in session.turns.iter().rev().skip(1) {
             let reply = previous_reply(turn);
-            if reply.is_empty() {
-                continue;
-            }
+            if reply.is_empty() { continue; }
             let user = scrub(&turn.prompt);
             if kept.len() < 6 {
                 kept.push((user, reply));
             } else {
-                older.push(format!(
-                    "Goal: {}. Reply: {}",
-                    user.chars().take(600).collect::<String>(),
-                    reply.chars().take(900).collect::<String>()
-                ));
-                if older.len() == 12 {
-                    break;
-                }
+                older.push(format!("Goal: {}. Reply: {}", user.chars().take(600).collect::<String>(), reply.chars().take(900).collect::<String>()));
+                if older.len() == 12 { break; }
             }
         }
         // Keep the six newest pairs in place. Leave room for each earlier
         // pair, even when the newest reply alone exhausts the wire budget.
         let mut remaining = 240 * 1024usize;
-        let mut reserved: usize = kept
-            .iter()
-            .map(|(user, reply)| (user.len() + reply.len()).min(4096))
-            .sum();
+        let mut reserved: usize = kept.iter().map(|(user, reply)| (user.len() + reply.len()).min(4096)).sum();
         for (user, reply) in &mut kept {
             reserved -= (user.len() + reply.len()).min(4096);
             let available = remaining - reserved;
@@ -748,10 +656,7 @@ impl Wire {
         kept.reverse();
         if !older.is_empty() {
             older.reverse();
-            let summary = format!(
-                "<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>\n",
-                older.join("\n")
-            );
+            let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>\n", older.join("\n"));
             kept[0].0.insert_str(0, &summary);
         }
         for (user, reply) in kept {
@@ -761,11 +666,7 @@ impl Wire {
         let prompt = expand_mentions(&opts.prompt, session.workdir.as_deref().map(Path::new));
         let mut images = opts.images.clone();
         if images.is_empty() {
-            images.extend(
-                replay_images(session, &opts.model)
-                    .into_iter()
-                    .map(|data| Attachment { data }),
-            );
+            images.extend(replay_images(session, &opts.model).into_iter().map(|data| Attachment { data }));
         }
         let content = self.user_content(&prompt, &images)?;
         history.push(json!({"role":"user","content":content}));
@@ -785,9 +686,7 @@ impl Wire {
             parts.push(match self {
                 Self::Chat => json!({"type":"image_url","image_url":{"url":image.data}}),
                 Self::Responses => json!({"type":"input_image","image_url":image.data}),
-                Self::Messages => {
-                    json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
-                }
+                Self::Messages => json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}),
             });
         }
         Ok(Value::Array(parts))
@@ -795,13 +694,7 @@ impl Wire {
 
     // Some(text) closes a plain or interrupted reply. None follows a complete
     // tool batch, where Messages already has an open user turn for its results.
-    pub fn steer(
-        self,
-        history: &mut Vec<Value>,
-        assistant: Option<&str>,
-        steers: &[SteerOptions],
-        work: Option<&Path>,
-    ) -> Result<()> {
+    pub fn steer(self, history: &mut Vec<Value>, assistant: Option<&str>, steers: &[SteerOptions], work: Option<&Path>) -> Result<()> {
         if let Some(text) = assistant {
             let text = if text.trim().is_empty() {
                 "[Interrupted by user to receive updated instructions.]"
@@ -838,35 +731,21 @@ impl Wire {
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
+        activity.set_key(&prep.api_key);
         let mut attempts = 0;
         loop {
             let mut visible = false;
             let before = activity.chars;
-            let result = self
-                .stream_once(prep, opts, history, system, activity, |kind, text| {
-                    if !text.is_empty() {
-                        visible = true;
-                    }
+            let result = self.stream_once(prep, opts, history, system, activity, |kind, text| {
+                if !text.is_empty() { visible = true; }
                 emit(kind, text);
-                })
-                .await;
+            }).await;
             match result {
                 Ok(reply) => return Ok(reply),
-                Err(failure)
-                    if !prep.vendor.is_empty()
-                        && attempts < 2
-                        && failure.retryable
-                        && !visible
-                        && activity.chars == before
-                        && activity.tool.is_none() =>
-                {
+                Err(failure) if !prep.vendor.is_empty() && attempts < 2
+                    && failure.retryable && !visible && activity.chars == before && activity.tool.is_none() => {
                     attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(if attempts == 1 {
-                        1000
-                    } else {
-                        2500
-                    }))
-                    .await;
+                    tokio::time::sleep(Duration::from_millis(if attempts == 1 { 1000 } else { 2500 })).await;
                 }
                 Err(failure) => return Err(failure.error),
             }
@@ -884,35 +763,19 @@ impl Wire {
     ) -> std::result::Result<Reply, StreamError> {
         activity.text("thinking", "");
         let mut tools = specs(self, opts.clarify);
-        if self == Wire::Messages && prep.vendor == "anthropic" {
-            if let Some(last) = tools.last_mut() {
-                last["cache_control"] = json!({"type":"ephemeral"});
-            }
-        }
+        if self == Wire::Messages && prep.vendor == "anthropic" { if let Some(last) = tools.last_mut() { last["cache_control"] = json!({"type":"ephemeral"}); } }
         let mut body = json!({"model":opts.model,"tools":tools,"stream":true});
         let path = match self {
             Self::Chat => {
                 let mut messages = vec![json!({"role":"system","content":system})];
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
-                if matches!(
-                    prep.vendor.as_str(),
-                    "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen"
-                ) {
+                if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen") {
                     let level = effort(opts);
-                    if matches!(level, "high" | "xhigh")
-                        || (prep.vendor == "deepseek" && level == "medium")
-                    {
-                        body["reasoning_effort"] =
-                            json!(if prep.vendor == "deepseek" && level == "xhigh" {
-                                "max"
-                            } else {
-                                level
-                            });
+                    if matches!(level, "high" | "xhigh") || (prep.vendor == "deepseek" && level == "medium") {
+                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && level == "xhigh" { "max" } else { level });
                     }
-                    if prep.vendor == "deepseek" && matches!(level, "medium" | "high" | "xhigh")
-                        || prep.vendor == "zhipu" && matches!(level, "high" | "xhigh")
-                    {
+                    if prep.vendor == "deepseek" && matches!(level, "medium" | "high" | "xhigh") || prep.vendor == "zhipu" && matches!(level, "high" | "xhigh") {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
@@ -929,8 +792,7 @@ impl Wire {
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 } else if prep.vendor == "grok" {
                     let level = effort(opts);
-                    body["reasoning"] =
-                        json!({"effort": if level == "xhigh" { "high" } else { level }});
+                    body["reasoning"] = json!({"effort": if level == "xhigh" { "high" } else { level }});
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 }
                 "/v1/responses"
@@ -938,48 +800,33 @@ impl Wire {
             Self::Messages => {
                 body["system"] = if self == Wire::Messages && prep.vendor == "anthropic" {
                     json!([{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}])
-                } else {
-                    system.into()
-                };
+                } else { system.into() };
                 body["max_tokens"] = 32768.into();
                 let mut messages = history.to_vec();
-                if prep.vendor == "anthropic" {
-                    if let Some(last) = messages.last_mut() {
+                if prep.vendor == "anthropic" { if let Some(last) = messages.last_mut() {
                     if last["role"] == "user" {
                         if last["content"].is_string() {
                             let text = last["content"].take();
                             last["content"] = json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
                         } else if let Some(parts) = last["content"].as_array_mut() {
-                                if let Some(part) = parts.last_mut() {
-                                    part["cache_control"] = json!({"type":"ephemeral"});
-                                }
-                            }
-                        }
+                            if let Some(part) = parts.last_mut() { part["cache_control"] = json!({"type":"ephemeral"}); }
                         }
                     }
+                } }
                 body["messages"] = json!(messages);
                 if matches!(prep.vendor.as_str(), "anthropic") {
                     let model = opts.model.to_ascii_lowercase();
                     let level = effort(opts);
                     if adaptive_claude(&model) {
-                        let xhigh = if model.contains("mythos-preview")
-                            || claude_version(&model)
-                                .is_some_and(|(major, minor)| major == 4 && minor == 6)
-                        {
-                            "max"
-                        } else {
-                            "xhigh"
-                        };
+                        let xhigh = if model.contains("mythos-preview") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
                         body["thinking"] = json!({"type":"adaptive"});
-                        body["output_config"] =
-                            json!({"effort": if level == "xhigh" { xhigh } else { level }});
+                        body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
                     } else if matches!(level, "medium" | "high" | "xhigh") {
                         body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, _ => 16384 }});
                     }
                 } else if matches!(prep.vendor.as_str(), "gemini" | "antigravity") {
                     let level = effort(opts);
-                    body["thinking_config"] =
-                        json!({"include_thoughts":true,"thinking_level":level});
+                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":level});
                     body["reasoning_effort"] = level.into();
                 }
                 "/v1/messages"
@@ -998,20 +845,23 @@ impl Wire {
         } else {
             req = req.bearer_auth(&prep.api_key);
         }
-        let mut res = req.send().await.map_err(|e| Error::from_reqwest(e))?;
+        let mut res = req
+            .send()
+            .await
+            .map_err(|e| Error::from_reqwest(e))?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
-            return Err(StreamError::http(
-                status,
-                relay_error(res, &prep.api_key).await,
-            ));
+            return Err(StreamError::http(status, relay_error(res, &prep.api_key).await));
         }
         let mut reply = Reply::default();
         let mut buffer = vec![];
         let mut total = 0;
         let mut data = String::new();
         loop {
-            let chunk = res.chunk().await.map_err(|e| Error::from_reqwest(e))?;
+            let chunk = res
+                .chunk()
+                .await
+                .map_err(|e| Error::from_reqwest(e))?;
             if let Some(bytes) = &chunk {
                 total += bytes.len();
                 if total > 16 * 1024 * 1024 {
@@ -1098,9 +948,7 @@ impl Wire {
                 let mut blocks = vec![];
                 for (thinking, signature) in reply.thinking_blocks.values() {
                     if !signature.is_empty() {
-                        blocks.push(
-                            json!({"type":"thinking","thinking":thinking,"signature":signature}),
-                        );
+                        blocks.push(json!({"type":"thinking","thinking":thinking,"signature":signature}));
                     }
                 }
                 if !reply.text.is_empty() {
@@ -1184,8 +1032,7 @@ impl Wire {
                                 if block["type"] == "tool_result" {
                                     seen += 1;
                                     if seen > KEEP_RECENT {
-                                        if let Some(s) = block["content"].as_str().and_then(shrink)
-                                        {
+                                        if let Some(s) = block["content"].as_str().and_then(shrink) {
                                             block["content"] = Value::String(s);
                                         }
                                     }
@@ -1207,19 +1054,13 @@ struct StreamError {
 
 impl StreamError {
     fn http(status: u16, error: Error) -> Self {
-        Self {
-            error,
-            retryable: matches!(status, 429 | 502 | 503 | 504 | 524),
-        }
+        Self { error, retryable: matches!(status, 429 | 502 | 503 | 504 | 524) }
     }
 }
 
 impl From<Error> for StreamError {
     fn from(error: Error) -> Self {
-        Self {
-            retryable: matches!(error, Error::Network(_)),
-            error,
-        }
+        Self { retryable: matches!(error, Error::Network(_)), error }
     }
 }
 
@@ -1274,27 +1115,17 @@ impl Reply {
                         thinking = s(&v["delta"])
                     }
                     "response.function_call_arguments.delta" => {
-                        self.calls.entry(index).or_default().arguments(
-                            s(&v["delta"]),
-                            false,
-                            activity,
-                        );
+                        self.calls.entry(index).or_default().arguments(s(&v["delta"]), false, activity);
                     }
                     "response.function_call_arguments.done" => {
                         if let Some(args) = v["arguments"].as_str() {
-                            self.calls
-                                .entry(index)
-                                .or_default()
-                                .arguments(args, true, activity);
+                            self.calls.entry(index).or_default().arguments(args, true, activity);
                         }
                     }
                     "response.output_item.added" | "response.output_item.done" => {
                         let item = &v["item"];
                         if item["type"] == "function_call" {
-                            self.calls
-                                .entry(index)
-                                .or_default()
-                                .response_item(item, activity);
+                            self.calls.entry(index).or_default().response_item(item, activity);
                         }
                         if kind == "response.output_item.done" {
                             self.response_items.push(item.clone());
@@ -1306,16 +1137,10 @@ impl Reply {
                             self.response_items = items.clone();
                             for (i, item) in items.iter().enumerate() {
                                 if item["type"] == "function_call" {
-                                    let index = self
-                                        .calls
-                                        .iter()
-                                        .find(|(_, c)| c.id == item["call_id"])
+                                    let index = self.calls.iter().find(|(_, c)| c.id == item["call_id"])
                                         .map_or(i as u64, |(&index, _)| index);
                                     let call = self.calls.entry(index).or_default();
-                                    if call.id.is_empty()
-                                        || call.name.is_empty()
-                                        || call.args != s(&item["arguments"])
-                                    {
+                                    if call.id.is_empty() || call.name.is_empty() || call.args != s(&item["arguments"]) {
                                         call.response_item(item, activity);
                                     }
                                 }
@@ -1336,8 +1161,7 @@ impl Reply {
                         let b = &v["content_block"];
                         if b["type"] == "thinking" {
                             thinking = s(&b["thinking"]);
-                            self.thinking_blocks
-                                .insert(index, (thinking.into(), s(&b["signature"]).into()));
+                            self.thinking_blocks.insert(index, (thinking.into(), s(&b["signature"]).into()));
                         }
                         if b["type"] == "tool_use" {
                             let args = if b["input"].as_object().is_some_and(|v| !v.is_empty()) {
@@ -1356,18 +1180,9 @@ impl Reply {
                         "text_delta" => text = s(&d["text"]),
                         "thinking_delta" => {
                             thinking = s(&d["thinking"]);
-                            self.thinking_blocks
-                                .entry(index)
-                                .or_default()
-                                .0
-                                .push_str(thinking);
+                            self.thinking_blocks.entry(index).or_default().0.push_str(thinking);
                         }
-                        "signature_delta" => self
-                            .thinking_blocks
-                            .entry(index)
-                            .or_default()
-                            .1
-                            .push_str(s(&d["signature"])),
+                        "signature_delta" => self.thinking_blocks.entry(index).or_default().1.push_str(s(&d["signature"])),
                         "input_json_delta" => self
                             .calls
                             .get_mut(&index)
@@ -1382,9 +1197,7 @@ impl Reply {
                             }
                         }
                     }
-                    "message_delta" if d["stop_reason"] == "max_tokens" => {
-                        return Err(stream_failure(v, api_key))
-                    }
+                    "message_delta" if d["stop_reason"] == "max_tokens" => return Err(stream_failure(v, api_key)),
                     "message_stop" => self.complete = true,
                     _ => (),
                 }
@@ -1411,9 +1224,7 @@ mod tests {
     fn activities() -> (Channel<Event>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
-            let tauri::ipc::InvokeResponseBody::Json(raw) = body else {
-                unreachable!()
-            };
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
             tx.send(serde_json::from_str(&raw).unwrap()).unwrap();
             Ok(())
         });
@@ -1475,16 +1286,8 @@ mod tests {
         }
         activity.text("responding", "a");
         activity.text("thinking", "");
-        for (phase, chars) in [
-            ("thinking", 0),
-            ("thinking", 80),
-            ("responding", 160),
-            ("thinking", 160),
-        ] {
-            assert_eq!(
-                events.try_recv().unwrap(),
-                json!({"type":"activity","phase":phase,"streamed_chars":chars})
-            );
+        for (phase, chars) in [("thinking", 0), ("thinking", 80), ("responding", 160), ("thinking", 160)] {
+            assert_eq!(events.try_recv().unwrap(), json!({"type":"activity","phase":phase,"streamed_chars":chars}));
         }
         assert!(events.try_recv().is_err());
     }
@@ -1492,18 +1295,8 @@ mod tests {
     #[test]
     fn mentions_match_frontend_paths_and_share_limits_across_wires() {
         let prompt = r#"@.hidden.md （@"two words.txt"） 【@三.txt】 「@four」 『@five』 (@six) [@seven], mail@site"#;
-        assert_eq!(
-            extract_mentions(prompt).collect::<Vec<_>>(),
-            [
-                ".hidden.md",
-                "two words.txt",
-                "三.txt",
-                "four",
-                "five",
-                "six",
-                "seven"
-            ]
-        );
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            [".hidden.md", "two words.txt", "三.txt", "four", "five", "six", "seven"]);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         for (index, name) in extract_mentions(prompt).enumerate() {
@@ -1518,18 +1311,10 @@ mod tests {
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let initial = wire.history(&session, &opts).unwrap();
             let mut history = Vec::new();
-            wire.steer(
-                &mut history,
-                None,
-                std::slice::from_ref(&steer),
-                Some(&root),
-            )
-            .unwrap();
+            wire.steer(&mut history, None, std::slice::from_ref(&steer), Some(&root)).unwrap();
             assert_eq!(history, initial);
             let text = s(&history[0]["content"]);
-            assert!(
-                text.contains(".hidden.md\ncontent0") && text.contains("two words.txt\ncontent1")
-            );
+            assert!(text.contains(".hidden.md\ncontent0") && text.contains("two words.txt\ncontent1"));
             assert!(text.contains("三.txt\ncontent2") && text.contains("five\ncontent4"));
             assert!(!text.contains("content5") && !text.contains("content6"));
         }
@@ -1539,19 +1324,9 @@ mod tests {
 
     #[test]
     fn quoted_mentions_preserve_the_entire_filename() {
-        let prompt =
-            r#"@"docs/v2.md", @"a b.md" @"notes@2.md" @"draft (copy)" @"results[1]"。 @plain.md,"#;
-        assert_eq!(
-            extract_mentions(prompt).collect::<Vec<_>>(),
-            [
-                "docs/v2.md",
-                "a b.md",
-                "notes@2.md",
-                "draft (copy)",
-                "results[1]",
-                "plain.md"
-            ]
-        );
+        let prompt = r#"@"docs/v2.md", @"a b.md" @"notes@2.md" @"draft (copy)" @"results[1]"。 @plain.md,"#;
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            ["docs/v2.md", "a b.md", "notes@2.md", "draft (copy)", "results[1]", "plain.md"]);
     }
 
     #[test]
@@ -1577,22 +1352,16 @@ mod tests {
             crate::workbench::write(&root, path, &format!("contents of {path}")).unwrap();
         }
         for (token, path) in cases {
-            assert_eq!(
-                expand_mentions(token, Some(&root)),
-                format!(
-                    "{token}\n\n<mentioned_files>\n{path}\ncontents of {path}\n</mentioned_files>"
-                )
-            );
+            assert_eq!(expand_mentions(token, Some(&root)),
+                format!("{token}\n\n<mentioned_files>\n{path}\ncontents of {path}\n</mentioned_files>"));
         }
     }
 
     #[test]
     fn quoted_mention_escapes_are_decoded_once_and_only_outside_punctuation_is_removed() {
         let prompt = r#"@"a\"b.txt" @"left\\\"right" @"a\q" @"end\\" @plan!?；：，。！？”’"#;
-        assert_eq!(
-            extract_mentions(prompt).collect::<Vec<_>>(),
-            ["a\"b.txt", "left\\\"right", r"a\q", "end\\", "plan"]
-        );
+        assert_eq!(extract_mentions(prompt).collect::<Vec<_>>(),
+            ["a\"b.txt", "left\\\"right", r"a\q", "end\\", "plan"]);
         assert!(extract_mentions(r#"@"incomplete\""#).next().is_none());
     }
 
@@ -1616,27 +1385,16 @@ mod tests {
     fn steers_share_history_image_validation_and_close_unfinished_replies() {
         let session: store::Session = serde_json::from_value(json!({
             "id":"s","title":"test","updated_at":1,"turns":[{"prompt":"start","status":"running"}]
-        }))
-        .unwrap();
+        })).unwrap();
         for wire in [Wire::Messages, Wire::Chat, Wire::Responses] {
-            for data in [
-                "data:image/png;base64,SGk=",
-                "data:text/plain;base64,SGk=",
-                "data:image/png;base64,!?",
-            ] {
-                let input =
-                    json!({"id":"one","session":"s","prompt":"change","images":[{"data":data}]});
+            for data in ["data:image/png;base64,SGk=", "data:text/plain;base64,SGk=", "data:image/png;base64,!?"] {
+                let input = json!({"id":"one","session":"s","prompt":"change","images":[{"data":data}]});
                 let opts: SendOptions = serde_json::from_value(input.clone()).unwrap();
                 let steer: SteerOptions = serde_json::from_value(input).unwrap();
                 let initial = wire.history(&session, &opts);
                 for partial in ["", "partial"] {
                     let mut history = vec![json!({"role":"user","content":"start"})];
-                    let result = wire.steer(
-                        &mut history,
-                        Some(partial),
-                        std::slice::from_ref(&steer),
-                        None,
-                    );
+                    let result = wire.steer(&mut history, Some(partial), std::slice::from_ref(&steer), None);
                     if !data.ends_with("SGk=") || data.contains("plain") {
                         assert!(initial.is_err() && result.is_err());
                         continue;
@@ -1644,23 +1402,13 @@ mod tests {
                     result.unwrap();
                     assert_eq!(history.len(), 3);
                     assert_eq!(history[1]["role"], "assistant");
-                    assert_eq!(
-                        history[1]["content"],
-                        if partial.is_empty() {
+                    assert_eq!(history[1]["content"], if partial.is_empty() {
                         "[Interrupted by user to receive updated instructions.]"
-                        } else {
-                            partial
-                        }
-                    );
+                    } else { partial });
                     assert_eq!(history[2], initial.as_ref().unwrap()[0]);
-                    assert_eq!(
-                        history[2]["content"][1]["type"],
-                        match wire {
-                            Wire::Chat => "image_url",
-                            Wire::Responses => "input_image",
-                            Wire::Messages => "image",
-                        }
-                    );
+                    assert_eq!(history[2]["content"][1]["type"], match wire {
+                        Wire::Chat => "image_url", Wire::Responses => "input_image", Wire::Messages => "image",
+                    });
                 }
             }
         }
@@ -1671,45 +1419,25 @@ mod tests {
         let mut history = vec![json!({"role":"user","content":"start"})];
         let mut reply = Reply::default();
         for i in 0..2 {
-            reply.calls.insert(
-                i,
-                Call {
-                    id: i.to_string(),
-                    name: "list_files".into(),
-                    args: "{}".into(),
-                    ..Default::default()
-                },
-            );
+            reply.calls.insert(i, Call { id: i.to_string(), name: "list_files".into(), args: "{}".into(), ..Default::default() });
         }
-        Wire::Messages
-            .follow(&mut history, &reply, &["first".into(), "second".into()])
-            .unwrap();
+        Wire::Messages.follow(&mut history, &reply, &["first".into(), "second".into()]).unwrap();
         let steers: Vec<SteerOptions> = serde_json::from_value(json!([
             {"session":"s","id":"first","prompt":"change"},
             {"session":"s","id":"second","prompt":"again","images":[{"data":"data:image/png;base64,SGk="}]}
         ])).unwrap();
-        Wire::Messages
-            .steer(&mut history, None, &steers, None)
-            .unwrap();
+        Wire::Messages.steer(&mut history, None, &steers, None).unwrap();
         assert_eq!(history.len(), 3);
-        assert_eq!(
-            history[2]["content"],
-            json!([
+        assert_eq!(history[2]["content"], json!([
             {"type":"tool_result","tool_use_id":"0","content":"first"},
             {"type":"tool_result","tool_use_id":"1","content":"second"},
             {"type":"text","text":"change"},{"type":"text","text":"again"},
             {"type":"image","source":{"type":"base64","media_type":"image/png","data":"SGk="}}
-            ])
-        );
-        Wire::Messages
-            .steer(&mut history, Some("received"), &steers, None)
-            .unwrap();
+        ]));
+        Wire::Messages.steer(&mut history, Some("received"), &steers, None).unwrap();
         assert_eq!(history.len(), 5);
         for (index, item) in history.iter().enumerate() {
-            assert_eq!(
-                item["role"],
-                if index % 2 == 0 { "user" } else { "assistant" }
-            );
+            assert_eq!(item["role"], if index % 2 == 0 { "user" } else { "assistant" });
         }
         assert_eq!(history[4]["content"].as_array().unwrap().len(), 3);
     }
@@ -1722,13 +1450,10 @@ mod tests {
                 {"prompt":"last","status":"done","images":["recent"],"model":"model-a"},
                 {"prompt":"now","status":"running"}
             ]
-        }))
-        .unwrap();
+        })).unwrap();
         assert_eq!(replay_images(&session, "model-a"), ["recent"]);
         assert!(replay_images(&session, "model-b").is_empty());
-        session.turns[1]
-            .items
-            .push(json!({"type":"question","status":"answered","questions":[{"id":"workspace"}]}));
+        session.turns[1].items.push(json!({"type":"question","status":"answered","questions":[{"id":"workspace"}]}));
         assert!(replay_images(&session, "model-a").is_empty());
         session.turns[1].workspace_changed = Some(false);
         assert_eq!(replay_images(&session, "model-a"), ["recent"]);
@@ -1748,15 +1473,11 @@ mod tests {
                 {"prompt":"now","status":"running","model":"model-b"}
             ]
         })).unwrap();
-        assert!(serde_json::to_value(&session.turns[0])
-            .unwrap()
-            .get("model")
-            .is_none());
+        assert!(serde_json::to_value(&session.turns[0]).unwrap().get("model").is_none());
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let mut opts: SendOptions = serde_json::from_value(json!({
                 "session":"s","prompt":"now","model":"model-b"
-            }))
-            .unwrap();
+            })).unwrap();
             let content = |s: &store::Session, opts: &SendOptions| {
                 wire.history(s, opts).unwrap().pop().unwrap()["content"].take()
             };
@@ -1768,9 +1489,7 @@ mod tests {
             let replayed = content(&session, &opts);
             assert_eq!(replayed.as_array().unwrap().len(), 2);
             assert!(replayed[1].to_string().contains("SGk="));
-            opts.images.push(Attachment {
-                data: "data:image/png;base64,YQ==".into(),
-            });
+            opts.images.push(Attachment { data: "data:image/png;base64,YQ==".into() });
             let explicit = content(&session, &opts);
             assert!(explicit[1].to_string().contains("YQ=="));
             assert!(!explicit.to_string().contains("SGk="));
@@ -1784,16 +1503,10 @@ mod tests {
             {"id":"style","question":"How should it look?","options":[{"label":"unused choice"}]},
             {"id":"secret","question":"Private","isSecret":true}
         ]})).unwrap();
-        mark_answered(
-            &mut question,
-            &BTreeMap::from([
-                (
-                    "style".into(),
-                    vec!["simple".into(), "sk-test_12-34".into()],
-                ),
+        mark_answered(&mut question, &BTreeMap::from([
+            ("style".into(), vec!["simple".into(), "sk-test_12-34".into()]),
             ("secret".into(), vec!["hidden answer".into()]),
-            ]),
-        );
+        ]));
         question["rawAnswers"] = json!({"secret":"unmasked"});
         let session: store::Session = serde_json::from_value(json!({
             "id":"session","title":"test","updated_at":1,
@@ -1828,53 +1541,24 @@ mod tests {
                 {"prompt":"old current","status":"running"}
             ]
         })).unwrap();
-        let opts: SendOptions =
-            serde_json::from_value(json!({"session":"session","prompt":"continue"})).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"session","prompt":"continue"})).unwrap();
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let history = wire.history(&session, &opts).unwrap();
             assert_eq!(history.len(), 7);
             assert_eq!(history[6], json!({"role":"user","content":"continue"}));
             for (i, message) in history.iter().enumerate() {
-                assert_eq!(
-                    message["role"],
-                    if i % 2 == 0 { "user" } else { "assistant" }
-                );
+                assert_eq!(message["role"], if i % 2 == 0 { "user" } else { "assistant" });
             }
             let text = json!(history).to_string();
-            assert!(
-                text.contains("check [redacted]") && text.contains("exited 0: passed [redacted]")
-            );
+            assert!(text.contains("check [redacted]") && text.contains("exited 0: passed [redacted]"));
             assert!(text.contains("verify") && text.contains("exited 3: rejected [redacted]"));
             assert!(text.contains("Revise layout 字[redacted] [redacted]"));
             assert!(!text.contains("SGk=") && !text.contains("opaque"));
-            for expected in [
-                "Adjust",
-                "Ready",
-                "How should it look?",
-                "simple",
-                "update",
-                "view.rs",
-                "add",
-                "[redacted]",
-            ] {
+            for expected in ["Adjust", "Ready", "How should it look?", "simple", "update", "view.rs", "add", "[redacted]"] {
                 assert!(text.contains(expected), "{expected}");
             }
-            for forbidden in [
-                "sk-",
-                "Bearer",
-                "token.a",
-                "unused choice",
-                "private",
-                "hidden answer",
-                "unmasked",
-                "internal",
-                "unanswered",
-                "Allow for this task",
-                "确认切换",
-                "Confirm delete",
-                "failed.rs",
-                "old current",
-            ] {
+            for forbidden in ["sk-", "Bearer", "token.a", "unused choice", "private", "hidden answer",
+                "unmasked", "internal", "unanswered", "Allow for this task", "确认切换", "Confirm delete", "failed.rs", "old current"] {
                 assert!(!text.contains(forbidden), "{forbidden}");
             }
         }
@@ -1882,17 +1566,10 @@ mod tests {
 
     #[test]
     fn history_and_relay_preserve_identifiers_but_scrub_delimited_keys() {
-        let names =
-            "src/task-list.tsx packages/desk-app mask-image: url(icon.svg) risk-level 7sk-test";
-        let message =
-            format!(r#"sk-mock {names} sk-123456 "sk-abc" =sk-abc 字sk-xyz Bearer opaque"#);
-        let expected = format!(
-            r#"[redacted] {names} [redacted] "[redacted]" =[redacted] 字[redacted] [redacted]"#
-        );
-        assert_eq!(
-            relay_detail(&json!({"error":{"message":message}}).to_string(), ""),
-            expected
-        );
+        let names = "src/task-list.tsx packages/desk-app mask-image: url(icon.svg) risk-level 7sk-test";
+        let message = format!(r#"sk-mock {names} sk-123456 "sk-abc" =sk-abc 字sk-xyz Bearer opaque"#);
+        let expected = format!(r#"[redacted] {names} [redacted] "[redacted]" =[redacted] 字[redacted] [redacted]"#);
+        assert_eq!(relay_detail(&json!({"error":{"message":message}}).to_string(), ""), expected);
         let session: store::Session = serde_json::from_value(json!({
             "id":"s","title":"test","updated_at":1,
             "turns":[
@@ -1903,21 +1580,14 @@ mod tests {
                 ]},
                 {"prompt":"continue","status":"running"}
             ]
-        }))
-        .unwrap();
-        let opts: SendOptions =
-            serde_json::from_value(json!({"session":"s","prompt":"continue"})).unwrap();
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"continue"})).unwrap();
         for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
             let history = wire.history(&session, &opts).unwrap();
             assert_eq!(history[0]["content"], expected);
-            assert_eq!(
-                history[1]["content"],
-                format!(
-                    "{expected}\nUser added: {expected}\nFile change (update): src/task-list.tsx"
-                )
-            );
+            assert_eq!(history[1]["content"], format!("{expected}\nUser added: {expected}\nFile change (update): src/task-list.tsx"));
         }
-        }
+    }
 
     #[test]
     fn scrub_redacts_desktop_gateway_tokens_with_safe_boundaries() {
@@ -1930,21 +1600,52 @@ mod tests {
     }
 
     #[test]
+    fn streaming_scrubber_retries_suffixes_and_flushes_safe_tails_at_every_split() {
+        for (text, expected) in [
+            ("abc", "abc"),
+            ("success", "success"),
+            ("sk- cb_dt_ c", "sk- cb_dt_ c"),
+            ("ccb_dt_TEST_ONLY", "c[redacted]"),
+            ("ssk-123456", "s[redacted]"),
+            ("字cb_dt_TEST.123-a_B/abc", "字[redacted]/abc"),
+            ("bbEaRer \t token+/== end", "b[redacted] end"),
+            ("xxopaque-value success", "xx[redacted] success"),
+            ("xopaque-opaque-value", "xopaque-[redacted]"),
+            ("desk-app 7sk-test xcb_dt_keep", "desk-app 7sk-test xcb_dt_keep"),
+        ] {
+            for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let mut stream = StreamScrubber::default();
+                let mut output = stream.push(&text[..split], "opaque-value");
+                output.push_str(&stream.push(&text[split..], "opaque-value"));
+                output.push_str(&stream.finish());
+                assert_eq!(output, expected, "split at {split} in {text}");
+                assert_eq!(stream.finish(), "");
+            }
+        }
+        let mut stream = StreamScrubber::default();
+        let mut output = String::new();
+        for ch in "cb_dt_TEST.123-a_B".chars() {
+            output.push_str(&stream.push(&ch.to_string(), ""));
+            assert!(output.is_empty() || output == "[redacted]");
+        }
+        assert_eq!(output + &stream.finish(), "[redacted]");
+    }
+
+    #[test]
+    fn gateway_secrets_are_scrubbed_in_stream_and_relay_errors() {
+        let value = json!({"error":{"message":"failed cb_dt_other.123 xcb_dt_literal!"}});
+        let message = stream_failure(&value, "cb_dt_literal").to_string();
+        assert!(message.ends_with("failed [redacted] x[redacted]!"));
+        assert_eq!(relay_detail(&value.to_string(), "cb_dt_literal"), "failed [redacted] x[redacted]!");
+    }
+
+    #[test]
     fn relay_details_are_decoded_before_redaction_and_truncation() {
         let message = json!({"error":{"message":"请求失败 sk-a_AB-23, Bearer\n\t abc.1+/== end"},
             "request":{"answers":{"q":["hidden answer"]}}});
-        assert_eq!(
-            relay_detail(&message.to_string(), ""),
-            "请求失败 [redacted], [redacted] end"
-        );
-        assert_eq!(
-            relay_detail("denied bearer   opaque+token== again", ""),
-            "denied [redacted] again"
-        );
-        assert_eq!(
-            relay_detail("invalid key placeholder", "placeholder"),
-            "invalid key [redacted]"
-        );
+        assert_eq!(relay_detail(&message.to_string(), ""), "请求失败 [redacted], [redacted] end");
+        assert_eq!(relay_detail("denied bearer   opaque+token== again", ""), "denied [redacted] again");
+        assert_eq!(relay_detail("invalid key placeholder", "placeholder"), "invalid key [redacted]");
         let detail = relay_detail(&format!("{}sk-testx", "字".repeat(510)), "");
         assert_eq!(detail.chars().count(), 512);
         assert!(!detail.contains("sk"));
@@ -1955,31 +1656,15 @@ mod tests {
     #[tokio::test]
     async fn non_success_responses_include_only_safe_upstream_detail_on_every_wire() {
         use crate::api::test_relay::serve;
-        let opts: SendOptions =
-            serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let (origin, seen) = serve(vec![
-            (
-                "429 Too Many Requests",
-                json!({"error":{"message":"quota exceeded sk-demo_1-A"},"extra":"unused"})
-                    .to_string(),
-            ),
-            (
-                "401 Unauthorized",
-                json!({"message":"rejected Bearer\t test.abc+1=="}).to_string(),
-            ),
+            ("429 Too Many Requests", json!({"error":{"message":"quota exceeded sk-demo_1-A"},"extra":"unused"}).to_string()),
+            ("401 Unauthorized", json!({"message":"rejected Bearer\t test.abc+1=="}).to_string()),
             ("503 Service Unavailable", "busy placeholder".into()),
-        ])
-        .await;
+        ]).await;
         let prep = Prepared {
-            network: Default::default(),
-            http: reqwest::Client::new(),
-            vendor: String::new(),
-            owner: store::Owner {
-                account_id: 1,
-                origin,
-            },
-            api_key: "placeholder".into(),
-            agent_pat: None, gateway_session: None,
+            network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         for (wire, status, reason) in [
             (Wire::Chat, "429", "quota exceeded"),
@@ -1987,19 +1672,7 @@ mod tests {
             (Wire::Messages, "503", "busy"),
         ] {
             let ch = Channel::new(|_| Ok(()));
-            let error = wire
-                .stream(
-                    &prep,
-                    &opts,
-                    &[],
-                    "test",
-                    &mut Activity::new(&ch),
-                    |_, _| {},
-                )
-                .await
-                .err()
-                .unwrap()
-                .to_string();
+            let error = wire.stream(&prep, &opts, &[], "test", &mut Activity::new(&ch), |_, _| {}).await.err().unwrap().to_string();
             assert!(error.contains(&format!("Relay HTTP {status}")) && error.contains(reason));
             assert!(error.contains("[redacted]"));
             for needle in ["sk-", "Bearer", "test.abc", "unused", "placeholder"] {
@@ -2016,18 +1689,10 @@ mod tests {
             let mut tools = BTreeMap::new();
             let default_tools = specs(wire, None);
             assert_eq!(default_tools, specs(wire, Some(true)));
-            let direct: Vec<_> = default_tools
-                .iter()
-                .filter(|tool| {
-                    let function = if wire == Wire::Chat {
-                        &tool["function"]
-                    } else {
-                        tool
-                    };
+            let direct: Vec<_> = default_tools.iter().filter(|tool| {
+                let function = if wire == Wire::Chat { &tool["function"] } else { tool };
                 function["name"] != "request_user_input"
-                })
-                .cloned()
-                .collect();
+            }).cloned().collect();
             assert_eq!(specs(wire, Some(false)), direct);
             for tool in default_tools {
                 let (function, schema) = match wire {
@@ -2039,33 +1704,19 @@ mod tests {
                 let name = function["name"].as_str().unwrap();
                 assert!(tools.insert(name.to_owned(), schema.clone()).is_none());
                 if name == "request_user_input" {
-                    for rule in [
-                        "before editing",
-                        "non-technical",
-                        "1-3",
-                        "2-4",
-                        "（推荐）",
-                        "(Recommended)",
-                    ] {
+                    for rule in ["before editing", "non-technical", "1-3", "2-4", "（推荐）", "(Recommended)"] {
                         assert!(s(&function["description"]).contains(rule));
                     }
                 }
             }
             assert_eq!(tools.len(), 13);
             for (name, required) in [
-                ("list_files", json!([])),
-                ("glob", json!(["pattern"])),
-                ("grep", json!(["query"])),
-                ("read_file", json!(["path"])),
-                ("edit_file", json!(["path"])),
-                ("write_file", json!(["path", "content"])),
-                ("exec", json!(["command"])),
+                ("list_files", json!([])), ("glob", json!(["pattern"])), ("grep", json!(["query"])),
+                ("read_file", json!(["path"])), ("edit_file", json!(["path"])),
+                ("write_file", json!(["path", "content"])), ("exec", json!(["command"])),
                 ("request_user_input", json!(["questions"])),
-                ("delete_file", json!(["path"])),
-                ("move_file", json!(["path", "destination"])),
-                ("todo_write", json!(["items"])),
-                ("web_fetch", json!(["url"])),
-                ("set_workspace", json!([])),
+                ("delete_file", json!(["path"])), ("move_file", json!(["path", "destination"])),
+                ("todo_write", json!(["items"])), ("web_fetch", json!(["url"])), ("set_workspace", json!([])),
             ] {
                 assert_eq!(tools[name]["required"], required);
             }
@@ -2074,14 +1725,8 @@ mod tests {
                 assert_eq!(line["type"], "integer");
                 assert_eq!(line["minimum"], 1);
             }
-            assert_eq!(
-                tools["grep"]["properties"]["case_sensitive"]["type"],
-                "boolean"
-            );
-            assert_eq!(
-                tools["edit_file"]["properties"]["replace_all"]["type"],
-                "boolean"
-            );
+            assert_eq!(tools["grep"]["properties"]["case_sensitive"]["type"], "boolean");
+            assert_eq!(tools["edit_file"]["properties"]["replace_all"]["type"], "boolean");
             let qs = &tools["request_user_input"]["properties"]["questions"];
             let options = &qs["items"]["properties"]["options"];
             assert_eq!(qs["minItems"], 1);
@@ -2127,10 +1772,7 @@ mod tests {
     fn retry_classification_never_uses_error_text() {
         for status in [400, 401, 403, 404, 408, 429, 500, 502, 503, 504, 524, 529] {
             let failure = StreamError::http(status, Error::Api("429 connection reset".into()));
-            assert_eq!(
-                failure.retryable,
-                [429, 502, 503, 504, 524].contains(&status)
-            );
+            assert_eq!(failure.retryable, [429, 502, 503, 504, 524].contains(&status));
         }
         assert!(!StreamError::from(Error::Api("503 connection reset".into())).retryable);
         assert!(StreamError::from(Error::Network("offline".into())).retryable);
@@ -2151,15 +1793,8 @@ mod tests {
             drop(socket);
         });
         let prep = Prepared {
-            network: Default::default(),
-            http: reqwest::Client::new(),
-            vendor: "deepseek".into(),
-            owner: store::Owner {
-                account_id: 1,
-                origin,
-            },
-            api_key: "placeholder".into(),
-            agent_pat: None, gateway_session: None,
+            network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2169,9 +1804,7 @@ mod tests {
             assert_eq!(text, "shown");
             tx.take().unwrap().send(()).unwrap();
         });
-        let result = tokio::time::timeout(Duration::from_secs(2), stream)
-            .await
-            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), stream).await.unwrap();
         assert!(matches!(result, Err(Error::Network(_))));
         assert!(tx.is_none());
         server.await.unwrap();
@@ -2187,15 +1820,8 @@ mod tests {
             ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"error\":{\"message\":\"connection reset 503\"}}\n\n".into()),
         ]).await;
         let prep = Prepared {
-            network: Default::default(),
-            http: reqwest::Client::new(),
-            vendor: "deepseek".into(),
-            owner: store::Owner {
-                account_id: 1,
-                origin,
-            },
-            api_key: "placeholder".into(),
-            agent_pat: None, gateway_session: None,
+            network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2203,16 +1829,10 @@ mod tests {
         let mut shown = String::new();
         for (i, expected) in ["ok", "", "partial"].into_iter().enumerate() {
             shown.clear();
-            let result = Wire::Chat
-                .stream(&prep, &opts, &[], "test", &mut activity, |_, text| {
-                    shown.push_str(text)
-                })
-                .await;
+            let result = Wire::Chat.stream(&prep, &opts, &[], "test", &mut activity, |_, text| shown.push_str(text)).await;
             assert_eq!(result.is_ok(), i == 0);
             assert_eq!(shown, expected);
-            if i == 1 {
-                assert!(result.err().unwrap().to_string().contains("HTTP 400"));
-            }
+            if i == 1 { assert!(result.err().unwrap().to_string().contains("HTTP 400")); }
         }
         assert_eq!(requests.await.unwrap().len(), 4);
     }
@@ -2227,16 +1847,11 @@ mod tests {
         ];
         history.extend((0..6).map(|_| json!({"role":"tool","content":"recent"})));
         Wire::Chat.compact_turn(&mut history);
-        let parsed = |i: usize| {
-            serde_json::from_str::<Value>(history[i]["content"].as_str().unwrap()).unwrap()
-        };
+        let parsed = |i: usize| serde_json::from_str::<Value>(history[i]["content"].as_str().unwrap()).unwrap();
         let command = parsed(0);
         assert_eq!(command["exit_code"], 7);
         assert_eq!(command["reminder"], "wrap");
-        assert!(command["output"]
-            .as_str()
-            .unwrap()
-            .contains("compacted earlier tool output"));
+        assert!(command["output"].as_str().unwrap().contains("compacted earlier tool output"));
         let todo = parsed(1);
         assert_eq!(todo["items"], json!([{"text":"keep","completed":true}]));
         assert_eq!(todo["truncated"], true);
@@ -2264,10 +1879,8 @@ mod tests {
         turns.push(json!({"prompt":"current-10","status":"running"}));
         let session: store::Session = serde_json::from_value(json!({
             "id":"s","title":"t","updated_at":1,"turns":turns
-        }))
-        .unwrap();
-        let opts: SendOptions =
-            serde_json::from_value(json!({"session":"s","prompt":"current-10"})).unwrap();
+        })).unwrap();
+        let opts: SendOptions = serde_json::from_value(json!({"session":"s","prompt":"current-10"})).unwrap();
         let history = Wire::Messages.history(&session, &opts).unwrap();
         assert_eq!(history[0]["role"], "user");
         for (i, msg) in history.iter().enumerate() {
@@ -2285,15 +1898,9 @@ mod tests {
             msgs.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("t{i}"),"content":big}]}));
         }
         Wire::Messages.compact_turn(&mut msgs);
-        assert!(msgs[0]["content"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("compacted earlier tool output"));
+        assert!(msgs[0]["content"][0]["content"].as_str().unwrap().contains("compacted earlier tool output"));
         assert_eq!(msgs[0]["content"][0]["tool_use_id"], "t0");
-        assert_eq!(
-            msgs[7]["content"][0]["content"].as_str().unwrap().len(),
-            3000
-        );
+        assert_eq!(msgs[7]["content"][0]["content"].as_str().unwrap().len(), 3000);
 
         // Max-tokens & error details redact api_key
         let err = stream_failure(&json!({"delta":{"stop_reason":"max_tokens"}}), "secret-k");
@@ -2310,25 +1917,13 @@ mod tests {
             [
                 json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
                 json!({"type":"message_stop"}),
-            ]
-            .into_iter()
-            .map(|v| format!("data: {v}\r\n\r\n"))
-            .collect::<String>(),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
         );
         let sse_chat = (
             "200 OK",
-            format!(
-                "data: {}\r\n\r\n",
-                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})
-            ),
+            format!("data: {}\r\n\r\n", json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})),
         );
-        let (origin, seen) = serve(vec![
-            sse_messages.clone(),
-            sse_messages.clone(),
-            sse_messages,
-            sse_chat,
-        ])
-        .await;
+        let (origin, seen) = serve(vec![sse_messages.clone(), sse_messages.clone(), sse_messages, sse_chat]).await;
         let ch = Channel::new(|_| Ok(()));
         let mut activity = Activity::new(&ch);
         let hist = vec![json!({"role":"user","content":"hi"})];
@@ -2341,27 +1936,17 @@ mod tests {
         ] {
             let wire = Wire::for_vendor(vendor);
             let prep = Prepared {
-                owner: store::Owner {
-                    account_id: 1,
-                    origin: origin.clone(),
-                },
-                api_key: "dummy".into(),
-                agent_pat: None, gateway_session: None,
-                vendor: vendor.into(),
-                network: Default::default(),
-                http: reqwest::Client::new(),
+                owner: store::Owner { account_id: 1, origin: origin.clone() },
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
+                network: Default::default(), http: reqwest::Client::new(),
             };
             let opts: SendOptions = serde_json::from_value(json!({
                 "session":"s1","prompt":"hi","model":model,"effort":effort_val
-            }))
-            .unwrap();
-            wire.stream(&prep, &opts, &hist, "sys", &mut activity, |_, _| {})
-                .await
-                .unwrap();
+            })).unwrap();
+            wire.stream(&prep, &opts, &hist, "sys", &mut activity, |_, _| {}).await.unwrap();
         }
         let reqs = seen.await.unwrap();
-        let b =
-            |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let b = |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
         let claude46 = b(&reqs[0]);
         assert_eq!(claude46["thinking"], json!({"type":"adaptive"}));
         assert_eq!(claude46["output_config"]["effort"], "max");
@@ -2372,10 +1957,7 @@ mod tests {
         assert_eq!(claude56["output_config"]["effort"], "xhigh");
 
         let gemini = b(&reqs[2]);
-        assert_eq!(
-            gemini["thinking_config"],
-            json!({"include_thoughts":true,"thinking_level":"high"})
-        );
+        assert_eq!(gemini["thinking_config"], json!({"include_thoughts":true,"thinking_level":"high"}));
         assert_eq!(gemini["reasoning_effort"], "high");
 
         let deepseek = b(&reqs[3]);

@@ -210,8 +210,7 @@ pub(super) async fn drive(
                 tool.display_name()
             )));
         }
-        let mut text = super::protocol::scrub(&String::from_utf8_lossy(&bytes));
-        if !prep.api_key.is_empty() { text = text.replace(&prep.api_key, "[redacted]"); }
+        let mut text = super::protocol::scrub_with_key(&String::from_utf8_lossy(&bytes), &prep.api_key);
         if bytes.len() > 1024 * 1024 {
             text.push_str("\n[truncated]");
         }

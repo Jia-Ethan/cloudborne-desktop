@@ -427,21 +427,19 @@ pub struct Prepared {
 }
 
 pub(crate) fn scrub_failure(message: impl AsRef<str>, api_key: &str) -> String {
-    let mut scrubbed = protocol::scrub(message.as_ref());
-    if !api_key.is_empty() { scrubbed = scrubbed.replace(api_key, "[redacted]"); }
-    scrubbed
+    protocol::scrub_with_key(message.as_ref(), api_key)
 }
 
 pub(super) fn scrub_value(value: &mut Value, api_key: &str) {
     match value {
-        Value::String(text) => {
-            *text = protocol::scrub(text);
-            if !api_key.is_empty() {
-                *text = text.replace(api_key, "[redacted]");
+        Value::String(text) => *text = protocol::scrub_with_key(text, api_key),
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub_value(item, api_key)),
+        Value::Object(items) => {
+            for (key, mut value) in std::mem::take(items) {
+                scrub_value(&mut value, api_key);
+                items.insert(protocol::scrub_with_key(&key, api_key), value);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| scrub_value(item, api_key)),
-        Value::Object(items) => items.values_mut().for_each(|item| scrub_value(item, api_key)),
         _ => {}
     }
 }
