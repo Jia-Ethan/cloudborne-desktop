@@ -6,7 +6,7 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.5 为当前公开 Latest 版本（2026-12-30；v2.0.6 已合入 `main` 并推送标签，待发版 CI 完成构建并发布 Draft 后切换为 Latest；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
+v2.0.6 为当前公开 Latest 版本（2026-12-30；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.244`+）。已完成：
 
 - 思考过程全链路显示、流式渲染重构、Claude Code `stream-json` 实时流接入与工作台 Git/会话闭环（v2.0.6）：
   - **思考过程全链路显示与默认自动折叠**：修复 Claude 4.7+/5.x 自适应思考默认省略（补齐 `thinking.display: "summarized"` 与完整签名/密文块按序回放）、Gemini/反重力 `/v1/messages` Anthropic 思考预算（匹配中转站 `IncludeThoughts`）、Grok `/v1/responses` `summary: "auto"` 与国产模型 `reasoning_content`/`reasoning`/`reasoning_details` 及 UTF-8 安全跨块 `<think>` 流式拆分；运行中展示宋瓷实时思考卡与计时，完成后自动折叠为「思考了 Ns · 摘要」（点击或 `⌘O` 展开、支持一键复制）。
@@ -273,6 +273,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.5`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.5)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.6`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.6)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
