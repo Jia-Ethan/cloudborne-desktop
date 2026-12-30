@@ -415,6 +415,7 @@ fn is_retry_notice(msg: &str) -> bool {
     msg.starts_with("Reconnecting...")
 }
 
+#[derive(Clone)]
 pub struct Prepared {
     pub network: crate::station::NetworkConfig,
     pub http: reqwest::Client,
@@ -422,6 +423,27 @@ pub struct Prepared {
     pub api_key: String,
     pub owner: store::Owner,
     pub agent_pat: Option<String>,
+    pub gateway_session: Option<Arc<crate::session::StationSession>>,
+}
+
+pub(crate) fn scrub_failure(message: impl AsRef<str>, api_key: &str) -> String {
+    let mut scrubbed = protocol::scrub(message.as_ref());
+    if !api_key.is_empty() { scrubbed = scrubbed.replace(api_key, "[redacted]"); }
+    scrubbed
+}
+
+pub(super) fn scrub_value(value: &mut Value, api_key: &str) {
+    match value {
+        Value::String(text) => {
+            *text = protocol::scrub(text);
+            if !api_key.is_empty() {
+                *text = text.replace(api_key, "[redacted]");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub_value(item, api_key)),
+        Value::Object(items) => items.values_mut().for_each(|item| scrub_value(item, api_key)),
+        _ => {}
+    }
 }
 
 async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::Session) -> Result<()> {
@@ -541,13 +563,24 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
             Event::Stopped
         }
         Ok(Outcome::Failed(kind, message)) => {
+            if kind == "auth" {
+                if let Some(station) = &prep.gateway_session {
+                    station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
+                }
+            }
+            let message = scrub_failure(message, &prep.api_key);
             turn.status = "failed".into();
             turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
             Event::Failed { kind, message }
         }
         Err(e) => {
-            let message = e.to_string();
+            let message = scrub_failure(e.to_string(), &prep.api_key);
             let kind = if opts.harness.as_deref()==Some("codex") && turn.items.is_empty() && runtime::installed(&root).is_none() { "runtime" } else { classify(&message) };
+            if kind == "auth" {
+                if let Some(station) = &prep.gateway_session {
+                    station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
+                }
+            }
             turn.status = "failed".into();
             turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
             Event::Failed { kind, message }
@@ -737,18 +770,20 @@ async fn drive_exec(
                             if item.get("type").and_then(Value::as_str) == Some("error") {
                                 continue;
                             }
+                            let mut item = item.clone();
+                            scrub_value(&mut item, &prep.api_key);
                             upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
-                            let _ = ch.send(Event::Item { item: item.clone() });
+                            let _ = ch.send(Event::Item { item });
                         }
                     }
                     "turn.completed" => completed = true,
                     "turn.failed" => {
-                        failure = v.pointer("/error/message").and_then(Value::as_str).map(str::to_string);
+                        failure = v.pointer("/error/message").and_then(Value::as_str).map(|m| scrub_failure(m, &prep.api_key));
                     }
                     "error" => {
                         if let Some(m) = v.get("message").and_then(Value::as_str) {
                             if !is_retry_notice(m) {
-                                last_error = Some(m.to_string());
+                                last_error = Some(scrub_failure(m, &prep.api_key));
                             }
                         }
                     }
@@ -771,7 +806,7 @@ async fn drive_exec(
         return Ok(Outcome::Done);
     }
     let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-    let message = if stderr.trim().is_empty() { format!("codex exited ({code})") } else { stderr };
+    let message = if stderr.trim().is_empty() { format!("codex exited ({code})") } else { scrub_failure(&stderr, &prep.api_key) };
     Ok(Outcome::Failed(classify(&message), message))
 }
 
@@ -1018,6 +1053,7 @@ mod tests {
         let prep = Prepared {
             owner: owner.clone(), network: Default::default(), http: reqwest::Client::new(),
             vendor: String::new(), api_key: String::new(), agent_pat: None,
+            gateway_session: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
@@ -1347,6 +1383,7 @@ mod tests {
             api_key: "dummy-key".into(),
             owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),
+            gateway_session: None,
         };
         let cfg = codex_home(root, &prep.owner).join("config.toml");
         let cmd = codex_command(root, Path::new("codex"), &prep, &work, None).unwrap();

@@ -18,7 +18,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, timeout, Instant};
 
-use super::{classify, instructions, store, upsert, Event, Outcome, Prepared, SendOptions};
+use super::{classify, instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
 use crate::error::{Error, Result};
 
 /// The user's answer to a question: the request it answers, and the chosen
@@ -237,7 +237,66 @@ impl Conn {
 }
 
 /// Adds streamed text to an item, creating it if the stream got there first.
-pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str) {
+#[derive(Default)]
+pub(super) struct StreamScrubber {
+    pending: String,
+    active: bool,
+}
+
+impl StreamScrubber {
+    fn token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+    }
+
+    fn possible_prefix(s: &str) -> bool {
+        "sk-".starts_with(s) || "cb_dt_".starts_with(s)
+    }
+
+    fn push(&mut self, input: &str) -> String {
+        let mut out = String::new();
+        for c in input.chars() {
+            if self.active {
+                if Self::token_char(c) {
+                    continue;
+                }
+                out.push(c);
+                self.active = false;
+                continue;
+            }
+            if self.pending.is_empty() {
+                if c == 's' || c == 'c' {
+                    self.pending.push(c);
+                } else {
+                    out.push(c);
+                }
+                continue;
+            }
+            self.pending.push(c);
+            if self.pending.starts_with("sk-") && self.pending.len() > 3 {
+                self.pending.clear();
+                self.active = true;
+                out.push_str("[redacted]");
+            } else if self.pending.starts_with("cb_dt_") && self.pending.len() > 6 {
+                self.pending.clear();
+                self.active = true;
+                out.push_str("[redacted]");
+            } else if !Self::possible_prefix(&self.pending) {
+                let pending = std::mem::take(&mut self.pending);
+                out.push_str(&pending);
+            }
+        }
+        out
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.pending.clear();
+    }
+}
+
+pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str, api_key: &str, scrubber: &mut StreamScrubber) {
+    let mut emitted = scrubber.push(text);
+    if !api_key.is_empty() { emitted = emitted.replace(api_key, "[redacted]"); }
     let items = &mut session.turns.last_mut().expect("turn").items;
     let i = match items.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id)) {
         Some(i) => i,
@@ -247,13 +306,27 @@ pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str
         }
     };
     match &mut items[i][field] {
-        Value::String(cur) => cur.push_str(text),
-        slot => *slot = Value::String(text.to_owned()),
+        Value::String(cur) => {
+            cur.push_str(&emitted);
+            let mut clean = protocol::scrub(cur);
+            if !api_key.is_empty() { clean = clean.replace(api_key, "[redacted]"); }
+            *cur = clean;
+        }
+        slot => {
+            let mut clean = protocol::scrub(text);
+            if !api_key.is_empty() { clean = clean.replace(api_key, "[redacted]"); }
+            *slot = Value::String(clean);
+        }
     }
-    let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: text.to_string() });
+    let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: emitted });
 }
 
 pub(super) fn emit(session: &mut store::Session, ch: &Channel<Event>, item: Value) {
+    emit_with_key(session, ch, item, "");
+}
+
+pub(super) fn emit_with_key(session: &mut store::Session, ch: &Channel<Event>, mut item: Value, api_key: &str) {
+    super::scrub_value(&mut item, api_key);
     upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
     let _ = ch.send(Event::Item { item });
 }
@@ -322,7 +395,7 @@ pub(super) async fn drive(
     match outcome {
         Ok(Some(o)) => Ok(o),
         Ok(None) => {
-            let message = if stderr.trim().is_empty() { "codex app-server exited".to_string() } else { stderr };
+            let message = if stderr.trim().is_empty() { "codex app-server exited".to_string() } else { super::scrub_failure(&stderr, &prep.api_key) };
             Ok(Outcome::Failed(classify(&message), message))
         }
         Err(e) => Err(e),
@@ -369,6 +442,7 @@ async fn follow(
     let mut last_error: Option<String> = None;
     let mut kill_at: Option<Instant> = None;
     let mut stopped = false;
+    let mut scrubbers: HashMap<(String, &'static str), StreamScrubber> = HashMap::new();
 
     loop {
         let next = match conn.backlog.pop_front() {
@@ -443,7 +517,7 @@ async fn follow(
                         continue;
                     }
                 };
-                emit(session, ch, item);
+                emit_with_key(session, ch, item, &prep.api_key);
                 asking.insert(request, rpc_id);
                 store::save_if_present(root, session)?;
             } else {
@@ -468,7 +542,7 @@ async fn follow(
                 let exists = session.turns.last().expect("turn").items.iter().any(|x| x.get("id") == item.get("id"));
                 if !exists {
                     if let Some(v) = convert(item, false, None) {
-                        emit(session, ch, v);
+                        emit_with_key(session, ch, v, &prep.api_key);
                     }
                 }
             }
@@ -479,29 +553,46 @@ async fn follow(
                 let start = if item["type"] == "reasoning" { Some(start.map_or(mark, |s| s.min(mark))) } else { start };
                 let ms = start.zip(done).map(|(a, b)| (b - a).max(0));
                 if let Some(v) = convert(item, true, ms) {
-                    emit(session, ch, v);
+                emit_with_key(session, ch, v, &prep.api_key);
                 }
+                let completed_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                scrubbers.retain(|(id, _), scrubber| {
+                    if id == completed_id {
+                        let _ = scrubber.reset();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if let Some(done) = done {
                     mark = done;
                 }
             }
             "item/agentMessage/delta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "agent_message", "text", p["delta"].as_str().unwrap_or(""));
+                let id = p["itemId"].as_str().unwrap_or("").to_owned();
+                let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
+                append(session, ch, &id, "agent_message", "text", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
             }
             "item/reasoning/summaryPartAdded" => {
                 if p["summaryIndex"].as_i64().unwrap_or(0) > 0 {
-                    append(session, ch, p["itemId"].as_str().unwrap_or(""), "reasoning", "text", "\n\n");
+                    let id = p["itemId"].as_str().unwrap_or("").to_owned();
+                    let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
+                    append(session, ch, &id, "reasoning", "text", "\n\n", &prep.api_key, scrubber);
                 }
             }
             "item/reasoning/summaryTextDelta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "reasoning", "text", p["delta"].as_str().unwrap_or(""));
+                let id = p["itemId"].as_str().unwrap_or("").to_owned();
+                let scrubber = scrubbers.entry((id.clone(), "text")).or_default();
+                append(session, ch, &id, "reasoning", "text", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
             }
             "item/commandExecution/outputDelta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "command_execution", "aggregated_output", p["delta"].as_str().unwrap_or(""));
+                let id = p["itemId"].as_str().unwrap_or("").to_owned();
+                let scrubber = scrubbers.entry((id.clone(), "aggregated_output")).or_default();
+                append(session, ch, &id, "command_execution", "aggregated_output", p["delta"].as_str().unwrap_or(""), &prep.api_key, scrubber);
             }
             "turn/plan/updated" => {
                 let turn = p["turnId"].as_str().unwrap_or(&turn_id).to_string();
-                emit(session, ch, plan_item(&turn, &p["plan"]));
+                emit_with_key(session, ch, plan_item(&turn, &p["plan"]), &prep.api_key);
             }
             "error" => {
                 if p["willRetry"].as_bool() != Some(true) {
@@ -616,7 +707,7 @@ mod tests {
         let bin = PathBuf::from(std::env::var("CLOUDBORNE_TEST_CODEX").expect("CLOUDBORNE_TEST_CODEX"));
         let origin = std::env::var("CLOUDBORNE_TEST_UPSTREAM").expect("CLOUDBORNE_TEST_UPSTREAM");
         let root = tempfile::tempdir().unwrap();
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None, gateway_session: None };
         let id = uuid::Uuid::new_v4().to_string();
         let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false };
         store::save(root.path(), &session).unwrap();
@@ -709,7 +800,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
         let bin = PathBuf::from(env("CLOUDBORNE_TEST_CODEX"));
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None, gateway_session: None };
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         // Built from JSON so the test does not depend on every field Session has.

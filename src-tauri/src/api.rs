@@ -1283,8 +1283,8 @@ impl Client {
 
     pub async fn desktop_gateway_token(&self, access: &str) -> Result<DesktopGatewayToken> {
         let response = self
-            .send_request(
-                self.http()
+            .send_no_redirect_request(
+                self.no_redirect_http()
                     .post(self.url("/api/v1/desktop/gateway-token"))
                     .bearer_auth(access),
             )
@@ -2322,13 +2322,13 @@ mod tests {
         let (origin, seen) = test_relay::serve(vec![test_relay::ok(json!({
             "token": "cb_dt_test.A-1",
             "expires_at": "2099-01-01T00:00:00Z",
-            "expires_in": 1800
+            "expires_in": 7200
         }))])
         .await;
         let c = Client::new(&origin, &origin, "d").unwrap();
         let token = c.desktop_gateway_token("access-jwt").await.unwrap();
         assert_eq!(token.token, "cb_dt_test.A-1");
-        assert_eq!(token.expires_in, 1800);
+        assert_eq!(token.expires_in, 7200);
         let request = seen.await.unwrap().pop().unwrap();
         assert!(request.starts_with("POST /api/v1/desktop/gateway-token HTTP/1.1"));
         assert!(request
@@ -2348,6 +2348,24 @@ mod tests {
         assert!(error.contains("Desktop Direct Gateway Token"));
         assert!(error.contains("升级") || error.contains("Upgrade"));
         assert_eq!(seen.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_token_does_not_follow_redirect_to_keys() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = Client::new(&origin, &origin, "d").unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = test_relay::read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/v1/keys\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            request
+        });
+        let error = client.desktop_gateway_token("access-jwt").await.unwrap_err();
+        assert!(!error.to_string().is_empty());
+        let request = timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert!(request.starts_with("POST /api/v1/desktop/gateway-token "));
     }
 
     // Must match desktopDeviceID in the relay's internal/service/session_binding.go.

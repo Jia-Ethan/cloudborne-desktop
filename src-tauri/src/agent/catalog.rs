@@ -258,7 +258,7 @@ impl Catalog {
                 id,
                 vendor: vendor.to_owned(),
                 group_id: group,
-                is_omni: group.is_none(),
+                is_omni: false,
             });
         }
         found
@@ -317,6 +317,7 @@ async fn discover(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
         Err(error) => {
             let retry = matches!(&error, Error::Unauthorized) || matches!(&error, Error::Api(message) if message.contains("401"));
             if !retry { return Err(error); }
+            s.evict_desktop_gateway_token_if(uid, &token).await;
             let refreshed = s.desktop_gateway_token(uid, Duration::from_secs(5 * 60), true).await?;
             c.probe_models(&refreshed, gemini).await?
         }
@@ -339,9 +340,109 @@ mod tests {
     use super::*;
     use crate::{api::test_relay::{ok, serve}, session::tests::{session, sign_in}};
     use serde_json::json;
-    fn curated(ids: &[&str]) -> Vec<String> { let mut c=Catalog::default(); c.add("builtin",None,"",ids.iter().map(|s|s.to_string()).collect()); c.finish().models.models }
-    #[test] fn flagships_are_capped_per_vendor_and_keep_relay_spelling() { let m=curated(&["gpt-6.3-astra","gpt-6.2-sol","claude-opus-5-5","gemini-helium"]); assert!(m.contains(&"gpt-6.3-astra".into())); }
-    #[test] fn catalog_selection_has_no_key_state() { let mut c=Catalog::default(); c.add("codex",Some(1),"openai",vec!["gpt-6.3-astra".into()]); assert!(!c.finish().models.using_omni_key); }
-    #[tokio::test] async fn load_and_select_use_gateway_token_without_api_key_calls() { let (o,seen)=serve(vec![ok(json!({"token":"cb_dt_catalog","expires_at":"2099","expires_in":3600})),("200 OK",json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string())]).await; let t=tempfile::tempdir().unwrap(); let s=session(t.path(),&o); sign_in(&s,41).await; let c=load(&s,41,"codex").await.unwrap(); let (token,item)=c.select(&s,41,"auto").await.unwrap(); assert_eq!(token,"cb_dt_catalog"); assert_eq!(item.id,"gpt-6.3-astra"); let r=seen.await.unwrap(); assert!(r.iter().all(|x|!x.starts_with("POST /api/v1/keys "))); }
-    #[tokio::test] async fn model_probe_401_refreshes_gateway_once_and_does_not_fallback_to_keys() { let (o,seen)=serve(vec![ok(json!({"token":"cb_dt_stale","expires_at":"2099","expires_in":3600})),("401 Unauthorized","{}".into()),ok(json!({"token":"cb_dt_fresh","expires_at":"2099","expires_in":3600})),("200 OK",json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string())]).await; let t=tempfile::tempdir().unwrap(); let s=session(t.path(),&o); sign_in(&s,42).await; let c=load(&s,42,"codex").await.unwrap(); assert_eq!(c.select(&s,42,"auto").await.unwrap().0,"cb_dt_fresh"); let r=seen.await.unwrap(); assert_eq!(r.iter().filter(|x|x.starts_with("POST /api/v1/desktop/gateway-token ")).count(),2); assert!(r.iter().all(|x|!x.starts_with("POST /api/v1/keys "))); }
+    fn curated(ids: &[&str]) -> Vec<String> {
+        let mut c = Catalog::default();
+        c.add("builtin", None, "", ids.iter().map(|s| s.to_string()).collect());
+        c.finish().models.models
+    }
+
+    #[test]
+    fn flagships_are_capped_per_vendor_and_keep_relay_spelling() {
+        let models = curated(&[
+            "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1", "claude-opus-5-6",
+            "claude-sonnet-5-6", "gemini-helium", "gemini-4-neon", "grok-4.7",
+        ]);
+        assert_eq!(models, [
+            "gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-6", "claude-sonnet-5-6",
+            "gemini-helium", "gemini-4-neon", "grok-4.7",
+        ]);
+        assert!(models.iter().any(|id| *id == "gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn missing_flagships_use_slot_fallbacks_before_generic_versions() {
+        assert_eq!(
+            curated(&[
+                "gpt-6-mini", "relay/GPT-5", "claude-opus-4-6", "claude-sonnet-4-6",
+                "gemini-4-carbon", "gemini-helium-high", "grok-4.6-latest",
+            ]),
+            ["relay/GPT-5", "gpt-6-mini", "claude-opus-4-6", "claude-sonnet-4-6",
+             "gemini-helium-high", "gemini-4-carbon", "grok-4.6-latest"]
+        );
+    }
+
+    #[test]
+    fn catalog_selection_has_no_key_state_and_direct_models_are_not_omni() {
+        let mut c = Catalog::default();
+        c.add("codex", Some(1), "openai", vec!["gpt-6.3-astra".into()]);
+        let models = c.finish().models;
+        assert!(!models.using_omni_key);
+        assert!(!models.items[0].is_omni);
+    }
+    #[tokio::test]
+    async fn load_and_select_use_gateway_token_without_api_key_calls() {
+        let (o, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_catalog","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string()),
+        ]).await;
+        let t = tempfile::tempdir().unwrap();
+        let s = session(t.path(), &o);
+        sign_in(&s, 41).await;
+        let c = load(&s, 41, "codex").await.unwrap();
+        let (token, item) = c.select(&s, 41, "auto").await.unwrap();
+        assert_eq!(token, "cb_dt_catalog");
+        assert_eq!(item.id, "gpt-6.3-astra");
+        assert!(!item.is_omni);
+        let requests = seen.await.unwrap();
+        assert!(requests.iter().all(|x| !x.starts_with("POST /api/v1/keys ")));
+    }
+    #[tokio::test]
+    async fn model_probe_401_refreshes_gateway_once_and_does_not_fallback_to_keys() {
+        let (o, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_stale","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            ("401 Unauthorized", "{}".into()),
+            ok(json!({"token":"cb_dt_fresh","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string()),
+        ]).await;
+        let t = tempfile::tempdir().unwrap();
+        let s = session(t.path(), &o);
+        sign_in(&s, 42).await;
+        let c = load(&s, 42, "codex").await.unwrap();
+        assert_eq!(c.select(&s, 42, "auto").await.unwrap().0, "cb_dt_fresh");
+        let requests = seen.await.unwrap();
+        assert_eq!(requests.iter().filter(|x| x.starts_with("POST /api/v1/desktop/gateway-token ")).count(), 2);
+        assert!(requests.iter().all(|x| !x.starts_with("POST /api/v1/keys ")));
+    }
+
+    #[test]
+    fn stale_load_cannot_overwrite_a_refreshed_or_recreated_account() {
+        let mut account = AccountCache::default();
+        let old = account.epoch.clone();
+        let fresh = Catalog { models: agent_model_list(vec!["gpt-6.3-astra".into()]), ..Default::default() };
+        account.publish(&account.epoch.clone(), "builtin", &fresh);
+        account.epoch = Arc::new(());
+        account.publish(&old, "builtin", &Catalog::default());
+        assert_eq!(account.cached("builtin").unwrap().models.models, fresh.models.models);
+    }
+
+    #[tokio::test]
+    async fn cache_reuses_fresh_catalog_and_invalidates_on_explicit_clear() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_cache_1","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.3-astra"}]}).to_string()),
+            ok(json!({"token":"cb_dt_cache_2","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"},{"id":"gpt-6.3-astra"}]}).to_string()),
+        ]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path(), &origin);
+        sign_in(&s, 99).await;
+        let first = load(&s, 99, "codex").await.unwrap();
+        let cached = load(&s, 99, "codex").await.unwrap();
+        assert_eq!(first.models.models, cached.models.models);
+        invalidate_entry(&origin, 99, "codex");
+        s.evict_desktop_gateway_token_if(99, "cb_dt_cache_1").await;
+        let refreshed = load(&s, 99, "codex").await.unwrap();
+        assert_eq!(refreshed.models.models, ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(seen.await.unwrap().len(), 4);
+    }
 }

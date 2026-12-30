@@ -1550,7 +1550,8 @@ pub async fn agent_send(
     options: Option<agent::SendOptions>,
     channel: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<String> {
-    let s = &*s.current().await;
+    let session = s.current().await;
+    let s = &*session;
     // Accept both the current opts/onEvent and the original options/channel IPC.
     let mut options = opts.or(options).ok_or_else(|| Error::Other("Missing opts".into()))?;
     let channel: Channel<agent::Event> = on_event.or(channel).ok_or_else(|| Error::Other("Missing onEvent".into()))?.channel_on(webview);
@@ -1573,7 +1574,15 @@ pub async fn agent_send(
         if s.active().await != Some(user_id) {
             return Err(Error::Unauthorized);
         }
-        Ok(agent::Prepared { network: s.client.network.clone(), api_key: key, owner, agent_pat, http: s.client.http(), vendor: selected.vendor })
+        Ok(agent::Prepared {
+            network: s.client.network.clone(),
+            api_key: key,
+            owner,
+            agent_pat,
+            http: s.client.http(),
+            vendor: selected.vendor,
+            gateway_session: Some(session.clone()),
+        })
     };
     let prepared = tokio::select! {
         biased;
@@ -1589,14 +1598,14 @@ pub async fn agent_send(
         Err(e @ Error::Coded { .. }) => return Err(e),
         Err(e) => {
             let kind = if matches!(e, Error::Unauthorized) { "auth" } else { agent::classify(&e.to_string()) };
-            let _ = channel.send(agent::Event::Failed { kind, message: e.to_string() });
+            let _ = channel.send(agent::Event::Failed { kind, message: agent::scrub_failure(e.to_string(), &"") });
             return Ok(id);
         }
     };
     tauri::async_runtime::spawn(async move {
         let ch = channel.clone();
         if let Err(e) = agent::run_turn(registered, options, prep, channel).await {
-            let _ = ch.send(agent::Event::Failed { kind: "other", message: e.to_string() });
+            let _ = ch.send(agent::Event::Failed { kind: "other", message: agent::scrub_failure(e.to_string(), "") });
         }
     });
     Ok(id)

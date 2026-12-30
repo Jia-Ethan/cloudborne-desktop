@@ -215,7 +215,7 @@ pub(super) fn scrub(text: &str) -> String {
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
-            if len > 0 {
+            if len > 0 || rest.starts_with("sk-") {
                 out.push_str("[redacted]");
                 rest = &key[len..];
                 continue;
@@ -230,7 +230,7 @@ pub(super) fn scrub(text: &str) -> String {
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
                 .count();
-            if len > 0 {
+            if len > 0 || rest.starts_with("cb_dt_") {
                 out.push_str("[redacted]");
                 rest = &key[len..];
                 continue;
@@ -1979,7 +1979,7 @@ mod tests {
                 origin,
             },
             api_key: "placeholder".into(),
-            agent_pat: None,
+            agent_pat: None, gateway_session: None,
         };
         for (wire, status, reason) in [
             (Wire::Chat, "429", "quota exceeded"),
@@ -2159,7 +2159,7 @@ mod tests {
                 origin,
             },
             api_key: "placeholder".into(),
-            agent_pat: None,
+            agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2195,7 +2195,7 @@ mod tests {
                 origin,
             },
             api_key: "placeholder".into(),
-            agent_pat: None,
+            agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2346,7 +2346,7 @@ mod tests {
                     origin: origin.clone(),
                 },
                 api_key: "dummy".into(),
-                agent_pat: None,
+                agent_pat: None, gateway_session: None,
                 vendor: vendor.into(),
                 network: Default::default(),
                 http: reqwest::Client::new(),

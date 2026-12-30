@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{json, Value};
 use futures_util::stream::{self, StreamExt};
 use std::path::{Component, Path, PathBuf};
+use std::collections::HashMap;
 use tauri::ipc::Channel;
 use tokio::sync::{mpsc, oneshot};
 
@@ -161,6 +162,7 @@ struct Turn<'a> {
     reservation: &'a Reservation,
     prep: &'a Prepared,
     interrupted: Vec<SteerOptions>,
+    stream_scrubbers: HashMap<(String, &'static str), appserver::StreamScrubber>,
 }
 
 impl Turn<'_> {
@@ -361,7 +363,7 @@ impl Turn<'_> {
                         Err(fail("Command interrupted by updated user instructions"))
                     }
                     result = workbench::exec_streaming_in_dir(&dir, cmd, timeout_secs, |chunk| {
-                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk);
+                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk, &self.prep.api_key, self.stream_scrubbers.entry((id.clone(), "aggregated_output")).or_default());
                     }) => result,
                 };
                 // Preserve exactly what was streamed, including when select!
@@ -539,6 +541,15 @@ impl Turn<'_> {
         let mut history = wire.history(self.session, opts)?;
         let mut tool_rounds = 0;
         while tool_rounds < 64 {
+            let prep = if let Some(station) = &prep.gateway_session {
+                let mut refreshed = prep.clone();
+                refreshed.api_key = station
+                    .desktop_gateway_token(prep.owner.account_id, std::time::Duration::from_secs(30 * 60), false)
+                    .await?;
+                refreshed
+            } else {
+                prep.clone()
+            };
             if self.work != system_work {
                 system = self.system_prompt().await?;
                 system_work = self.work.clone();
@@ -563,13 +574,13 @@ impl Turn<'_> {
                     self.consume(wire, &mut history, Some(&partial), steers)?;
                     continue;
                 }
-                result = wire.stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
+                result = wire.stream(&prep, opts, &history, &system, &mut self.activity, |kind, text| {
                     let id = if kind == "reasoning" {
                         &reasoning
                     } else {
                         &message
                     };
-                    appserver::append(self.session, self.ch, id, kind, "text", text);
+                    appserver::append(self.session, self.ch, id, kind, "text", text, &prep.api_key, self.stream_scrubbers.entry((id.to_owned(), "text")).or_default());
                 }) => result?,
             };
             for (id, kind, text) in [
@@ -696,6 +707,7 @@ pub(super) async fn drive_at(
         reservation,
         prep,
         interrupted: vec![],
+            stream_scrubbers: HashMap::new(),
     };
     reservation.begin_builtin();
     let outcome = tokio::select! {
@@ -748,9 +760,9 @@ mod tests {
                 origin,
             },
             api_key: "dummy".into(),
-            agent_pat: None,
             vendor: vendor.into(),
             network: Default::default(), http: reqwest::Client::new(),
+            agent_pat: None, gateway_session: None,
         };
         (session, opts, prep)
     }
@@ -1075,7 +1087,8 @@ mod tests {
             Ok(())
         });
         let (_, answers) = mpsc::unbounded_channel();
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         let exec = call("exec", json!({"command":"printf ready >&2; sleep 10"}));
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn.tool(&exec)).await.unwrap().unwrap();
@@ -1096,7 +1109,8 @@ mod tests {
         let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -1148,7 +1162,8 @@ mod tests {
         workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -1181,7 +1196,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
         let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
         assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
@@ -1211,7 +1227,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for cwd in [json!("missing"), json!("sub folder/marker.txt"), json!(".."), json!(1)] {
@@ -1252,7 +1269,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         let switch = call("set_workspace", json!({"path":selected}));
@@ -1286,7 +1304,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for command in ["git status", "git diff --stat", "git branch --show-current", "git branch -a", "rg TODO", "find . -name '*.rs' -print", "pwd",
@@ -1343,7 +1362,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         for _ in 0..3 {
             assert_eq!(turn.tool(&call("delete_file", json!({"path":"retain.txt"}))).await.unwrap(), "User declined deletion");
@@ -1397,7 +1417,8 @@ mod tests {
                 }
                 Ok(())
             });
-            let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
+            let mut turn = Turn { interrupted: vec![],
+            stream_scrubbers: HashMap::new(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
             let command = |name| call(name, json!({"command":"echo hello"}));
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
@@ -1784,6 +1805,7 @@ mod tests {
 
         let mut turn = Turn {
             interrupted: vec![],
+            stream_scrubbers: HashMap::new(),
             activity: Activity::new(&ch),
             session: &mut session,
             ch: &ch,

@@ -127,8 +127,7 @@ mod tests {
         fs::write(work.join("AGENTS.md"), "root convention").unwrap();
         let prep = Prepared {
             owner: store::Owner { account_id: 1, origin: "https://relay.example".into() },
-            network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
-            api_key: String::new(), agent_pat: None,
+            network: Default::default(), http: reqwest::Client::new(), vendor: String::new(), api_key: String::new(), agent_pat: None, gateway_session: None,
         };
         let opts: SendOptions = serde_json::from_value(json!({
             "session":"test", "workdir":work, "prompt":"go", "clarify":false

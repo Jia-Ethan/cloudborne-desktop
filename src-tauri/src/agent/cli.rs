@@ -211,15 +211,16 @@ pub(super) async fn drive(
             )));
         }
         let mut text = super::protocol::scrub(&String::from_utf8_lossy(&bytes));
-        text = text.replace(&prep.api_key, "[redacted]");
+        if !prep.api_key.is_empty() { text = text.replace(&prep.api_key, "[redacted]"); }
         if bytes.len() > 1024 * 1024 {
             text.push_str("\n[truncated]");
         }
         let id = uuid::Uuid::new_v4().to_string();
-        appserver::emit(
+        appserver::emit_with_key(
             session,
             ch,
             json!({"id":id,"type":"agent_message","text":text,"status":"completed"}),
+            &prep.api_key,
         );
         Ok(Outcome::Done)
     };
@@ -241,11 +242,11 @@ mod tests {
             network: Default::default(),
             http: reqwest::Client::new(),
             api_key: "dummy-session-value".into(),
-            agent_pat: None,
             owner: store::Owner {
                 account_id: 1,
                 origin: "https://test.invalid".into(),
             },
+            agent_pat: None, gateway_session: None,
         };
         let opts: SendOptions =
             serde_json::from_value(json!({"prompt":"hi","session":"test","model":"deepseek-chat"}))

@@ -14,6 +14,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use chrono::{DateTime, Utc};
 
 use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
@@ -216,7 +217,7 @@ pub struct StationSession {
     accounts: Mutex<Accounts>,
     /// Serializes PAT provisioning with sign-in, sign-out and account removal.
     assistant_pat: Mutex<()>,
-    desktop_gateway_tokens: Mutex<HashMap<i64, CachedDesktopGatewayToken>>,
+    desktop_gateway: Mutex<DesktopGatewayState>,
     /// Pending 2FA login between the two login steps.
     pub pending_2fa: Mutex<Option<Pending2fa>>,
 }
@@ -224,6 +225,18 @@ pub struct StationSession {
 struct CachedDesktopGatewayToken {
     token: String,
     expires_at: Instant,
+}
+
+#[derive(Default)]
+struct DesktopGatewayState {
+    tokens: HashMap<i64, CachedDesktopGatewayToken>,
+    epochs: HashMap<i64, u64>,
+}
+
+fn next_epoch(epochs: &mut HashMap<i64, u64>, uid: i64) -> u64 {
+    let epoch = epochs.entry(uid).or_insert(0);
+    *epoch = epoch.wrapping_add(1);
+    *epoch
 }
 
 impl Session {
@@ -353,7 +366,7 @@ impl StationSession {
             station,
             accounts: Mutex::new(Accounts::load(store.as_ref())),
             assistant_pat: Mutex::new(()),
-            desktop_gateway_tokens: Mutex::new(HashMap::new()),
+            desktop_gateway: Mutex::new(DesktopGatewayState::default()),
             store,
             pending_2fa: Mutex::new(None),
         })
@@ -396,25 +409,67 @@ impl StationSession {
     ) -> Result<String> {
         if !force_refresh {
             let now = Instant::now();
-            if let Some(cached) = self.desktop_gateway_tokens.lock().await.get(&uid) {
+            if let Some(cached) = self.desktop_gateway.lock().await.tokens.get(&uid) {
                 if cached.expires_at.saturating_duration_since(now) >= min_remaining {
                     return Ok(cached.token.clone());
                 }
             }
         }
+        let epoch = self.desktop_gateway.lock().await.epochs.get(&uid).copied().unwrap_or(0);
         let c = &self.client;
         let token = self
             .authed_as(uid, |a| async move { c.desktop_gateway_token(&a).await })
             .await?;
+        if token.token.trim().is_empty() || !token.token.starts_with("cb_dt_") || token.expires_in <= 0 {
+            return Err(Error::Api(crate::lang::tr(
+                "中转站返回了无效的 Desktop Direct Gateway Token",
+                "The relay returned an invalid Desktop Direct Gateway Token",
+            ).into()));
+        }
         let expires_in = token.expires_in.max(0) as u64;
-        self.desktop_gateway_tokens.lock().await.insert(
+        let now = Instant::now();
+        let mut expires_at = now + Duration::from_secs(expires_in);
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(&token.expires_at) {
+            let parsed = parsed.with_timezone(&Utc);
+            if parsed <= Utc::now() {
+                return Err(Error::Api(crate::lang::tr(
+                    "中转站返回的 Desktop Direct Gateway Token 已过期",
+                    "The relay returned an expired Desktop Direct Gateway Token",
+                ).into()));
+            }
+            let seconds = (parsed.timestamp() - Utc::now().timestamp()).max(0) as u64;
+            expires_at = expires_at.min(now + Duration::from_secs(seconds));
+        }
+        let accounts = self.accounts.lock().await;
+        let mut gateway = self.desktop_gateway.lock().await;
+        if accounts.tokens(uid).is_none() {
+            return Err(Error::Unauthorized);
+        }
+        if gateway.epochs.get(&uid).copied().unwrap_or(0) != epoch {
+            return Err(Error::Unauthorized);
+        }
+        gateway.tokens.insert(
             uid,
             CachedDesktopGatewayToken {
                 token: token.token.clone(),
-                expires_at: Instant::now() + Duration::from_secs(expires_in),
+                expires_at,
             },
         );
         Ok(token.token)
+    }
+
+    pub async fn evict_desktop_gateway_token_if(&self, uid: i64, rejected: &str) {
+        let mut gateway = self.desktop_gateway.lock().await;
+        if gateway.tokens.get(&uid).is_some_and(|cached| cached.token == rejected) {
+            gateway.tokens.remove(&uid);
+        }
+    }
+
+    async fn begin_account_replacement(&self, uid: i64) {
+        let _accounts = self.accounts.lock().await;
+        let mut gateway = self.desktop_gateway.lock().await;
+        next_epoch(&mut gateway.epochs, uid);
+        gateway.tokens.remove(&uid);
     }
 
     pub async fn list(&self) -> Vec<AccountInfo> {
@@ -426,6 +481,7 @@ impl StationSession {
     /// any remembered one is forgotten.
     pub async fn add(&self, user: &User, t: Tokens, remember: Option<&str>) -> Result<()> {
         let _guard = self.assistant_pat.lock().await;
+        self.begin_account_replacement(user.id).await;
         {
             let mut accounts = self.accounts.lock().await;
             let password = remember.map_or(PasswordUpdate::Forget, PasswordUpdate::Remember);
@@ -453,6 +509,9 @@ impl StationSession {
                     (pat, accounts, pending_2fa)
                 } => guards,
             };
+            let mut gateway = self.desktop_gateway.lock().await;
+            next_epoch(&mut gateway.epochs, user.id);
+            gateway.tokens.remove(&user.id);
             attempt.commit(|| {
                 self.save_signed_in_account(&mut accounts, user, tokens, PasswordUpdate::Keep)?;
                 *pending_2fa = None;
@@ -460,6 +519,7 @@ impl StationSession {
             })?;
             drop(pending_2fa);
             drop(accounts);
+            drop(gateway);
             self.retry_sign_in_revokes(user.id).await;
             Ok(())
         }
@@ -652,7 +712,7 @@ impl StationSession {
     /// account hands over to the next signed-in one; returns the new active id.
     pub async fn remove(&self, user_id: i64, on_remove: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
-        self.desktop_gateway_tokens.lock().await.remove(&user_id);
+        self.begin_account_replacement(user_id).await;
         self.clear_agent_pat(user_id).await?;
         let gone = {
             let mut a = self.accounts.lock().await;
@@ -677,7 +737,7 @@ impl StationSession {
         let Some(id) = self.accounts.lock().await.active else {
             return Ok(None);
         };
-        self.desktop_gateway_tokens.lock().await.remove(&id);
+        self.begin_account_replacement(id).await;
         self.clear_agent_pat(id).await?;
         let tokens = {
             let mut a = self.accounts.lock().await;
@@ -873,8 +933,12 @@ impl StationSession {
                     }
                 }
                 guard.sign_out(id);
-                self.desktop_gateway_tokens.lock().await.remove(&id);
+                drop(guard);
+                let mut gateway = self.desktop_gateway.lock().await;
+                next_epoch(&mut gateway.epochs, id);
+                gateway.tokens.remove(&id);
                 let _ = accounts::delete_tokens(self.store.as_ref(), id);
+                let guard = self.accounts.lock().await;
                 self.save_index(&guard);
                 Err(Error::Unauthorized)
             }
@@ -929,7 +993,7 @@ pub(crate) mod tests {
             store: Box::new(FileStore::new(path.into())),
             accounts: Mutex::new(Accounts::default()),
             assistant_pat: Mutex::new(()),
-            desktop_gateway_tokens: Mutex::new(HashMap::new()),
+            desktop_gateway: Mutex::new(DesktopGatewayState::default()),
             pending_2fa: Mutex::new(None),
         }
     }
@@ -1056,6 +1120,8 @@ pub(crate) mod tests {
             .iter()
             .all(|r| !r.starts_with("POST /api/v1/keys ")));
     }
+
+
 
     #[tokio::test]
     async fn fresh_cn_preserves_global_upgrades_and_network_across_restarts() {
