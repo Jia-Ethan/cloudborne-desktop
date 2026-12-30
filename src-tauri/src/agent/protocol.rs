@@ -772,7 +772,11 @@ impl Wire {
         if !older.is_empty() {
             older.reverse();
             let summary = format!("<earlier_conversation_summary>\n{}\n</earlier_conversation_summary>\n", older.join("\n"));
-            kept[0].0.insert_str(0, &summary);
+            if let Some((user, _)) = kept.first_mut() {
+                user.insert_str(0, &summary);
+            } else {
+                history.push(json!({"role":"user","content":summary}));
+            }
         }
         for (user, reply) in kept {
             history.push(json!({"role":"user","content":user}));
