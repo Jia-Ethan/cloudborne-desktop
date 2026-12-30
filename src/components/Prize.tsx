@@ -37,6 +37,12 @@ export function PrizeText({ draw }: { draw: Pick<Draw, 'kind' | 'amount' | 'deta
       );
     case 'pack':
       return <>{packText(t, h)}</>;
+    case 'gift_card':
+      return (
+        <>
+          {dollars(h.value)} · {t('lottery.giftCardLabel')}
+        </>
+      );
     case 'again':
       return <>{t('lottery.again')}</>;
     case 'concurrency':

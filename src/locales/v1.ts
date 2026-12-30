@@ -110,8 +110,8 @@ export const v1Zh = {
   'groups.peakBadge': '高峰 ×{rate}',
 
   // Wallet, Online Alipay Recharge & Orders
-  'wallet.tabRecharge': '在线充值',
-  'wallet.tabRedeem': '兑换与转账',
+  'wallet.tabRecharge': '充值与礼卡',
+  'wallet.tabRedeem': '礼品卡与转账',
   'wallet.tabOrders': '我的订单',
   'wallet.quickRecharge': '在线充值',
   'wallet.credit.title': '签账额度',
@@ -427,8 +427,8 @@ export const v1En: Record<V1MessageKey, string> = {
   'groups.unlockAction': 'Upgrade',
   'groups.peakBadge': 'Peak ×{rate}',
 
-  'wallet.tabRecharge': 'Top Up',
-  'wallet.tabRedeem': 'Redeem & Transfer',
+  'wallet.tabRecharge': 'Top Up & Gift',
+  'wallet.tabRedeem': 'Gift Cards & Transfer',
   'wallet.tabOrders': 'Orders',
   'wallet.quickRecharge': 'Top Up',
   'wallet.credit.title': 'Charge Line',

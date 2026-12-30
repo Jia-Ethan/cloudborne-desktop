@@ -356,6 +356,44 @@ impl Client {
         )
         .await
     }
+
+    pub async fn gift_cards_mine(&self, access: &str) -> Result<Value> {
+        self.send(
+            self.http()
+                .get(self.url("/api/v1/gift-cards/mine"))
+                .bearer_auth(access),
+        )
+        .await
+    }
+
+    pub async fn gift_card_claim(&self, access: &str, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http()
+                .post(self.url("/api/v1/gift-cards/claim"))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn gift_card_update(&self, access: &str, id: i64, payload: &Value) -> Result<Value> {
+        self.send(
+            self.http()
+                .patch(self.url(&format!("/api/v1/gift-cards/{id}")))
+                .bearer_auth(access)
+                .json(payload),
+        )
+        .await
+    }
+
+    pub async fn gift_card_rotate_share(&self, access: &str, id: i64) -> Result<Value> {
+        self.send(
+            self.http()
+                .post(self.url(&format!("/api/v1/gift-cards/{id}/rotate-share")))
+                .bearer_auth(access),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -565,5 +603,39 @@ mod tests {
             Error::Api(msg) => assert!(msg.contains("model not found")),
             other => panic!("expected Api error for 400, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn gift_card_routes_match_relay_verbs_and_bodies() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"owned": [], "received": []})),
+            ok(json!({"card": {"id": 9, "status": "used"}, "new_balance": 120.0})),
+            ok(json!({"id": 9, "greeting": "万事胜意"})),
+            ok(json!({"id": 9, "share_token": "tok_new"})),
+        ])
+        .await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        c.gift_cards_mine("mock").await.unwrap();
+        c.gift_card_claim("mock", &json!({"code": "CBG-1111-2222-3333"}))
+            .await
+            .unwrap();
+        c.gift_card_update("mock", 9, &json!({"greeting": "万事胜意", "theme": "cinnabar"}))
+            .await
+            .unwrap();
+        c.gift_card_rotate_share("mock", 9).await.unwrap();
+
+        let calls = seen.await.unwrap();
+        let expected = [
+            "GET /api/v1/gift-cards/mine HTTP",
+            "POST /api/v1/gift-cards/claim HTTP",
+            "PATCH /api/v1/gift-cards/9 HTTP",
+            "POST /api/v1/gift-cards/9/rotate-share HTTP",
+        ];
+        for (call, prefix) in calls.iter().zip(expected) {
+            assert!(call.starts_with(prefix), "got: {call}");
+            assert!(call.contains("authorization: Bearer mock"));
+        }
+        assert_eq!(body(&calls[1]), json!({"code": "CBG-1111-2222-3333"}));
+        assert_eq!(body(&calls[2]), json!({"greeting": "万事胜意", "theme": "cinnabar"}));
     }
 }

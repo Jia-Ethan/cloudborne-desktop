@@ -418,6 +418,50 @@ describe('concurrency and pity boost prizes', () => {
     expect(headline({ kind: 'concurrency', amount: 0, detail: { concurrency: 1 } })).toEqual({ kind: 'concurrency', n: 1 });
     expect(headline({ kind: 'pity_boost', amount: 0, detail: { skip: 5 } })).toEqual({ kind: 'pity', n: 5 });
   });
+
+  it('supports transferable gift_card prizes with face-value cost ceiling and 30d default validity', () => {
+    const gc = withKind({ id: 'gc', name: '螺钿礼卡', rarity: 'epic', kind: 'gift_card', weight: 2 }, 'gift_card');
+    expect(gc).toEqual({
+      id: 'gc',
+      name: '螺钿礼卡',
+      rarity: 'epic',
+      kind: 'gift_card',
+      weight: 2,
+      amount: 20,
+      gift_theme: 'pearl',
+      validity_days: 30,
+    });
+    expect(prizeMax(gc)).toBe(20);
+    expect(settingsProblem(settings([gc]))).toBeNull();
+    expect(settingsProblem(settings([{ ...gc, amount: 0 }]))?.problem).toBe('giftCardAmount');
+    expect(settingsProblem(settings([{ ...gc, validity_days: -1 }]))?.problem).toBe('giftCardValidityDays');
+    expect(settingsProblem(settings([{ ...gc, validity_days: 3651 }]))?.problem).toBe('giftCardValidityDays');
+    expect(settingsProblem(settings([{ ...gc, validity_days: 0 }]))).toBeNull();
+    expect(
+      headline({
+        kind: 'gift_card',
+        amount: 0,
+        detail: {
+          gift_card_id: 88,
+          gift_card_code: 'CBP-AAAA-BBBB-CCCC',
+          share_token: 'tok_abc',
+          gift_theme: 'pearl',
+          gift_value: 20,
+          validity_days: 30,
+          expires_at: '2027-01-29T00:00:00Z',
+        },
+      }),
+    ).toEqual({
+      kind: 'gift_card',
+      value: 20,
+      theme: 'pearl',
+      code: 'CBP-AAAA-BBBB-CCCC',
+      shareToken: 'tok_abc',
+      giftCardId: 88,
+      validityDays: 30,
+      expiresAt: '2027-01-29T00:00:00Z',
+    });
+  });
 });
 
 describe('first-open boost visibility and pack sticker', () => {

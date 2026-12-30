@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import markPath from '../../brand/dist/mark-path.json';
-import { errorText, type Draw, type LotteryStatus, type Rarity } from '../api';
+import { errorText, type Draw, type GiftCard, type LotteryStatus, type Rarity } from '../api';
 import { useI18n } from '../i18n';
 import { balanceGained, batchSize, dollars, nextBoundaryDelayMs, statusCrossedBoundary } from '../lottery';
 import { lotterySfx, setLotterySoundOn, useLotterySoundOn } from '../lottery/lotterySound';
 import { CONFETTI_COLORS, bestRarity, isMysteryDraw } from '../lottery/packThemes';
 import { allSettled, clamp, createPose, rand, stepSprings, type Pose, type Spring } from '../lottery/spring';
 import { arrangeBatchCards, computeCardLayout, getGlitterDataUrl, poly, type CardSlot } from '../lottery/tearGeometry';
+import { giftCardFromDraw } from '../utils/giftCards';
 import { FoilPack, type FoilPackHandle, type PackHandoff, type PackOpenResult } from './FoilPack';
 import { Icon } from './Icon';
 import { PrizeCard } from './PrizeCard';
@@ -23,6 +24,7 @@ interface PackPortalProps {
   onResultAccepted: (status: LotteryStatus) => void;
   onRefresh: () => Promise<LotteryStatus | null>;
   onBalance: () => void;
+  onOpenGiftCard?: (card: GiftCard) => void;
   onClose: () => void;
 }
 
@@ -144,6 +146,7 @@ export function PackPortal({
   onResultAccepted,
   onRefresh,
   onBalance,
+  onOpenGiftCard,
   onClose,
 }: PackPortalProps) {
   const { t } = useI18n();
@@ -894,6 +897,13 @@ export function PackPortal({
     () => orderedDraws.filter((_, idx) => flippedSet.has(idx)),
     [orderedDraws, flippedSet],
   );
+  const revealedGiftCard = useMemo(() => {
+    const cards = revealedDraws
+      .map((d) => giftCardFromDraw(d))
+      .filter((c): c is GiftCard => c !== null)
+      .sort((a, b) => b.value - a.value);
+    return cards[0] ?? null;
+  }, [revealedDraws]);
   const revealedBalance = useMemo(() => balanceGained(revealedDraws), [revealedDraws]);
   const totalBigHits = useMemo(
     () => orderedDraws.filter((d) => d.kind !== 'none' && (d.rarity === 'epic' || d.rarity === 'legendary')).length,
@@ -1253,8 +1263,22 @@ export function PackPortal({
             </>
           ) : (
             <>
+              {revealedGiftCard && onOpenGiftCard && (
+                <button
+                  type="button"
+                  className="pk-action-btn primary"
+                  onClick={() => {
+                    acceptResult(handoff);
+                    onClose();
+                    onOpenGiftCard(revealedGiftCard);
+                  }}
+                >
+                  <Icon name="gift" className="size-4" />
+                  {t('lottery.giftCardManage')}
+                </button>
+              )}
               {leftPacks > 0 && (
-                <button type="button" className="pk-action-btn primary" onClick={() => openAnother(1)}>
+                <button type="button" className={`pk-action-btn ${revealedGiftCard ? '' : 'primary'}`} onClick={() => openAnother(1)}>
                   <Icon name="pack" className="size-4" />
                   {t('lottery.openAnother', { n: leftPacks })}
                 </button>

@@ -1151,11 +1151,41 @@ pub async fn redeem(s: State<'_, Session>, code: String) -> Result<serde_json::V
     let s = &*s.current().await;
     let code = code.trim().to_string();
     if code.is_empty() {
-        return Err(Error::Api(tr("请输入兑换码", "Enter a code").into()));
+        return Err(Error::Api(tr("请输入礼品卡码或兑换码", "Enter a gift card code").into()));
     }
     let c = &s.client;
     let code = &code;
     s.authed(|a| async move { c.redeem(&a, code).await }).await
+}
+
+#[tauri::command]
+pub async fn gift_cards_mine(s: State<'_, Session>) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.gift_cards_mine(&a).await }).await
+}
+
+#[tauri::command]
+pub async fn gift_card_claim(s: State<'_, Session>, payload: serde_json::Value) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.gift_card_claim(&a, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn gift_card_update(s: State<'_, Session>, id: i64, payload: serde_json::Value) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    let payload = &payload;
+    s.authed(|a| async move { c.gift_card_update(&a, id, payload).await }).await
+}
+
+#[tauri::command]
+pub async fn gift_card_rotate_share(s: State<'_, Session>, id: i64) -> Result<serde_json::Value> {
+    let s = &*s.current().await;
+    let c = &s.client;
+    s.authed(|a| async move { c.gift_card_rotate_share(&a, id).await }).await
 }
 
 /// This account's redeemed codes and balance changes, newest first.

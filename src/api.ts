@@ -53,6 +53,39 @@ export function displayName(u: { username?: string; email: string }): string {
   return u.username?.trim() || u.email.split('@')[0] || u.email;
 }
 
+export type GiftCardTheme = 'cloud' | 'celadon' | 'cinnabar' | 'dawn' | 'obsidian' | 'pearl';
+export type GiftCardSource = 'admin' | 'purchase' | 'lottery';
+
+export interface GiftCard {
+  id: number;
+  code: string;
+  share_token?: string | null;
+  type: string;
+  value: number;
+  status: 'unused' | 'used' | 'expired' | 'disabled' | string;
+  theme: GiftCardTheme;
+  greeting?: string;
+  sender_name?: string;
+  source: GiftCardSource;
+  owner_user_id?: number | null;
+  purchase_order_id?: number | null;
+  claimed_by_label?: string;
+  used_at?: string | null;
+  expires_at?: string | null;
+  created_at: string;
+}
+
+export interface GiftCardMineResponse {
+  owned: GiftCard[];
+  received: GiftCard[];
+}
+
+export interface GiftCardClaimResponse {
+  card: GiftCard;
+  new_balance?: number;
+  new_concurrency?: number;
+}
+
 export type Rarity = 'common' | 'rare' | 'epic' | 'legendary';
 export type PrizeKind =
   | 'balance_fixed'
@@ -61,6 +94,7 @@ export type PrizeKind =
   | 'discount'
   | 'credit'
   | 'token_pack'
+  | 'gift_card'
   | 'concurrency'
   | 'pity_boost'
   | 'extra_draw'
@@ -78,12 +112,16 @@ export interface Prize {
   cap?: number;
   rate?: number;
   hours?: number;
-  /** credit: $ granted; token_pack: what one pack counts for in the budget and the cost ceiling. */
+  /** credit: $ granted; token_pack: booked value; gift_card: $ face value. */
   amount?: number;
   /** token_pack: the group the pack pays for. */
   group_id?: number;
   /** token_pack: million tokens, in 0.1 steps. */
   tokens?: number;
+  /** gift_card: Song-Dynasty craft face theme (defaults to 'pearl'). */
+  gift_theme?: GiftCardTheme;
+  /** gift_card: validity in days (0 = never expires; defaults to 30). */
+  validity_days?: number;
 }
 
 export interface LotterySettings {
@@ -904,6 +942,10 @@ export interface PaymentOrder {
   refund_amount?: number;
   refund_reason?: string;
   provider_instance_id?: string;
+  gift_theme?: GiftCardTheme;
+  gift_greeting?: string;
+  gift_sender_name?: string;
+  gift_card?: GiftCard | null;
 }
 
 export interface ExportedFile {
@@ -1311,6 +1353,12 @@ export const api = {
   lotteryBuy: (count: number) => invoke<{ bought: number; status: LotteryStatus }>('lottery_buy', { count }),
   redeem: (code: string) => invoke<RedeemItem>('redeem', { code }),
   redeemHistory: (page: number, pageSize: number) => invoke<Page<RedeemItem>>('redeem_history', { page, pageSize }),
+  giftCardsMine: () => invoke<GiftCardMineResponse>('gift_cards_mine'),
+  giftCardClaim: (payload: { share_token?: string; code?: string; confirm_partner_bind?: boolean }) =>
+    invoke<GiftCardClaimResponse>('gift_card_claim', { payload }),
+  giftCardUpdate: (id: number, payload: { greeting?: string; sender_name?: string; theme?: GiftCardTheme }) =>
+    invoke<GiftCard>('gift_card_update', { id, payload }),
+  giftCardRotateShare: (id: number) => invoke<GiftCard>('gift_card_rotate_share', { id }),
   tokenPacks: () => invoke<TokenPack[]>('token_packs'),
   transfer: (recipient: string, amount: number, password: string) => invoke<TransferResult>('transfer', { recipient, amount, password }),
   invites: () => invoke<Invites>('invites'),

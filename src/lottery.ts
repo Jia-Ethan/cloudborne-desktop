@@ -9,6 +9,7 @@ export const KINDS: Prize['kind'][] = [
   'discount',
   'credit',
   'token_pack',
+  'gift_card',
   'concurrency',
   'pity_boost',
   'extra_draw',
@@ -50,6 +51,7 @@ export function prizeMax(p: Prize): number {
       return Math.max(0, p.cap ?? 0);
     case 'credit':
     case 'token_pack':
+    case 'gift_card':
       return Math.max(0, p.amount ?? 0);
     case 'concurrency':
     case 'pity_boost':
@@ -188,6 +190,8 @@ export type SettingsProblem =
   | 'packTokens'
   | 'packHours'
   | 'packAmount'
+  | 'giftCardAmount'
+  | 'giftCardValidityDays'
   | 'concurrency'
   | 'pityBoost'
   | 'pityBoostRarity'
@@ -251,6 +255,13 @@ export function settingsProblem(s: LotterySettings): { problem: SettingsProblem;
       if (!(isInt(h) && h >= 1 && h <= 720)) return { problem: 'packHours', index: i };
       if (!((p.amount ?? 0) > 0)) return { problem: 'packAmount', index: i };
     }
+    if (p.kind === 'gift_card') {
+      if (!((p.amount ?? 0) > 0)) return { problem: 'giftCardAmount', index: i };
+      if (p.validity_days !== undefined) {
+        const d = p.validity_days;
+        if (!(isInt(d) && d >= 0 && d <= 3650)) return { problem: 'giftCardValidityDays', index: i };
+      }
+    }
     if (p.kind === 'concurrency') {
       const n = p.amount ?? 0;
       if (!(isInt(n) && n >= 1 && n <= 10)) return { problem: 'concurrency', index: i };
@@ -288,6 +299,8 @@ export function withKind(p: Prize, kind: Prize['kind']): Prize {
       return { ...base, amount: 20, hours: 24 };
     case 'token_pack':
       return { ...base, group_id: 0, tokens: 1, hours: 168, amount: 5 };
+    case 'gift_card':
+      return { ...base, amount: 20, gift_theme: 'pearl', validity_days: 30 };
     case 'concurrency':
       return { ...base, amount: 1 };
     case 'pity_boost':
@@ -444,6 +457,17 @@ export type Headline =
   | { kind: 'credit'; value: number; hours: number }
   /** `tokens` as shown ("1M", "500K"); `group` is empty when an older relay left it out. */
   | { kind: 'pack'; tokens: string; group: string; hours: number }
+  /** Transferable Gift Card issued from a card pack. */
+  | {
+      kind: 'gift_card';
+      value: number;
+      theme: string;
+      code: string;
+      shareToken: string;
+      giftCardId: number;
+      validityDays: number;
+      expiresAt: string;
+    }
   | { kind: 'again' }
   /** Permanent concurrency added to the account. */
   | { kind: 'concurrency'; n: number }
@@ -460,6 +484,17 @@ export function headline(d: Pick<Draw, 'kind' | 'amount' | 'detail'>): Headline 
       return { kind: 'credit', value: num('amount') || d.amount, hours: num('hours') };
     case 'token_pack':
       return { kind: 'pack', tokens: tokenCount(num('tokens')), group: String(d.detail?.group_name ?? ''), hours: num('hours') };
+    case 'gift_card':
+      return {
+        kind: 'gift_card',
+        value: num('gift_value') || d.amount,
+        theme: String(d.detail?.gift_theme ?? 'pearl'),
+        code: String(d.detail?.gift_card_code ?? ''),
+        shareToken: String(d.detail?.share_token ?? ''),
+        giftCardId: num('gift_card_id'),
+        validityDays: num('validity_days') || 30,
+        expiresAt: String(d.detail?.expires_at ?? ''),
+      };
     case 'extra_draw':
       return { kind: 'again' };
     case 'concurrency':
