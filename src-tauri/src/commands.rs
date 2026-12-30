@@ -1713,8 +1713,8 @@ mod auth_tests {
         let models = ("200 OK", json!({"data":[{"id":"gpt-5.4"}]}).to_string());
         let (origin, seen) = serve(vec![
             ok(json!({"items":[{"id":6,"name":key_name(tool),"group_id":4,"key":"dummy","status":"active"}]})),
-            models.clone(), models.clone(), ok(json!({"token":"cb_dt_test","expires_at":"2099","expires_in":3600})),
-            models.clone(), ok(json!({})), models,
+            models.clone(), models.clone(), ok(json!({"token":"cb_dt_test","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            models, ok(json!({})), ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
         ]).await;
         let s = session(home, &origin);
         sign_in(&s, 3).await;
@@ -1737,8 +1737,8 @@ mod auth_tests {
         assert!(result.key_deleted);
         assert_eq!(serde_json::to_value(&result).unwrap(), json!({"backups":result.backups,"key_deleted":true}));
         assert!(state::load(home).unwrap().tool_keys.is_empty());
-        assert_eq!(load().await.unwrap().models.models, ["gpt-5.4"]);
-        assert!(seen.await.unwrap().iter().any(|r| r.starts_with("DELETE /api/v1/keys/6 ")));
+        assert_eq!(load().await.unwrap().models.models, ["gpt-6.2-sol"]);
+        assert!(seen.await.unwrap()[5].starts_with("DELETE /api/v1/keys/6 "));
     }
 
     #[tokio::test]
