@@ -149,6 +149,26 @@ fn prompt(session: &store::Session, opts: &SendOptions) -> String {
     text
 }
 
+// Drain stderr even when the child is chatty. Only retain the authentication
+// signal, never forward the CLI's diagnostics or credentials to the transcript.
+async fn stderr_auth_failure(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<bool> {
+    let mut buffer = [0; 8192];
+    let mut tail = String::new();
+    loop {
+        let size = stderr.read(&mut buffer).await?;
+        if size == 0 {
+            return Ok(false);
+        }
+        tail.push_str(&String::from_utf8_lossy(&buffer[..size]));
+        if super::classify(&tail) == "auth" {
+            tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+            return Ok(true);
+        }
+        let start = tail.floor_char_boundary(tail.len().saturating_sub(32));
+        tail.drain(..start);
+    }
+}
+
 pub(super) async fn drive(
     root: &Path,
     opts: &SendOptions,
@@ -179,7 +199,7 @@ pub(super) async fn drive(
         let mut group = workbench::ProcessGroup(child.id());
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let write = async {
             stdin.write_all(input.as_bytes()).await?;
             stdin.shutdown().await?;
@@ -195,20 +215,17 @@ pub(super) async fn drive(
             tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
             Ok::<_, std::io::Error>(bytes)
         };
-        let mut discard=tokio::io::sink();
-        let (status, _, bytes, _) = tokio::try_join!(
-            child.wait(),
-            write,
-            read,
-            tokio::io::copy(&mut stderr, &mut discard)
+        let (status, _, bytes, rejected) = tokio::try_join!(
+            child.wait(), write, read, stderr_auth_failure(stderr)
         )
         .map_err(|e| Error::io(&bin, e))?;
         group.0 = None;
         if !status.success() || bytes.is_empty() {
-            return Err(Error::Other(format!(
-                "{} CLI failed ({status})",
-                tool.display_name()
-            )));
+            let message = format!("{} CLI failed ({status})", tool.display_name());
+            if rejected || super::classify(&String::from_utf8_lossy(&bytes)) == "auth" {
+                return Ok(Outcome::Failed("auth", message));
+            }
+            return Err(Error::Other(message));
         }
         let mut text = super::protocol::scrub_with_key(&String::from_utf8_lossy(&bytes), &prep.api_key);
         if bytes.len() > 1024 * 1024 {
@@ -233,6 +250,14 @@ pub(super) async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn detects_auth_failure_across_stderr_reads_without_echoing_diagnostics() {
+        let mut bytes = vec![b' '; 8190];
+        bytes.extend_from_slice(b"HTTP 401 Unauthorized cb_dt_TEST_ONLY");
+        assert!(stderr_auth_failure(&bytes[..]).await.unwrap());
+        assert!(!stderr_auth_failure(&b"failed to open file"[..]).await.unwrap());
+    }
+
     #[test]
     fn isolated_configs_and_arguments_never_contain_the_key() {
         let tmp = tempfile::tempdir().unwrap();
