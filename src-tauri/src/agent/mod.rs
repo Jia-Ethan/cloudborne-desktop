@@ -4,6 +4,7 @@
 
 mod appserver;
 mod builtin;
+mod guardrails;
 mod cli;
 mod protocol;
 mod permissions;

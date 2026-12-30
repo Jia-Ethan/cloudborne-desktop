@@ -766,6 +766,21 @@ impl Wire {
 
     // Some(text) closes a plain or interrupted reply. None follows a complete
     // tool batch, where Messages already has an open user turn for its results.
+    pub fn remind(self, history:&mut Vec<Value>, assistant:Option<&str>, text:&str) {
+        if let Some(reply)=assistant.filter(|s|!s.is_empty()) {
+            history.push(json!({"role":"assistant","content":reply}));
+        }
+        let text=format!("<system-reminder>{text}</system-reminder>");
+        if self==Self::Messages && history.last().is_some_and(|v|v["role"]=="user") {
+            let content=&mut history.last_mut().unwrap()["content"];
+            if let Some(blocks)=content.as_array_mut() {
+                blocks.push(json!({"type":"text","text":text}));
+                return;
+            }
+        }
+        history.push(json!({"role":"user","content":text}));
+    }
+
     pub fn steer(self, history: &mut Vec<Value>, assistant: Option<&str>, steers: &[SteerOptions], work: Option<&Path>) -> Result<()> {
         if let Some(text) = assistant {
             let text = if text.trim().is_empty() {
@@ -1045,7 +1060,7 @@ impl Wire {
                 }
                 let mut outputs = vec![];
                 for (c, result) in calls.zip(results) {
-                    let args: Value = serde_json::from_str(&c.args).map_err(|_| invalid())?;
+                    let args: Value = serde_json::from_str(&c.args).ok().filter(Value::is_object).unwrap_or_else(||json!({}));
                     blocks.push(json!({"type":"tool_use","id":c.id,"name":c.name,"input":args}));
                     outputs.push(json!({"type":"tool_result","tool_use_id":c.id,"content":result}));
                 }

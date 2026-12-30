@@ -706,6 +706,7 @@ impl Turn<'_> {
         let mut system_work = self.work.clone();
         let mut history = wire.history(self.session, opts)?;
         let mut tool_rounds = 0;
+        let mut guard = super::guardrails::Guardrails::default();
         while tool_rounds < 64 {
             let prep = if let Some(station) = &prep.gateway_session {
                 let mut refreshed = prep.clone();
@@ -819,6 +820,10 @@ impl Turn<'_> {
                 }
             }
             if reply.calls.is_empty() {
+                if let Some(check) = guard.verify(tool_rounds,opts.mode(),&system.verify,&self.session.turns.last().unwrap().items) {
+                    wire.remind(&mut history,Some(&reply.text),&check);
+                    continue;
+                }
                 let steers = self.reservation.drain(Drain::Finish);
                 if steers.is_empty() {
                     return Ok(Outcome::Done);
@@ -891,6 +896,16 @@ impl Turn<'_> {
                 }
             }
             wire.follow(&mut history, &reply, &results)?;
+            let mut stuck = false;
+            for (call, output) in calls.iter().zip(&results) {
+                stuck |= guard.observe(call,output);
+            }
+            if stuck {
+                wire.remind(&mut history,None,"Stop repeating this approach. Inspect the error or current state, then change tools or arguments. Report a concrete blocker if no safe alternative exists.");
+            }
+            if let Some(anchor) = super::guardrails::Guardrails::anchor(tool_rounds+1,&self.session.turns.last().unwrap().items) {
+                wire.remind(&mut history,None,&anchor);
+            }
             if tool_rounds >= 6 {
                 wire.compact_turn(&mut history);
             }
