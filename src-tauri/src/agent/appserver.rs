@@ -489,7 +489,16 @@ async fn follow(
                 let done = p.get("completedAtMs").and_then(Value::as_i64);
                 let start = item.get("id").and_then(Value::as_str).and_then(|id| began.get(id).copied());
                 let start = if item["type"] == "reasoning" { Some(start.map_or(mark, |s| s.min(mark))) } else { start };
-                let ms = start.zip(done).map(|(a, b)| (b - a).max(0));
+                let ms = start.zip(done).map(|(a, b)| {
+                    let elapsed = (b - a).max(0);
+                    if item["type"] == "reasoning"
+                        && item["summary"].as_array().is_some_and(|parts| !parts.is_empty())
+                    {
+                        elapsed.max(1)
+                    } else {
+                        elapsed
+                    }
+                });
                 if let Some(v) = convert(item, true, ms) {
                     emit(session, ch, v);
                 }
