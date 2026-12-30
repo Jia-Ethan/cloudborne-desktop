@@ -396,7 +396,9 @@ fn save_images(dir: &Path, images: &[Attachment]) -> Result<Vec<PathBuf>> {
 /// Sorts a Codex failure message into what the user can do about it.
 pub fn classify(message: &str) -> &'static str {
     let m = message.to_ascii_lowercase();
-    if m.contains(" 402") || m.contains("insufficient balance") || m.contains("quota exceeded") || m.contains("insufficient_quota") {
+    if m.starts_with("401 ") || m.contains("http 401") || m.contains("status 401") {
+        "auth"
+    } else if m.contains(" 402") || m.contains("insufficient balance") || m.contains("quota exceeded") || m.contains("insufficient_quota") {
         "balance"
     } else if m.contains(" 401") || m.contains("unauthorized") || m.contains("invalid api key") {
         "auth"
@@ -415,6 +417,7 @@ fn is_retry_notice(msg: &str) -> bool {
     msg.starts_with("Reconnecting...")
 }
 
+#[derive(Clone)]
 pub struct Prepared {
     pub network: crate::station::NetworkConfig,
     pub http: reqwest::Client,
@@ -422,6 +425,25 @@ pub struct Prepared {
     pub api_key: String,
     pub owner: store::Owner,
     pub agent_pat: Option<String>,
+    pub gateway_session: Option<Arc<crate::session::StationSession>>,
+}
+
+pub(crate) fn scrub_failure(message: impl AsRef<str>, api_key: &str) -> String {
+    protocol::scrub_with_key(message.as_ref(), api_key)
+}
+
+pub(super) fn scrub_value(value: &mut Value, api_key: &str) {
+    match value {
+        Value::String(text) => *text = protocol::scrub_with_key(text, api_key),
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub_value(item, api_key)),
+        Value::Object(items) => {
+            for (key, mut value) in std::mem::take(items) {
+                scrub_value(&mut value, api_key);
+                items.insert(protocol::scrub_with_key(&key, api_key), value);
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::Session) -> Result<()> {
@@ -485,7 +507,7 @@ pub async fn run_turn(registered: Registered, opts: SendOptions, prep: Prepared,
 async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOptions, prep: Prepared, ch: Channel<Event>) -> Result<()> {
     let Registered { reservation, stop: mut stop_rx, answers: answer_rx } = registered;
     let turn = store::Turn {
-        prompt: opts.prompt.clone(),
+        prompt: protocol::scrub_with_key(&opts.prompt, &prep.api_key),
         model: Some(opts.model.clone()),
         images: opts.images.iter().map(|a| a.data.clone()).collect(),
         workspace_changed: Some(false),
@@ -499,7 +521,7 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         // Hold the turn lock through begin_turn so delete cannot race task creation.
         let state = reservation.runs.state();
         if state.turns.get(&reservation.key).is_some_and(|t| t.stop.is_some()) {
-            Some(store::begin_turn(&root, &opts.session, title_of(&opts.prompt), &prep.owner, turn)?)
+            Some(store::begin_turn(&root, &opts.session, title_of(&turn.prompt), &prep.owner, turn)?)
         } else {
             None
         }
@@ -532,28 +554,25 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
         }
     }.await;
     let turn = session.turns.last_mut().expect("turn just pushed");
-    let event = match outcome {
-        Ok(Outcome::Done) => {
-            turn.status = "done".into();
-            Event::Done
+    let outcome = outcome.unwrap_or_else(|error| {
+        let message = scrub_failure(error.to_string(), &prep.api_key);
+        let kind = classify(&message);
+        let kind = if kind != "auth" && opts.harness.as_deref() == Some("codex")
+            && turn.items.is_empty() && runtime::installed(&root).is_none()
+        {
+            "runtime"
+        } else {
+            kind
+        };
+        Outcome::Failed(kind, message)
+    });
+    // Builtin handles its own 401 with the exact token used for that loop iteration.
+    if matches!(outcome, Outcome::Failed("auth", _)) && opts.harness.as_deref() != Some("builtin") {
+        if let Some(station) = &prep.gateway_session {
+            station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
         }
-        Ok(Outcome::Stopped) => {
-            turn.status = "stopped".into();
-            Event::Stopped
-        }
-        Ok(Outcome::Failed(kind, message)) => {
-            turn.status = "failed".into();
-            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
-            Event::Failed { kind, message }
-        }
-        Err(e) => {
-            let message = e.to_string();
-            let kind = if opts.harness.as_deref()==Some("codex") && turn.items.is_empty() && runtime::installed(&root).is_none() { "runtime" } else { classify(&message) };
-            turn.status = "failed".into();
-            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
-            Event::Failed { kind, message }
-        }
-    };
+    }
+    let event = finish_turn(turn, outcome, &prep.api_key);
     session.updated_at = chrono::Utc::now().timestamp();
     let saved = store::save_if_present(&root, &session);
     if let Some(tx) = reservation.runs.state().turns.get_mut(&reservation.key).and_then(|t| t.deleted.take()) {
@@ -565,10 +584,36 @@ async fn run_turn_at(root: PathBuf, registered: Registered, mut opts: SendOption
     Ok(())
 }
 
+fn finish_turn(turn: &mut store::Turn, outcome: Outcome, api_key: &str) -> Event {
+    match outcome {
+        Outcome::Done => {
+            turn.status = "done".into();
+            Event::Done
+        }
+        Outcome::Stopped => {
+            turn.status = "stopped".into();
+            Event::Stopped
+        }
+        Outcome::Failed(kind, message) => {
+            let message = scrub_failure(message, api_key);
+            turn.status = "failed".into();
+            turn.failure = Some(store::Failure { kind: kind.into(), message: message.clone() });
+            Event::Failed { kind, message }
+        }
+    }
+}
+
 enum Outcome {
     Done,
     Stopped,
     Failed(&'static str, String),
+}
+
+impl Outcome {
+    fn failed(message: &str, api_key: &str) -> Self {
+        let message = scrub_failure(message, api_key);
+        Self::Failed(classify(&message), message)
+    }
 }
 
 /// Our Codex binary, downloading it first if this is the first task.
@@ -726,6 +771,9 @@ async fn drive_exec(
                 match v.get("type").and_then(Value::as_str).unwrap_or("") {
                     "thread.started" => {
                         if let Some(id) = v.get("thread_id").and_then(Value::as_str) {
+                            if protocol::scrub_with_key(id, &prep.api_key) != id {
+                                return Err(Error::Other("Invalid Codex thread id".into()));
+                            }
                             if session.thread_id.as_deref() != Some(id) {
                                 session.thread_id = Some(id.to_string());
                                 store::save_if_present(root, session)?;
@@ -738,18 +786,17 @@ async fn drive_exec(
                             if item.get("type").and_then(Value::as_str) == Some("error") {
                                 continue;
                             }
-                            upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
-                            let _ = ch.send(Event::Item { item: item.clone() });
+                            appserver::emit_with_key(session, ch, item.clone(), &prep.api_key);
                         }
                     }
                     "turn.completed" => completed = true,
                     "turn.failed" => {
-                        failure = v.pointer("/error/message").and_then(Value::as_str).map(str::to_string);
+                        failure = v.pointer("/error/message").and_then(Value::as_str).map(|m| scrub_failure(m, &prep.api_key));
                     }
                     "error" => {
                         if let Some(m) = v.get("message").and_then(Value::as_str) {
                             if !is_retry_notice(m) {
-                                last_error = Some(m.to_string());
+                                last_error = Some(scrub_failure(m, &prep.api_key));
                             }
                         }
                     }
@@ -766,14 +813,14 @@ async fn drive_exec(
         return Ok(Outcome::Stopped);
     }
     if let Some(m) = failure.or(last_error) {
-        return Ok(Outcome::Failed(classify(&m), m));
+        return Ok(Outcome::failed(&m, &prep.api_key));
     }
     if completed {
         return Ok(Outcome::Done);
     }
     let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "?".into());
     let message = if stderr.trim().is_empty() { format!("codex exited ({code})") } else { stderr };
-    Ok(Outcome::Failed(classify(&message), message))
+    Ok(Outcome::failed(&message, &prep.api_key))
 }
 
 /// Codex re-sends an item as it changes; keep the latest by id.
@@ -1019,6 +1066,7 @@ mod tests {
         let prep = Prepared {
             owner: owner.clone(), network: Default::default(), http: reqwest::Client::new(),
             vendor: String::new(), api_key: String::new(), agent_pat: None,
+            gateway_session: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
@@ -1299,6 +1347,7 @@ mod tests {
         assert_eq!(classify("unexpected status 402 Payment Required: Insufficient balance, url: x"), "balance");
         assert_eq!(classify("Quota exceeded. Check your plan and billing details."), "balance");
         assert_eq!(classify("unexpected status 401 Unauthorized: bad key"), "auth");
+        assert_eq!(classify("Relay HTTP 401 Unauthorized: quota exceeded"), "auth");
         assert_eq!(classify("unexpected status 429 Too Many Requests"), "rate");
         assert_eq!(classify("Connection failed: error sending request"), "network");
         assert_eq!(classify("something else"), "other");
@@ -1348,6 +1397,7 @@ mod tests {
             api_key: "dummy-key".into(),
             owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),
+            gateway_session: None,
         };
         let cfg = codex_home(root, &prep.owner).join("config.toml");
         let cmd = codex_command(root, Path::new("codex"), &prep, &work, None).unwrap();

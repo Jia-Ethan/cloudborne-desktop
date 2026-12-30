@@ -1,5 +1,5 @@
 use super::{
-    appserver::{self, emit, Answer},
+    appserver::{self, Answer, DeltaStreams},
     protocol::{self, todo_result, Activity, Call, Wire},
     instructions, store, Drain, Event, Outcome, Prepared, Reservation, SendOptions, SteerOptions,
 };
@@ -161,10 +161,16 @@ struct Turn<'a> {
     opts: &'a SendOptions,
     reservation: &'a Reservation,
     prep: &'a Prepared,
+    api_key: String,
     interrupted: Vec<SteerOptions>,
+    streams: DeltaStreams,
 }
 
 impl Turn<'_> {
+    fn emit(&mut self, item: Value) {
+        appserver::emit_with_key(self.session, self.ch, item, &self.api_key);
+    }
+
     fn readonly(name: &str) -> bool {
         matches!(name, "list_files" | "glob" | "grep" | "read_file" | "web_fetch")
     }
@@ -218,7 +224,7 @@ impl Turn<'_> {
         let id = uid();
         if call.name == "web_fetch" {
             if success {
-                emit(self.session, self.ch, json!({"id":id,"type":"web_search","query":args["url"]}));
+                self.emit(json!({"id":id,"type":"web_search","query":args["url"]}));
             }
             return;
         }
@@ -230,39 +236,41 @@ impl Turn<'_> {
         };
         let target = args[field].as_str().unwrap_or(".");
         let status = if success { "completed" } else { "failed" };
-        emit(self.session, self.ch, json!({"id":id,"type":"explore","kind":kind,"target":target,"status":status}));
+        self.emit(json!({"id":id,"type":"explore","kind":kind,"target":target,"status":status}));
     }
 
     async fn ask(&mut self, params: Value, command: bool) -> Result<Value> {
         let request = uid();
         let mut item =
             appserver::question_item(&request, &json!({"questions":params["questions"]}))?;
+        super::scrub_value(&mut item, &self.api_key);
         self.activity.tool("request_user_input", None);
-        emit(self.session, self.ch, item.clone());
+        self.emit(item.clone());
         loop {
             let answer = tokio::select! {
                 biased;
                 steers = self.reservation.interrupted() => {
                     self.interrupted = steers;
                     item["status"] = "expired".into();
-                    emit(self.session, self.ch, item);
+                    self.emit(item);
                     return Err(fail("Question interrupted by updated user instructions"));
                 }
                 answer = self.answers.recv() => answer,
             };
             let (id, answers) = answer.ok_or_else(|| fail("Answer channel closed"))?;
             if id == request {
-                appserver::mark_answered(&mut item, &answers);
-                let shown = item["answers"].clone();
+                appserver::mark_answered(&mut item, &answers, &self.api_key);
+                // Check consent against the exact answer, never a display transformation.
+                let result = if command { json!(answers) } else { item["answers"].clone() };
                 // Display the selection live, but never persist or replay consent.
                 if command {
                     let _ = self.ch.send(Event::Item { item: item.clone() });
                     item.as_object_mut().unwrap().remove("answers");
                     super::upsert(&mut self.session.turns.last_mut().expect("turn").items, item);
                 } else {
-                    emit(self.session, self.ch, item);
+                    self.emit(item);
                 }
-                return Ok(shown);
+                return Ok(result);
             }
         }
     }
@@ -301,6 +309,12 @@ impl Turn<'_> {
     async fn confirm_exec(&mut self, cmd: &str, dir: &Path) -> Result<bool> {
         if self.reservation.exec_allowed() {
             return Ok(true);
+        }
+        // Reject commands whose credential redaction would collapse line breaks
+        // (e.g. `echo Bearer\npwd`) so approval cards never hide separate shell commands.
+        let redacted_cmd = super::protocol::scrub_with_key(cmd, &self.api_key);
+        if redacted_cmd.matches(['\n', '\r']).count() != cmd.matches(['\n', '\r']).count() {
+            return Err(fail("Command cannot be safely displayed for approval; rephrase without raw credentials across line breaks"));
         }
         let work = dir.display();
         let (header, question, options) = if self.opts.lang.starts_with("zh") {
@@ -350,9 +364,12 @@ impl Turn<'_> {
                 if !self.confirm_exec(cmd, &dir).await? {
                     return Ok("User declined command".into());
                 }
+                self.activity.set_key(&self.api_key);
                 self.activity.tool(&call.name, Some(cmd));
                 let mut item = json!({"id":id,"type":"command_execution","command":cmd,"status":"in_progress","aggregated_output":""});
-                emit(self.session, self.ch, item.clone());
+                // The executable command remains in args. Only this display copy is retained.
+                super::scrub_value(&mut item, &self.api_key);
+                self.emit(item.clone());
                 let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).map(|n| n.clamp(5, 600));
                 self.check_running()?;
                 let result = tokio::select! {
@@ -362,9 +379,10 @@ impl Turn<'_> {
                         Err(fail("Command interrupted by updated user instructions"))
                     }
                     result = workbench::exec_streaming_in_dir(&dir, cmd, timeout_secs, |chunk| {
-                        appserver::append(self.session, self.ch, &id, "command_execution", "aggregated_output", &chunk);
+                        self.streams.append(self.session, self.ch, &id, "command_execution", &chunk, &self.api_key);
                     }) => result,
                 };
+                self.streams.finish(self.session, self.ch);
                 // Preserve exactly what was streamed, including when select!
                 // drops the command future before it can return a result.
                 let mut out = self.session.turns.last().unwrap().items.iter()
@@ -374,7 +392,7 @@ impl Turn<'_> {
                     Ok(r) => r.exit_code,
                     Err(e) => {
                         if !out.is_empty() && out.len() < workbench::OUTPUT_LIMIT { out.push('\n'); }
-                        let message = e.to_string();
+                        let message = super::scrub_failure(e.to_string(), &self.api_key);
                         let available = workbench::OUTPUT_LIMIT.saturating_sub(out.len());
                         out.push_str(&message[..message.floor_char_boundary(available)]);
                         -1
@@ -383,7 +401,7 @@ impl Turn<'_> {
                 item["aggregated_output"] = json!(out);
                 item["exit_code"] = json!(code);
                 item["status"] = json!(if code == 0 { "completed" } else { "failed" });
-                emit(self.session, self.ch, item);
+                self.emit(item);
                 return Ok(command_result(code, &out));
             }
             "todo_write" => {
@@ -395,7 +413,7 @@ impl Turn<'_> {
                     Ok(json!({"text":text,"completed":completed}))
                 }).collect::<Result<Vec<_>>>()?;
                 let output = json!({"id":format!("plan-{}", self.session.turns.len()),"type":"todo_list","items":items});
-                emit(self.session, self.ch, output.clone());
+                self.emit(output.clone());
                 return Ok(todo_result(output, JSON_LIMIT));
             }
             "set_workspace" => {
@@ -490,13 +508,11 @@ impl Turn<'_> {
                     .and_then(|after| workbench::compact_diff(path, before.as_deref(), &after.content)))
                     .flatten()
                     .map(|(diff, additions, deletions)| json!({
-                        "diff": protocol::scrub(&diff), "additions": additions, "deletions": deletions,
+                        "diff": protocol::scrub_with_key(&diff, &self.api_key), "additions": additions, "deletions": deletions,
                     }));
                 let mut change = json!({"kind":kind,"path":path});
                 if let Some(diff) = diff { change.as_object_mut().unwrap().extend(diff.as_object().unwrap().clone()); }
-                emit(
-                    self.session,
-                    self.ch,
+                self.emit(
                     json!({"type":"file_change","status":"completed","id":id,"changes":[change]}),
                 );
                 return Ok("Saved".into());
@@ -507,7 +523,7 @@ impl Turn<'_> {
                 }
                 self.check_running()?;
                 workbench::delete_file(&base, &rel, &cancelled)?;
-                emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path}]}));
+                self.emit(json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path}]}));
                 return Ok("Deleted".into());
             }
             "move_file" => {
@@ -516,7 +532,7 @@ impl Turn<'_> {
                 if dst_base != base { return Err(fail("Move destination must stay in the same project")); }
                 self.check_running()?;
                 workbench::move_file(&base, &rel, &dst_rel, &cancelled)?;
-                emit(self.session, self.ch, json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path},{"kind":"add","path":destination}]}));
+                self.emit(json!({"type":"file_change","status":"completed","id":id,"changes":[{"kind":"delete","path":path},{"kind":"add","path":destination}]}));
                 return Ok("Moved".into());
             }
             _ => Err(fail("Unknown tool")),
@@ -532,7 +548,7 @@ impl Turn<'_> {
         let _ = self.ch.send(Event::SteerConsumed { ids });
         for steer in steers {
             let images: Vec<_> = steer.images.into_iter().map(|image| image.data).collect();
-            emit(self.session, self.ch, json!({
+            self.emit(json!({
                 "id":steer.id, "type":"steer_message", "text":steer.prompt,
                 "images":images, "interrupt":steer.interrupt,
             }));
@@ -554,6 +570,16 @@ impl Turn<'_> {
         let mut history = wire.history(self.session, opts)?;
         let mut tool_rounds = 0;
         while tool_rounds < 64 {
+            let prep = if let Some(station) = &prep.gateway_session {
+                let mut refreshed = prep.clone();
+                refreshed.api_key = station
+                    .desktop_gateway_token(prep.owner.account_id, std::time::Duration::from_secs(30 * 60), false)
+                    .await?;
+                refreshed
+            } else {
+                prep.clone()
+            };
+            self.api_key = prep.api_key.clone();
             if self.work != system_work {
                 system = self.system_prompt().await?;
                 system_work = self.work.clone();
@@ -563,9 +589,10 @@ impl Turn<'_> {
             let mut reasoning_started = stream_started;
             let mut reasoning_active = false;
             let message = uid();
-            let reply_result = tokio::select! {
+            let stream_result = tokio::select! {
                 biased;
                 steers = self.reservation.interrupted() => {
+                    self.streams.finish(self.session, self.ch);
                     // Dropping the stream discards incomplete calls and signatures.
                     // Only visible assistant text belongs in the next request.
                     let mut partial = String::new();
@@ -586,7 +613,7 @@ impl Turn<'_> {
                     self.consume(wire, &mut history, Some(&partial), steers)?;
                     continue;
                 }
-                result = wire.stream(prep, opts, &history, &system, &mut self.activity, |kind, text| {
+                result = wire.stream(&prep, opts, &history, &system, &mut self.activity, |kind, text| {
                     match kind {
                         "reasoning" => {
                             if !reasoning_active {
@@ -596,26 +623,34 @@ impl Turn<'_> {
                                 }) { stream_started } else { Instant::now() };
                                 reasoning_active = true;
                             }
-                            appserver::append(self.session, self.ch, &reasoning, "reasoning", "text", text);
+                            self.streams.append(self.session, self.ch, &reasoning, "reasoning", text, &self.api_key);
                         }
                         "reasoning_end" => {
                             if reasoning_active {
+                                self.streams.finish(self.session, self.ch);
                                 let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
-                                emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or(""),"status":"completed","duration_ms":duration_ms}));
+                                let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();
+                                appserver::emit_with_key(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":text,"status":"completed","duration_ms":duration_ms}), &self.api_key);
                                 reasoning_active = false;
                             }
                         }
-                        _ => appserver::append(self.session, self.ch, &message, kind, "text", text),
+                        _ => self.streams.append(self.session, self.ch, &message, kind, text, &self.api_key),
                     }
                 }) => result,
             };
-            let reply = match reply_result {
+            self.streams.finish(self.session, self.ch);
+            let reply = match stream_result {
                 Ok(reply) => reply,
                 Err(error) => {
                     if reasoning_active {
                         let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
                         let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();
-                        emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":text,"status":"stopped","duration_ms":duration_ms}));
+                        self.emit(json!({"id":reasoning,"type":"reasoning","text":text,"status":"stopped","duration_ms":duration_ms}));
+                    }
+                    if super::classify(&error.to_string()) == "auth" {
+                        if let Some(station) = &prep.gateway_session {
+                            station.evict_desktop_gateway_token_if(prep.owner.account_id, &prep.api_key).await;
+                        }
                     }
                     return Err(error);
                 }
@@ -634,14 +669,15 @@ impl Turn<'_> {
             if reasoning_active {
                 let duration_ms = reasoning_started.elapsed().as_millis().max(1) as u64;
                 let text = self.session.turns.last().and_then(|t| t.items.iter().find(|i| i["id"] == reasoning)).and_then(|i| i["text"].as_str()).unwrap_or("").to_owned();
-                emit(self.session, self.ch, json!({"id":reasoning,"type":"reasoning","text":text,"status":"completed","duration_ms":duration_ms}));
+                self.emit(json!({"id":reasoning,"type":"reasoning","text":text,"status":"completed","duration_ms":duration_ms}));
             }
             for (id, kind, text) in [(message, "agent_message", &reply.text)] {
                 if !text.is_empty() {
-                    emit(
+                    appserver::emit_with_key(
                         self.session,
                         self.ch,
                         json!({"id":id,"type":kind,"text":text,"status":"completed"}),
+                        &self.api_key,
                     );
                 }
             }
@@ -756,7 +792,9 @@ pub(super) async fn drive_at(
         opts,
         reservation,
         prep,
+        api_key: prep.api_key.clone(),
         interrupted: vec![],
+        streams: DeltaStreams::default(),
     };
     reservation.begin_builtin();
     let outcome = tokio::select! {
@@ -764,6 +802,7 @@ pub(super) async fn drive_at(
         _=stop=>Ok(Outcome::Stopped),
         result=turn.run(prep)=>result,
     };
+    turn.streams.finish(turn.session, ch);
     reservation.end_builtin();
     for item in &mut session.turns.last_mut().unwrap().items {
         if item["status"] == "pending" || item["status"] == "in_progress" {
@@ -809,9 +848,9 @@ mod tests {
                 origin,
             },
             api_key: "dummy".into(),
-            agent_pat: None,
             vendor: vendor.into(),
             network: Default::default(), http: reqwest::Client::new(),
+            agent_pat: None, gateway_session: None,
         };
         (session, opts, prep)
     }
@@ -1136,7 +1175,8 @@ mod tests {
             Ok(())
         });
         let (_, answers) = mpsc::unbounded_channel();
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         let exec = call("exec", json!({"command":"printf ready >&2; sleep 10"}));
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), turn.tool(&exec)).await.unwrap().unwrap();
@@ -1157,7 +1197,8 @@ mod tests {
         let (mut session, opts, prep) = test_session(&root, String::new(), "openai");
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         for (name, args, kind, target) in [
             ("list_files", json!({}), "list", "."),
             ("glob", json!({"path":"sub","pattern":"**/*.rs"}), "glob", "**/*.rs"),
@@ -1213,7 +1254,8 @@ mod tests {
         workbench::write(&project, "note", outside.to_str().unwrap()).unwrap();
         let (_, answers) = mpsc::unbounded_channel();
         let ch = Channel::new(|_| Ok(()));
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: project.clone(), root: &project, opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         turn.tool(&call("read_file", json!({"path":"note"}))).await.unwrap();
         for name in ["glob","grep","list_files","edit_file","read_file","write_file"] {
             for path in [outside.to_str().unwrap(), root.to_str().unwrap(), "../outside", ".git/info", "credentials.json"] {
@@ -1227,6 +1269,206 @@ mod tests {
         assert_eq!(items.iter().filter(|item| item["status"] == "completed").count(), 1);
         assert_eq!(items.len(), 1 + 4 * 5);
         assert!(items[1..].iter().all(|item| item["type"] == "explore" && item["status"] == "failed"));
+    }
+
+    #[tokio::test]
+    async fn command_approval_scrubs_every_echo_and_never_persists_consent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let (mut session, opts, mut prep) = test_session(&root, String::new(), "openai");
+        prep.api_key = "cb_dt_LITERAL".into();
+        let (tx, answers) = mpsc::unbounded_channel();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec!["Run once".into()])]))).unwrap();
+            }
+            sender.send(event).unwrap();
+            Ok(())
+        });
+        let active = reservation(&opts, &prep);
+        let mut turn = Turn {
+            session: &mut session, ch: &ch, activity: Activity::new(&ch), answers,
+            work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep,
+            api_key: prep.api_key.clone(), interrupted: vec![], streams: DeltaStreams::default(),
+        };
+        let cmd = "echo 'cb_dt_COMMAND xcb_dt_LITERAL success'";
+        let result = turn.tool(&call("exec", json!({"command":cmd}))).await.unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["output"].as_str().unwrap().trim(), "[redacted] x[redacted] success");
+        let mut statuses = vec![];
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains("cb_dt_"));
+            let item = &event["item"];
+            if item["type"] == "question" {
+                assert!(item["questions"][0]["question"].as_str().unwrap().contains("[redacted] x[redacted]"));
+                statuses.push(item["status"].clone());
+            }
+        }
+        assert_eq!(statuses, ["pending", "answered"]);
+        store::save(&root, &session).unwrap();
+        let raw = std::fs::read_to_string(root.join("sessions").join(format!("{}.json", session.id))).unwrap();
+        assert!(!raw.contains("cb_dt_"));
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        let items = &saved["turns"][0]["items"];
+        assert_eq!(items[0]["status"], "answered");
+        assert!(items[0].get("answers").is_none());
+        assert_eq!(items[1]["aggregated_output"], result["output"]);
+    }
+
+    #[tokio::test]
+    async fn command_approval_preserves_shell_operators_and_rejects_multiline_bearer_hiding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let (mut session, opts, mut prep) = test_session(&root, String::new(), "openai");
+        prep.api_key = "cb_dt_LITERAL".into();
+        let (tx, answers) = mpsc::unbounded_channel();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let item = &event["item"];
+            if item["status"] == "pending" {
+                tx.send((item["request"].as_str().unwrap().into(),
+                    BTreeMap::from([("run".into(), vec!["Cancel".into()])]))).unwrap();
+            }
+            sender.send(event).unwrap();
+            Ok(())
+        });
+        let active = reservation(&opts, &prep);
+        let mut turn = Turn {
+            session: &mut session, ch: &ch, activity: Activity::new(&ch), answers,
+            work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep,
+            api_key: prep.api_key.clone(), interrupted: vec![], streams: DeltaStreams::default(),
+        };
+        let declined = turn.tool(&call("exec", json!({"command":"echo Bearer ~ex~ample;pwd"}))).await.unwrap();
+        assert_eq!(declined, "User declined command");
+        let mut questions = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Some(q) = event.pointer("/item/questions/0/question").and_then(Value::as_str) {
+                questions.push(q.to_owned());
+            }
+        }
+        assert!(questions.iter().all(|q| q.contains("echo [redacted];pwd") && !q.contains("~ex") && !q.contains("ample")), "{questions:?}");
+
+        let err = turn.tool(&call("exec", json!({"command":"echo Bearer\npwd"}))).await.unwrap_err();
+        assert!(err.to_string().contains("safely displayed for approval"));
+        assert!(events.try_recv().is_err(), "rejected multiline command must not emit an approval card");
+    }
+
+    #[tokio::test]
+    async fn builtin_renews_between_rounds_and_evicts_the_token_rejected_by_inference() {
+        use crate::{api::test_relay::ok, session::tests::{gateway, session, sign_in}};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let (origin, seen) = serve(vec![
+            // Exactly at the threshold when minted, below it by the next tool round.
+            ok(json!({"token":"cb_dt_initial", "expires_in":1800, "expires_at":"2099-01-01T00:00:00Z"})),
+            stream(vec![json!({"choices":[{"delta":{"tool_calls":[{"id":"one","function":{
+                "name":"list_files","arguments":"{}"
+            }}]},"finish_reason":"tool_calls"}]})]),
+            gateway("cb_dt_second"),
+            ("401 Unauthorized", json!({"message":"denied xcb_dt_second cb_dt_OTHER"}).to_string()),
+            gateway("cb_dt_next"),
+        ]).await;
+        let station = Arc::new(session(&root, &origin));
+        sign_in(&station, 1).await;
+        let (_, opts, mut prep) = test_session(&root, origin, "deepseek");
+        prep.gateway_session = Some(station.clone());
+        let id = opts.session.clone();
+        let owner = prep.owner.clone();
+        let registered = reserve(SharedRuns::default(), &owner, &id).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            assert!(!raw.contains("cb_dt_"));
+            tx.send(serde_json::from_str::<Value>(&raw).unwrap()).unwrap();
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(10),
+            super::super::run_turn_at(root.clone(), registered, opts, prep, ch)
+        ).await.unwrap().unwrap();
+        let saved = store::load_visible(&root, &id, &owner).unwrap();
+        let failure = saved.turns[0].failure.as_ref().unwrap();
+        assert_eq!(failure.kind, "auth");
+        assert!(failure.message.contains("denied x[redacted] [redacted]"));
+        assert!(!serde_json::to_string(&saved).unwrap().contains("cb_dt_"));
+        let mut last = Value::Null;
+        while let Ok(event) = events.try_recv() { last = event; }
+        assert_eq!(last["type"], "failed");
+        assert_eq!(last["message"], failure.message);
+        assert_eq!(station.desktop_gateway_token(1, Duration::ZERO, false).await.unwrap(), "cb_dt_next");
+        let requests = seen.await.unwrap();
+        for (index, token) in [(1, "cb_dt_initial"), (3, "cb_dt_second")] {
+            assert!(requests[index].starts_with("POST /v1/chat/completions "));
+            assert!(requests[index].lines().any(|line| {
+                line.eq_ignore_ascii_case(&format!("authorization: Bearer {token}"))
+            }));
+        }
+        for index in [0, 2, 4] {
+            assert!(requests[index].starts_with("POST /api/v1/desktop/gateway-token "));
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_flushes_pending_text_on_stream_error_and_stop() {
+        use crate::api::test_relay::read_request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        for stop_early in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (mut session, opts, prep) = test_session(&root, origin, "deepseek");
+            let (tx, stop) = oneshot::channel();
+            let stop_tx = Mutex::new(Some(tx));
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let ch = Channel::new(move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+                let event: Value = serde_json::from_str(&raw).unwrap();
+                if event["type"] == "delta" {
+                    if stop_early && event["text"].as_str().unwrap().contains("success") {
+                        stop_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                    }
+                    sender.send(event["text"].as_str().unwrap().to_owned()).unwrap();
+                }
+                Ok(())
+            });
+            let (close, wait) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let data = stream(vec![
+                    json!({"choices":[{"delta":{"content":"cb_d"}}]}),
+                    json!({"choices":[{"delta":{"content":"t_SPLIT abc success s"}}]}),
+                ]).1;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{data}").as_bytes()).await.unwrap();
+                if stop_early { let _ = wait.await; }
+            });
+            let (_, answers) = mpsc::unbounded_channel();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10),
+                drive_at(&root, &opts, &prep, &reservation(&opts, &prep), &mut session, &ch, stop, answers)
+            ).await.unwrap();
+            let _ = close.send(());
+            server.await.unwrap();
+            if stop_early {
+                assert!(matches!(outcome, Ok(Outcome::Stopped)));
+            } else {
+                assert!(outcome.is_err());
+            }
+            let mut deltas = String::new();
+            while let Ok(text) = events.try_recv() { deltas.push_str(&text); }
+            assert_eq!(deltas, "[redacted] abc success s");
+            assert_eq!(session.turns[0].items[0]["text"], deltas);
+            assert_eq!(session.turns[0].items[0]["status"], "stopped");
+        }
     }
 
     #[tokio::test]
@@ -1246,7 +1488,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: dir.path().to_owned(), root: dir.path(), opts: &opts, reservation: &reservation(&opts, &prep), prep: &prep };
         let valid = json!({"id":"layout","question":"Layout?","options":["单栏","双栏"]});
         let invalid = json!({"id":"tone","question":"Tone?","options":[{"description":"missing label"}]});
         assert!(turn.tool(&call("request_user_input", json!({"questions":[valid, invalid]}))).await.is_err());
@@ -1276,7 +1519,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for cwd in [json!("missing"), json!("sub folder/marker.txt"), json!(".."), json!(1)] {
@@ -1317,7 +1561,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         let switch = call("set_workspace", json!({"path":selected}));
@@ -1351,7 +1596,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts,
             reservation: &reservation(&opts, &prep), prep: &prep };
         for command in ["git status", "git diff --stat", "git branch --show-current", "git branch -a", "rg TODO", "find . -name '*.rs' -print", "pwd",
@@ -1408,7 +1654,8 @@ mod tests {
             }
             Ok(())
         });
-        let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session,
+        let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session,
             ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active, prep: &prep };
         for _ in 0..3 {
             assert_eq!(turn.tool(&call("delete_file", json!({"path":"retain.txt"}))).await.unwrap(), "User declined deletion");
@@ -1462,7 +1709,8 @@ mod tests {
                 }
                 Ok(())
             });
-            let mut turn = Turn { interrupted: vec![], activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
+            let mut turn = Turn { interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(), activity: Activity::new(&ch), session: &mut session, ch: &ch, answers, work: root.clone(), root: &root, opts: &opts, reservation: &active.reservation, prep: &prep };
             let command = |name| call(name, json!({"command":"echo hello"}));
             for name in ["exec", "run_command"] {
                 assert_eq!(turn.tool(&command(name)).await.unwrap(), "User declined command");
@@ -1849,6 +2097,7 @@ mod tests {
 
         let mut turn = Turn {
             interrupted: vec![],
+            streams: DeltaStreams::default(), api_key: prep.api_key.clone(),
             activity: Activity::new(&ch),
             session: &mut session,
             ch: &ch,

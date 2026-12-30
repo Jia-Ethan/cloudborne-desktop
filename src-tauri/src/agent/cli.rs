@@ -33,6 +33,7 @@ struct ClaudeStreamState {
     latest_round_context: Option<u64>,
     agent_message_emitted: bool,
     failure: Option<String>,
+    streams: appserver::DeltaStreams,
 }
 
 impl ClaudeStreamState {
@@ -48,11 +49,13 @@ impl ClaudeStreamState {
             latest_round_context: None,
             agent_message_emitted: false,
             failure: None,
+            streams: appserver::DeltaStreams::default(),
         }
     }
 
     fn finish_text(&mut self, session: &mut store::Session, ch: &Channel<Event>) {
         let Some(id) = self.text_id.take() else { return };
+        self.streams.finish(session, ch);
         if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["id"] == id)) {
             if item["status"] == "in_progress" {
                 item["status"] = "completed".into();
@@ -63,10 +66,8 @@ impl ClaudeStreamState {
 
     fn text_delta(&mut self, session: &mut store::Session, ch: &Channel<Event>, text: &str, api_key: &str) {
         if text.is_empty() { return; }
-        let clean = super::protocol::scrub(&text.replace(api_key, "[redacted]"));
-        if clean.is_empty() { return; }
         let id = self.text_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
-        appserver::append(session, ch, &id, "agent_message", "text", &clean);
+        self.streams.append(session, ch, &id, "agent_message", text, api_key);
         self.message_streamed_text = true;
         self.agent_message_emitted = true;
         let streamed_chars = session.turns.last()
@@ -78,6 +79,7 @@ impl ClaudeStreamState {
 
     fn finish_reasoning(&mut self, session: &mut store::Session, ch: &Channel<Event>) {
         let Some(id) = self.reasoning_id.take() else { return };
+        self.streams.finish(session, ch);
         let duration_ms = self.reasoning_started.take().map(|start| start.elapsed().as_millis().max(1) as u64).unwrap_or_else(|| self.stream_started.elapsed().as_millis().max(1) as u64);
         if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["id"] == id)) {
             item["status"] = "completed".into();
@@ -93,10 +95,10 @@ impl ClaudeStreamState {
             self.reasoning_started = Some(Instant::now());
         }
         let id = self.reasoning_id.as_ref().unwrap().clone();
-        appserver::append(session, ch, &id, "reasoning", "text", &super::protocol::scrub(&text.replace(api_key, "[redacted]")));
+        self.streams.append(session, ch, &id, "reasoning", text, api_key);
     }
 
-    fn emit_tool(&mut self, session: &mut store::Session, ch: &Channel<Event>, tool: PendingClaudeTool) {
+    fn emit_tool(&mut self, session: &mut store::Session, ch: &Channel<Event>, tool: PendingClaudeTool, api_key: &str) {
         if tool.id.is_empty() || self.emitted_tool_ids.contains(&tool.id) { return; }
         let input = serde_json::from_str::<serde_json::Value>(&tool.args_json).unwrap_or_else(|_| json!({}));
         let name = tool.name.as_str();
@@ -118,11 +120,11 @@ impl ClaudeStreamState {
             }
         };
         self.emitted_tool_ids.insert(tool.id);
-        appserver::emit(session, ch, item);
+        appserver::emit_with_key(session, ch, item, api_key);
     }
 
-    fn tool_stop(&mut self, session: &mut store::Session, ch: &Channel<Event>, index: u64) {
-        if let Some(tool) = self.tool_blocks.remove(&index) { self.emit_tool(session, ch, tool); }
+    fn tool_stop(&mut self, session: &mut store::Session, ch: &Channel<Event>, index: u64, api_key: &str) {
+        if let Some(tool) = self.tool_blocks.remove(&index) { self.emit_tool(session, ch, tool, api_key); }
     }
 
     fn process(&mut self, root: &Path, session: &mut store::Session, ch: &Channel<Event>, v: &serde_json::Value, api_key: &str) -> Result<()> {
@@ -181,7 +183,7 @@ impl ClaudeStreamState {
                         let index = event["index"].as_u64().unwrap_or(0);
                         self.finish_reasoning(session, ch);
                         self.finish_text(session, ch);
-                        self.tool_stop(session, ch, index);
+                        self.tool_stop(session, ch, index, api_key);
                     }
                     _ => ()
                 }
@@ -200,7 +202,7 @@ impl ClaudeStreamState {
                             id: block["id"].as_str().unwrap_or("").into(),
                             name: block["name"].as_str().unwrap_or("").into(),
                             args_json: block["input"].to_string(),
-                        });
+                        }, api_key);
                     }
                 }
                 self.message_streamed_text = false;
@@ -212,8 +214,8 @@ impl ClaudeStreamState {
                 if let Some(id) = v["session_id"].as_str() { session.thread_id = Some(id.into()); store::save_if_present(root, session)?; }
                 if let Some(u) = v.get("usage") { self.update_usage(session, ch, u, true, self.latest_round_context); }
                 if let Some(cost) = v["total_cost_usd"].as_f64() { let usage = session.turns.last_mut().expect("turn").usage.get_or_insert_with(Default::default); usage.cost_usd = Some(cost); let _ = ch.send(Event::Usage { usage:usage.clone() }); }
-                if !self.agent_message_emitted { if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) { emit_external_delta(session, ch, &text.replace(api_key, "[redacted]")); self.agent_message_emitted = true; } }
-                if v["is_error"] == true { let err = super::protocol::scrub(&v["result"].as_str().unwrap_or("Claude Code failed").replace(api_key, "[redacted]")); self.failure = Some(err); }
+                if !self.agent_message_emitted { if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) { emit_external_delta(session, ch, &super::protocol::scrub_with_key(text, api_key)); self.agent_message_emitted = true; } }
+                if v["is_error"] == true { let err = super::protocol::scrub_with_key(v["result"].as_str().unwrap_or("Claude Code failed"), api_key); self.failure = Some(err); }
             }
             _ => ()
         }
@@ -250,12 +252,12 @@ impl ClaudeStreamState {
         let _ = ch.send(Event::Usage { usage:usage.clone() });
     }
 
-    fn finish(&mut self, session: &mut store::Session, ch: &Channel<Event>) { self.finish_reasoning(session, ch); self.finish_text(session, ch); for (_, tool) in std::mem::take(&mut self.tool_blocks) { self.emit_tool(session, ch, tool); } for item in session.turns.last_mut().expect("turn").items.iter_mut().filter(|i| i["status"] == "in_progress" && i["type"] == "agent_message") { item["status"] = "completed".into(); let _ = ch.send(Event::Item { item:item.clone() }); } }
+    fn finish(&mut self, session: &mut store::Session, ch: &Channel<Event>, api_key: &str) { self.finish_reasoning(session, ch); self.finish_text(session, ch); self.streams.finish(session, ch); for (_, tool) in std::mem::take(&mut self.tool_blocks) { self.emit_tool(session, ch, tool, api_key); } for item in session.turns.last_mut().expect("turn").items.iter_mut().filter(|i| i["status"] == "in_progress" && i["type"] == "agent_message") { item["status"] = "completed".into(); let _ = ch.send(Event::Item { item:item.clone() }); } }
 }
 
 fn tool_result_text(content: &serde_json::Value, api_key: &str) -> String {
     let text = if let Some(s) = content.as_str() { s.to_owned() } else { content.as_array().into_iter().flatten().filter_map(|v| v["text"].as_str()).collect::<Vec<_>>().join("") };
-    super::protocol::scrub(&text.replace(api_key, "[redacted]")).chars().take(workbench::OUTPUT_LIMIT).collect()
+    super::protocol::scrub_with_key(&text, api_key).chars().take(workbench::OUTPUT_LIMIT).collect()
 }
 
 fn decode_utf8_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
@@ -403,6 +405,40 @@ fn prompt(session: &store::Session, opts: &SendOptions) -> String {
     text
 }
 
+// Drain stderr even when the child is chatty, retaining a bounded tail for
+// non-auth diagnostics while tracking any authentication signal across chunk boundaries.
+async fn drain_stderr(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut window = String::new();
+    let mut rejected = false;
+    loop {
+        let n = stderr.read(&mut buf).await?;
+        if n == 0 {
+            return Ok((tail, rejected));
+        }
+        let part = String::from_utf8_lossy(&buf[..n]);
+        if !rejected {
+            window.push_str(&part);
+            if super::classify(&window) == "auth" {
+                rejected = true;
+            } else {
+                let start = window.floor_char_boundary(window.len().saturating_sub(32));
+                window.drain(..start);
+            }
+        }
+        tail.extend_from_slice(&buf[..n]);
+        if tail.len() > 16 * 1024 {
+            tail.drain(..tail.len() - 16 * 1024);
+        }
+    }
+}
+
+#[cfg(test)]
+async fn stderr_auth_failure(stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<bool> {
+    drain_stderr(stderr).await.map(|(_, rejected)| rejected)
+}
+
 pub(super) async fn drive(
     root: &Path,
     opts: &SendOptions,
@@ -480,45 +516,40 @@ pub(super) async fn drive(
             }
             Ok::<_, std::io::Error>(bytes)
         };
-        let stderr_read = async {
-            let mut tail = Vec::new();
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 { break; }
-                tail.extend_from_slice(&buf[..n]);
-                if tail.len() > 16 * 1024 { tail.drain(..tail.len() - 16 * 1024); }
-            }
-            Ok::<_, std::io::Error>(tail)
-        };
-        let (status, _, bytes, stderr_tail) = tokio::try_join!(
+        let (status, _, bytes, (stderr_tail, rejected)) = tokio::try_join!(
             child.wait(),
             write,
             read,
-            stderr_read
+            drain_stderr(stderr)
         )
         .map_err(|e| Error::io(&bin, e))?;
         group.0 = None;
         if !status.success() || bytes.is_empty() {
-            let detail = super::protocol::scrub(&String::from_utf8_lossy(&stderr_tail).replace(&prep.api_key, "[redacted]"));
+            let message = format!("{} CLI failed ({status})", tool.display_name());
+            if rejected || super::classify(&String::from_utf8_lossy(&bytes)) == "auth" {
+                return Ok(Outcome::Failed("auth", message));
+            }
+            let detail = super::protocol::scrub_with_key(&String::from_utf8_lossy(&stderr_tail), &prep.api_key);
             return Err(Error::Other(if detail.trim().is_empty() {
-                format!("{} CLI failed ({status})", tool.display_name())
+                message
             } else { detail.trim().to_owned() }));
         }
         if tool == ToolId::Claude {
-            claude_state.finish(session, ch);
+            claude_state.finish(session, ch, &prep.api_key);
             if let Some(err) = claude_state.failure.take() { return Ok(Outcome::Failed(super::classify(&err), err)); }
             return Ok(Outcome::Done);
         }
-        let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]).replace(&prep.api_key, "[redacted]");
+        let mut text = super::protocol::scrub_with_key(&String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]), &prep.api_key);
         if bytes.len() > 1024 * 1024 {
             text.push_str("\n[truncated]");
         }
         if let Some(item) = session.turns.last_mut().and_then(|t| t.items.iter_mut().find(|i| i["type"] == "agent_message")) {
+            item["text"] = text.into();
             item["status"] = "completed".into();
             let _ = ch.send(Event::Item { item: item.clone() });
         } else {
             let id = uuid::Uuid::new_v4().to_string();
-            appserver::emit(session, ch, json!({"id":id,"type":"agent_message","text":text,"status":"completed"}));
+            appserver::emit_with_key(session, ch, json!({"id":id,"type":"agent_message","text":text,"status":"completed"}), &prep.api_key);
         }
         Ok(Outcome::Done)
     };
@@ -550,14 +581,22 @@ fn emit_external_delta(session: &mut store::Session, ch: &Channel<Event>, text: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn detects_auth_failure_across_stderr_reads_without_echoing_diagnostics() {
+        let mut bytes = vec![b' '; 8190];
+        bytes.extend_from_slice(b"HTTP 401 Unauthorized cb_dt_TEST_ONLY");
+        assert!(stderr_auth_failure(&bytes[..]).await.unwrap());
+        assert!(!stderr_auth_failure(&b"failed to open file"[..]).await.unwrap());
+    }
+
     #[test]
     fn isolated_configs_and_arguments_never_contain_the_key() {
         let tmp = tempfile::tempdir().unwrap();
         let prep = Prepared {
             vendor: "deepseek".into(),
             network: Default::default(), http: reqwest::Client::new(),
-            api_key: "dummy-session-value".into(),
-            agent_pat: None,
+            api_key: "cb_dt_test-cli".into(),
+            agent_pat: None, gateway_session: None,
             owner: store::Owner {
                 account_id: 1,
                 origin: "https://test.invalid".into(),
@@ -627,7 +666,7 @@ mod tests {
         state.process(root.path(), &mut session, &ch, &json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}), "secret").unwrap();
         state.process(root.path(), &mut session, &ch, &json!({"type":"assistant","message":{"content":[{"type":"text","text":"All done"}]}}), "secret").unwrap();
         state.process(root.path(), &mut session, &ch, &json!({"type":"result","session_id":"claude-1","total_cost_usd":0.012,"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":42}}), "secret").unwrap();
-        state.finish(&mut session, &ch);
+        state.finish(&mut session, &ch, "secret");
         assert_eq!(session.thread_id.as_deref(), Some("claude-1"));
         let items = &session.turns[0].items;
         assert!(items.iter().any(|i| i["type"] == "reasoning" && i["status"] == "completed" && i["duration_ms"].as_u64().unwrap() >= 1));

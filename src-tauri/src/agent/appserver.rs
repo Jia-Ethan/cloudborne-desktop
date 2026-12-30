@@ -18,7 +18,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, timeout, Instant};
 
-use super::{classify, instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
+use super::{instructions, protocol, store, upsert, Event, Outcome, Prepared, SendOptions};
 use crate::error::{Error, Result};
 
 /// The user's answer to a question: the request it answers, and the chosen
@@ -155,6 +155,20 @@ pub fn plan_item(turn: &str, plan: &Value) -> Value {
     json!({ "id": format!("plan-{turn}"), "type": "todo_list", "items": items })
 }
 
+/// Assigns a fresh local request UUID so raw JSON-RPC IDs never enter IPC or
+/// disk and distinct secret-like RPC IDs cannot collide in `asking`.
+fn register_question(
+    asking: &mut HashMap<String, Value>,
+    rpc_id: Value,
+    params: &Value,
+) -> Result<Value> {
+    let request = uuid::Uuid::new_v4().to_string();
+    let mut item = question_item(&request, params)?;
+    item["id"] = json!(format!("ask-{request}"));
+    asking.insert(request, rpc_id);
+    Ok(item)
+}
+
 /// A `request_user_input` call as a transcript item the UI draws as a card.
 pub fn question_item(request: &str, params: &Value) -> Result<Value> {
     let mut questions = params["questions"].clone();
@@ -193,7 +207,7 @@ pub fn question_item(request: &str, params: &Value) -> Result<Value> {
 
 /// Records the answers on the question; answers to secret questions are
 /// sent to the model but never written to the transcript.
-pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>) {
+pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>, api_key: &str) {
     let secret: Vec<&str> = item["questions"]
         .as_array()
         .into_iter()
@@ -207,6 +221,7 @@ pub fn mark_answered(item: &mut Value, answers: &BTreeMap<String, Vec<String>>) 
         .collect();
     item["answers"] = Value::Object(shown);
     item["status"] = "answered".into();
+    super::scrub_value(item, api_key);
 }
 
 // ---------------------------------------------------------------- the turn
@@ -218,6 +233,14 @@ struct Conn {
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     backlog: VecDeque<Value>,
+}
+
+fn rpc_result(response: &Value, api_key: &str) -> Result<Value> {
+    if let Some(error) = response.get("error") {
+        let message = error["message"].as_str().unwrap_or("request failed");
+        return Err(Error::Other(protocol::scrub_with_key(message, api_key)));
+    }
+    Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
 impl Conn {
@@ -237,7 +260,7 @@ impl Conn {
     }
 
     /// Sends a request and waits for its response.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn call(&mut self, method: &str, params: Value, api_key: &str) -> Result<Value> {
         let id = self.request(method, params).await?;
         let wait = async {
             loop {
@@ -246,10 +269,7 @@ impl Conn {
                 };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if v.get("method").is_none() && v.get("id") == Some(&json!(id)) {
-                    return match v.get("error") {
-                        Some(e) => Err(Error::Other(e.get("message").and_then(Value::as_str).unwrap_or("request failed").to_string())),
-                        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
-                    };
+                    return rpc_result(&v, api_key);
                 }
                 self.backlog.push_back(v);
             }
@@ -258,24 +278,109 @@ impl Conn {
     }
 }
 
-/// Adds streamed text to an item, creating it if the stream got there first.
-pub(super) fn append(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, field: &'static str, text: &str) {
-    let items = &mut session.turns.last_mut().expect("turn").items;
-    let i = match items.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id)) {
-        Some(i) => i,
-        None => {
-            items.push(json!({ "id": id, "type": item_type, field: "", "status": "in_progress" }));
-            items.len() - 1
-        }
-    };
-    match &mut items[i][field] {
-        Value::String(cur) => cur.push_str(text),
-        slot => *slot = Value::String(text.to_owned()),
-    }
-    let _ = ch.send(Event::Delta { id: id.to_string(), item_type, field, text: text.to_string() });
+/// One independent stream per item. Only safe deltas reach either sink.
+#[derive(Default)]
+pub(super) struct DeltaStreams {
+    items: HashMap<String, (&'static str, protocol::StreamScrubber)>,
 }
 
-pub(super) fn emit(session: &mut store::Session, ch: &Channel<Event>, item: Value) {
+impl DeltaStreams {
+    fn field(kind: &str) -> &'static str {
+        if kind == "command_execution" { "aggregated_output" } else { "text" }
+    }
+
+    fn push(&mut self, id: &str, kind: &'static str, text: &str, api_key: &str) -> String {
+        let (_, stream) = self.items.entry(id.to_owned()).or_insert_with(|| (kind, Default::default()));
+        stream.push(text, api_key)
+    }
+
+    pub fn append(
+        &mut self, session: &mut store::Session, ch: &Channel<Event>, id: &str,
+        kind: &'static str, text: &str, api_key: &str,
+    ) {
+        let id = protocol::scrub_with_key(id, api_key);
+        let safe = self.push(&id, kind, text, api_key);
+        Self::deliver(session, ch, &id, kind, safe);
+    }
+
+    fn deliver(session: &mut store::Session, ch: &Channel<Event>, id: &str, item_type: &'static str, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let field = Self::field(item_type);
+        let items = &mut session.turns.last_mut().expect("turn").items;
+        if let Some(item) = items.iter_mut().find(|item| item["id"] == id) {
+            match &mut item[field] {
+                Value::String(current) => current.push_str(&text),
+                slot => *slot = Value::String(text.clone()),
+            }
+        } else {
+            items.push(json!({"id":id, "type":item_type, field:text, "status":"in_progress"}));
+        }
+        let _ = ch.send(Event::Delta { id: id.to_owned(), item_type, field, text });
+    }
+
+    fn start(&mut self, session: &mut store::Session, ch: &Channel<Event>, mut item: Value, api_key: &str) {
+        let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), api_key);
+        if self.items.contains_key(&id) || session.turns.last().unwrap().items.iter().any(|x| x["id"] == id) {
+            return;
+        }
+        // Initial text may itself end halfway through a credential.
+        let kind = match item["type"].as_str() {
+            Some("command_execution") => Some("command_execution"),
+            Some("agent_message") => Some("agent_message"),
+            Some("reasoning") => Some("reasoning"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let field = Self::field(kind);
+            let initial = item[field].as_str().unwrap_or("");
+            item[field] = self.push(&id, kind, initial, api_key).into();
+        }
+        emit_with_key(session, ch, item, api_key);
+    }
+
+    fn complete(
+        &mut self, session: &mut store::Session, ch: &Channel<Event>,
+        item: &Value, ms: Option<i64>, api_key: &str,
+    ) {
+        let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), api_key);
+        let mut completed = convert(item, true, ms);
+        if let Some((kind, mut stream)) = self.items.remove(&id) {
+            Self::deliver(session, ch, &id, kind, stream.finish());
+        }
+        // Some completion messages contain only metadata. Preserve previously
+        // scrubbed command and streamed transcript fields instead of overwriting
+        // them with the converter's empty defaults.
+        if let Some(snapshot) = &mut completed {
+            let kind = snapshot["type"].as_str().unwrap_or("");
+            let items = &session.turns.last().expect("turn").items;
+            if let Some(previous) = items.iter().find(|x| x["id"] == id && x["type"] == kind) {
+                for field in match kind {
+                    "command_execution" => ["command", "aggregated_output"].as_slice(),
+                    "agent_message" | "reasoning" => ["text"].as_slice(),
+                    _ => [].as_slice(),
+                } {
+                    if snapshot[field] == "" && previous[field].as_str().is_some_and(|v| !v.is_empty()) {
+                        snapshot[field] = previous[field].clone();
+                    }
+                }
+            }
+        }
+        if let Some(snapshot) = completed {
+            emit_with_key(session, ch, snapshot, api_key);
+        }
+    }
+
+    pub fn finish(&mut self, session: &mut store::Session, ch: &Channel<Event>) {
+        for (id, (kind, mut stream)) in self.items.drain() {
+            Self::deliver(session, ch, &id, kind, stream.finish());
+        }
+    }
+}
+
+pub(super) fn emit_with_key(session: &mut store::Session, ch: &Channel<Event>, mut item: Value, api_key: &str) {
+    super::scrub_value(&mut item, api_key);
     upsert(&mut session.turns.last_mut().expect("turn").items, item.clone());
     let _ = ch.send(Event::Item { item });
 }
@@ -314,7 +419,12 @@ pub(super) async fn drive(
         backlog: VecDeque::new(),
     };
 
-    let outcome = follow(&mut conn, root, opts, prep, &work, &images, session, ch, &mut stop_rx, &mut answer_rx, &mut child).await;
+    let mut streams = DeltaStreams::default();
+    let outcome = follow(
+        &mut conn, root, opts, prep, &work, &images, session, ch,
+        &mut stop_rx, &mut answer_rx, &mut child, &mut streams,
+    ).await;
+    streams.finish(session, ch);
 
     // Questions nobody answered can no longer be answered.
     let expired: Vec<Value> = session
@@ -344,8 +454,8 @@ pub(super) async fn drive(
     match outcome {
         Ok(Some(o)) => Ok(o),
         Ok(None) => {
-            let message = if stderr.trim().is_empty() { "codex app-server exited".to_string() } else { stderr };
-            Ok(Outcome::Failed(classify(&message), message))
+            let message = if stderr.trim().is_empty() { "codex app-server exited" } else { &stderr };
+            Ok(Outcome::failed(message, &prep.api_key))
         }
         Err(e) => Err(e),
     }
@@ -366,20 +476,24 @@ async fn follow(
     stop_rx: &mut oneshot::Receiver<()>,
     answer_rx: &mut mpsc::UnboundedReceiver<Answer>,
     child: &mut tokio::process::Child,
+    streams: &mut DeltaStreams,
 ) -> Result<Option<Outcome>> {
-    conn.call("initialize", initialize_params()).await?;
+    conn.call("initialize", initialize_params(), &prep.api_key).await?;
     conn.write(&json!({ "method": "initialized" })).await?;
 
     let text = instructions::for_codex(opts, work, prep, session);
     let (method, params) = thread_request(session.thread_id.as_deref(), &opts.model, work, &text);
-    let started = conn.call(method, params).await?;
+    let started = conn.call(method, params, &prep.api_key).await?;
     let thread = started.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| Error::Other(format!("{method}: no thread id")))?.to_string();
+    if protocol::scrub_with_key(&thread, &prep.api_key) != thread {
+        return Err(Error::Other("Invalid Codex thread id".into()));
+    }
     if session.thread_id.as_deref() != Some(thread.as_str()) {
         session.thread_id = Some(thread.clone());
         store::save_if_present(root, session)?;
     }
 
-    let turn = conn.call("turn/start", turn_params(&thread, &opts.prompt, images, &opts.model, &opts.effort)).await?;
+    let turn = conn.call("turn/start", turn_params(&thread, &opts.prompt, images, &opts.model, &opts.effort), &prep.api_key).await?;
     let mut turn_id = turn.pointer("/turn/id").and_then(Value::as_str).unwrap_or("").to_string();
 
     let mut began: HashMap<String, i64> = HashMap::new();
@@ -422,7 +536,7 @@ async fn follow(
                     conn.write(&json!({ "id": rpc_id, "result": answer_result(&answers) })).await?;
                     let items = &mut session.turns.last_mut().expect("turn").items;
                     if let Some(item) = items.iter_mut().find(|x| x["type"] == "question" && x["request"] == request.as_str()) {
-                        mark_answered(item, &answers);
+                        mark_answered(item, &answers, &prep.api_key);
                         let _ = ch.send(Event::Item { item: item.clone() });
                     }
                     store::save_if_present(root, session)?;
@@ -454,19 +568,14 @@ async fn follow(
                     })).await?;
                     continue;
                 }
-                let request = match &rpc_id {
-                    Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                };
-                let item = match question_item(&request, &p) {
+                let item = match register_question(&mut asking, rpc_id.clone(), &p) {
                     Ok(item) => item,
                     Err(error) => {
                         conn.write(&json!({"id":rpc_id,"error":{"code":-32602,"message":error.to_string()}})).await?;
                         continue;
                     }
                 };
-                emit(session, ch, item);
-                asking.insert(request, rpc_id);
+                emit_with_key(session, ch, item, &prep.api_key);
                 store::save_if_present(root, session)?;
             } else {
                 // Approvals cannot come up with approvalPolicy "never"; anything else is not ours to answer.
@@ -493,12 +602,8 @@ async fn follow(
                 if let (Some(id), Some(at)) = (item.get("id").and_then(Value::as_str), p.get("startedAtMs").and_then(Value::as_i64)) {
                     began.insert(id.to_string(), at);
                 }
-                // A streamed item may already exist from its first delta; keep that text.
-                let exists = session.turns.last().expect("turn").items.iter().any(|x| x.get("id") == item.get("id"));
-                if !exists {
-                    if let Some(v) = convert(item, false, None) {
-                        emit(session, ch, v);
-                    }
+                if let Some(v) = convert(item, false, None) {
+                    streams.start(session, ch, v, &prep.api_key);
                 }
             }
             "item/completed" => {
@@ -516,35 +621,37 @@ async fn follow(
                         elapsed
                     }
                 });
-                if let Some(v) = convert(item, true, ms) {
-                    emit(session, ch, v);
-                }
+                streams.complete(session, ch, item, ms, &prep.api_key);
                 if let Some(done) = done {
                     mark = done;
                 }
             }
-            "item/agentMessage/delta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "agent_message", "text", p["delta"].as_str().unwrap_or(""));
-            }
-            "item/reasoning/summaryPartAdded" => {
-                if p["summaryIndex"].as_i64().unwrap_or(0) > 0 {
-                    append(session, ch, p["itemId"].as_str().unwrap_or(""), "reasoning", "text", "\n\n");
-                }
-            }
-            "item/reasoning/summaryTextDelta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "reasoning", "text", p["delta"].as_str().unwrap_or(""));
-            }
-            "item/commandExecution/outputDelta" => {
-                append(session, ch, p["itemId"].as_str().unwrap_or(""), "command_execution", "aggregated_output", p["delta"].as_str().unwrap_or(""));
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta"
+            | "item/commandExecution/outputDelta" | "item/reasoning/summaryPartAdded" => {
+                let id = p["itemId"].as_str().unwrap_or("");
+                let mut delta = p["delta"].as_str().unwrap_or("");
+                let kind = match method {
+                    "item/agentMessage/delta" => "agent_message",
+                    "item/commandExecution/outputDelta" => "command_execution",
+                    "item/reasoning/summaryPartAdded" => {
+                        if p["summaryIndex"].as_i64().unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        delta = "\n\n";
+                        "reasoning"
+                    }
+                    _ => "reasoning",
+                };
+                streams.append(session, ch, id, kind, delta, &prep.api_key);
             }
             "turn/plan/updated" => {
                 let turn = p["turnId"].as_str().unwrap_or(&turn_id).to_string();
-                emit(session, ch, plan_item(&turn, &p["plan"]));
+                emit_with_key(session, ch, plan_item(&turn, &p["plan"]), &prep.api_key);
             }
             "error" => {
                 if p["willRetry"].as_bool() != Some(true) {
                     if let Some(m) = p.pointer("/error/message").and_then(Value::as_str) {
-                        last_error = Some(m.to_string());
+                        last_error = Some(protocol::scrub_with_key(m, &prep.api_key));
                     }
                 }
             }
@@ -560,7 +667,7 @@ async fn follow(
                     _ if stopped => Outcome::Stopped,
                     _ => {
                         let m = t.pointer("/error/message").and_then(Value::as_str).map(str::to_string).or(last_error).unwrap_or_else(|| "turn failed".into());
-                        Outcome::Failed(classify(&m), m)
+                        Outcome::failed(&m, &prep.api_key)
                     }
                 }));
             }
@@ -595,6 +702,195 @@ fn parse_usage(v: &Value) -> Option<store::TurnUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_and_events() -> (store::Session, Channel<Event>, mpsc::UnboundedReceiver<Value>) {
+        let session = serde_json::from_value(json!({
+            "id":uuid::Uuid::new_v4().to_string(), "title":"test", "updated_at":0,
+            "turns":[{"prompt":"test","status":"running"}]
+        })).unwrap();
+        let (sender, events) = mpsc::unbounded_channel();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(raw) = body else { unreachable!() };
+            sender.send(serde_json::from_str(&raw).unwrap()).unwrap();
+            Ok(())
+        });
+        (session, ch, events)
+    }
+
+    fn saved_json(session: &store::Session) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        store::save(tmp.path(), session).unwrap();
+        std::fs::read_to_string(tmp.path().join("sessions").join(format!("{}.json", session.id))).unwrap()
+    }
+
+    #[test]
+    fn codex_deltas_and_items_match_redacted_ipc_and_disk_even_without_completion() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let mut streams = DeltaStreams::default();
+        let command = convert(&json!({
+            "id":"cmd", "type":"commandExecution", "command":"echo cb_dt_COMMAND xcb_dt_LITERAL",
+            "aggregatedOutput":"cb_d"
+        }), false, None).unwrap();
+        streams.start(&mut session, &ch, command, key);
+        streams.append(&mut session, &ch, "cmd", "command_execution", "t_SECRET abc", key);
+        for part in ["ccb_dt_", "TEST_ONLY ssk-", "123456 xcb_", "dt_LITERAL success"] {
+            streams.append(&mut session, &ch, "msg", "agent_message", part, key);
+        }
+        for ch_in in "cb_dt_HIDDEN.1 final c".chars() {
+            streams.append(&mut session, &ch, "why", "reasoning", &ch_in.to_string(), key);
+        }
+        streams.complete(&mut session, &ch, &json!({"id":"msg", "type":"agentMessage"}), None, key);
+        streams.finish(&mut session, &ch);
+        let mut deltas = BTreeMap::<String, String>::new();
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains("cb_dt_"));
+            if event["type"] == "delta" {
+                let id = event["id"].as_str().unwrap().to_owned();
+                deltas.entry(id).or_default().push_str(event["text"].as_str().unwrap());
+            } else if event["item"]["id"] == "msg" {
+                assert_eq!(event["item"]["status"], "completed");
+                assert_eq!(event["item"]["text"], "c[redacted] s[redacted] x[redacted] success");
+            } else {
+                assert_eq!(event["item"]["command"], "echo [redacted] x[redacted]");
+                assert_eq!(event["item"]["aggregated_output"], "");
+            }
+        }
+        assert_eq!(deltas["cmd"], "[redacted] abc");
+        assert_eq!(deltas["msg"], "c[redacted] s[redacted] x[redacted] success");
+        assert_eq!(deltas["why"], "[redacted] final c");
+        assert_eq!(session.turns[0].items.iter().find(|v| v["id"] == "msg").unwrap()["status"], "completed");
+        let raw = saved_json(&session);
+        for forbidden in ["cb_dt_", "sk-", "COMMAND", "SECRET", "TEST_ONLY", "123456", "LITERAL", "HIDDEN"] {
+            assert!(!raw.contains(forbidden));
+        }
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        for item in persisted["turns"][0]["items"].as_array().unwrap() {
+            let field = DeltaStreams::field(item["type"].as_str().unwrap());
+            assert_eq!(item[field], deltas[item["id"].as_str().unwrap()]);
+        }
+    }
+
+    #[test]
+    fn answered_questions_keep_raw_rpc_values_and_scrub_ipc_and_disk() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let question = question_item("7", &json!({"questions":[
+            {"id":"choice","question":"Choose cb_dt_QUESTION"},
+            {"id":"pin","question":"PIN?","isSecret":true}
+        ]})).unwrap();
+        emit_with_key(&mut session, &ch, question, key);
+        let answers = BTreeMap::from([
+            ("choice".into(), vec!["ok cb_dt_ANSWER xcb_dt_LITERAL".into()]),
+            ("pin".into(), vec!["private".into()]),
+        ]);
+        let item = &mut session.turns[0].items[0];
+        mark_answered(item, &answers, key);
+        ch.send(Event::Item { item: item.clone() }).unwrap();
+        let rpc = answer_result(&answers);
+        assert_eq!(rpc["answers"]["choice"]["answers"][0], "ok cb_dt_ANSWER xcb_dt_LITERAL");
+        assert_eq!(rpc["answers"]["pin"]["answers"][0], "private");
+        let pending = events.try_recv().unwrap();
+        let answered = events.try_recv().unwrap();
+        assert_eq!(answered["item"]["answers"]["choice"][0], "ok [redacted] x[redacted]");
+        assert_eq!(answered["item"], session.turns[0].items[0]);
+        for output in [pending.to_string(), answered.to_string(), saved_json(&session)] {
+            assert!(!output.contains("cb_dt_") && !output.contains("private"));
+        }
+    }
+
+    #[test]
+    fn concurrent_secret_rpc_ids_use_distinct_local_request_uuids() {
+        let (mut session, ch, mut events) = session_and_events();
+        let mut asking = HashMap::new();
+        let params1 = json!({"itemId":"sk-first","questions":[{"id":"q","question":"Pick one"}]});
+        let params2 = json!({"itemId":"sk-second","questions":[{"id":"q","question":"Pick two"}]});
+        let first = register_question(&mut asking, json!("sk-first"), &params1).unwrap();
+        let second = register_question(&mut asking, json!("sk-second"), &params2).unwrap();
+        let req1 = first["request"].as_str().unwrap().to_owned();
+        let req2 = second["request"].as_str().unwrap().to_owned();
+        assert_ne!(req1, req2);
+        assert_ne!(first["id"], second["id"]);
+        emit_with_key(&mut session, &ch, first, "cb_dt_LITERAL");
+        emit_with_key(&mut session, &ch, second, "cb_dt_LITERAL");
+        assert_eq!(session.turns[0].items.len(), 2, "distinct question cards must not overwrite each other");
+        assert_ne!(session.turns[0].items[0]["id"], session.turns[0].items[1]["id"]);
+        while let Ok(ev) = events.try_recv() {
+            let line = ev.to_string();
+            for forbidden in ["sk-first", "sk-second"] {
+                assert!(!line.contains(forbidden), "leaked {forbidden} in {line}");
+            }
+        }
+        let raw = saved_json(&session);
+        for forbidden in ["sk-first", "sk-second"] {
+            assert!(!raw.contains(forbidden), "leaked {forbidden} in saved session");
+        }
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        let saved_items = persisted["turns"][0]["items"].as_array().unwrap();
+        assert_eq!(saved_items.len(), 2);
+        assert_ne!(saved_items[0]["id"], saved_items[1]["id"]);
+        assert_eq!(asking.len(), 2);
+        assert_eq!(asking.remove(&req1), Some(json!("sk-first")));
+        assert_eq!(asking.remove(&req2), Some(json!("sk-second")));
+    }
+
+    #[test]
+    fn metadata_only_command_completion_preserves_command_and_output() {
+        let (mut session, ch, mut events) = session_and_events();
+        let key = "cb_dt_LITERAL";
+        let mut streams = DeltaStreams::default();
+        let started = convert(&json!({
+            "id": "cmd-meta",
+            "type": "commandExecution",
+            "command": "echo cb_dt_SECRET; pwd",
+            "aggregatedOutput": "",
+            "status": "inProgress"
+        }), false, None).unwrap();
+        streams.start(&mut session, &ch, started, key);
+        streams.append(&mut session, &ch, "cmd-meta", "command_execution", "ok ", key);
+        streams.append(&mut session, &ch, "cmd-meta", "command_execution", "success", key);
+        streams.complete(&mut session, &ch, &json!({
+            "id": "cmd-meta",
+            "type": "commandExecution",
+            "status": "completed",
+            "exitCode": 0
+        }), None, key);
+        let item = session.turns[0].items.iter().find(|v| v["id"] == "cmd-meta").unwrap();
+        assert_eq!(item["command"], "echo [redacted]; pwd");
+        assert_eq!(item["aggregated_output"], "ok success");
+        assert_eq!(item["exit_code"], 0);
+        assert_eq!(item["status"], "completed");
+        while let Ok(ev) = events.try_recv() {
+            assert!(!ev.to_string().contains("cb_dt_SECRET"));
+        }
+        let raw = saved_json(&session);
+        assert!(raw.contains("echo [redacted]; pwd") && !raw.contains("cb_dt_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn codex_rpc_stderr_and_turn_failures_redact_ipc_and_saved_json() {
+        let key = "cb_dt_LITERAL";
+        let raw = "HTTP 401 cb_dt_OTHER sk-TEST xcb_dt_LITERAL";
+        let error = rpc_result(&json!({"error":{"message":raw}}), key).unwrap_err();
+        assert!(!error.to_string().contains("cb_dt_"));
+        let stderr = super::super::tail(raw.as_bytes()).await;
+        for outcome in [
+            Outcome::failed(&error.to_string(), key),
+            Outcome::failed(&stderr, key),
+            Outcome::Failed("auth", raw.into()),
+        ] {
+            let (mut session, ch, mut events) = session_and_events();
+            let event = super::super::finish_turn(&mut session.turns[0], outcome, key);
+            ch.send(event).unwrap();
+            let failure = events.try_recv().unwrap();
+            assert_eq!(failure["kind"], "auth");
+            assert_eq!(failure["message"], session.turns[0].failure.as_ref().unwrap().message);
+            for output in [failure.to_string(), saved_json(&session)] {
+                assert!(output.contains("HTTP 401 [redacted] [redacted] x[redacted]"));
+                assert!(!output.contains("cb_dt_") && !output.contains("sk-"));
+            }
+        }
+    }
 
     #[test]
     fn converts_items_to_the_exec_shape() {
@@ -675,7 +971,7 @@ mod tests {
         assert_eq!(item["request"], "7");
         assert_eq!(item["status"], "pending");
         let answers = BTreeMap::from([("dir".to_string(), vec!["A (Recommended)".to_string()]), ("pin".to_string(), vec!["1234".to_string()])]);
-        mark_answered(&mut item, &answers);
+        mark_answered(&mut item, &answers, "");
         assert_eq!(item["status"], "answered");
         assert_eq!(item["answers"]["dir"], json!(["A (Recommended)"]));
         assert_ne!(item["answers"]["pin"], json!(["1234"]));
@@ -695,7 +991,7 @@ mod tests {
         let bin = PathBuf::from(std::env::var("CLOUDBORNE_TEST_CODEX").expect("CLOUDBORNE_TEST_CODEX"));
         let origin = std::env::var("CLOUDBORNE_TEST_UPSTREAM").expect("CLOUDBORNE_TEST_UPSTREAM");
         let root = tempfile::tempdir().unwrap();
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None, gateway_session: None };
         let id = uuid::Uuid::new_v4().to_string();
         let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false };
         store::save(root.path(), &session).unwrap();
@@ -788,7 +1084,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
         let bin = PathBuf::from(env("CLOUDBORNE_TEST_CODEX"));
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None, gateway_session: None };
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         // Built from JSON so the test does not depend on every field Session has.

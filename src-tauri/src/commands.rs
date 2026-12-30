@@ -10,8 +10,6 @@ use tauri_plugin_opener::OpenerExt;
 use crate::agent;
 
 use crate::state::{self, ToolKey};
-#[cfg(test)]
-use crate::api::ApiKey;
 use crate::api::{Group, PublicSettings, LoginOutcome, Method, UsageKind, User};
 use crate::api::{AgentToken, AgentTokenAuditLogPage, CreateAgentTokenRequest, CreatedAgentToken, UpdateAgentTokenRequest};
 use crate::desktop_auth::SharedDesktopAuth;
@@ -1448,7 +1446,7 @@ pub fn set_language(code: String) {
 
 use agent::catalog::AgentModels;
 #[cfg(test)]
-use agent::catalog::{agent_model_list,AGENT_KEY_NAME};
+use agent::catalog::agent_model_list;
 
 #[tauri::command]
 pub fn agent_harnesses() -> Vec<agent::HarnessInfo> {
@@ -1589,6 +1587,38 @@ pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::
     agent::delete(&runs, agent_owner(s).await?, id).await
 }
 
+async fn prepare_agent_turn(
+    s: &std::sync::Arc<StationSession>,
+    owner: agent::store::Owner,
+    root: &std::path::Path,
+    options: &mut agent::SendOptions,
+) -> Result<agent::Prepared> {
+    let user_id = owner.account_id;
+    let saved = agent::store::for_turn(root, &options.session, &owner)?;
+    let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
+    let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
+    if options.model.is_empty() && previous == Some(&harness) {
+        options.model = saved.and_then(|s| s.model).unwrap_or_default();
+    }
+    let catalog = agent::catalog::load(s, user_id, &harness).await?;
+    let (key, selected) = catalog.select(s, user_id, &options.model).await?;
+    options.model = selected.id;
+    options.harness = Some(harness.clone());
+    let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
+    if s.active().await != Some(user_id) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(agent::Prepared {
+        network: s.client.network.clone(),
+        api_key: key,
+        owner,
+        agent_pat,
+        http: s.client.no_redirect_http(),
+        vendor: selected.vendor,
+        gateway_session: Some(s.clone()),
+    })
+}
+
 #[tauri::command]
 pub async fn agent_send(
     s: State<'_, Session>,
@@ -1599,31 +1629,16 @@ pub async fn agent_send(
     options: Option<agent::SendOptions>,
     channel: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<String> {
-    let s = &*s.current().await;
+    let session = s.current().await;
+    let s = &*session;
     // Accept both the current opts/onEvent and the original options/channel IPC.
     let mut options = opts.or(options).ok_or_else(|| Error::Other("Missing opts".into()))?;
     let channel: Channel<agent::Event> = on_event.or(channel).ok_or_else(|| Error::Other("Missing onEvent".into()))?.channel_on(webview);
     let id = options.session.clone();
     let owner = agent_owner(s).await?;
     let mut registered = agent::reserve(runs.inner().clone(), &owner, &id)?;
-    let prepare = async {
-        let user_id = owner.account_id;
-        let saved = agent::store::for_turn(&agent::root(), &id, &owner)?;
-        let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
-        let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
-        if options.model.is_empty() && previous == Some(&harness) {
-            options.model = saved.and_then(|s|s.model).unwrap_or_default();
-        }
-        let catalog = agent::catalog::load(s, user_id, &harness).await?;
-        let (key, selected) = catalog.select(s,user_id,&options.model).await?;
-        options.model = selected.id;
-        options.harness = Some(harness.clone());
-        let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
-        if s.active().await != Some(user_id) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(agent::Prepared { network: s.client.network.clone(), api_key: key.key, owner, agent_pat, http: s.client.http(), vendor: selected.vendor })
-    };
+    let root = agent::root();
+    let prepare = prepare_agent_turn(&session, owner, &root, &mut options);
     let prepared = tokio::select! {
         biased;
         _ = &mut registered.stop => {
@@ -1638,14 +1653,15 @@ pub async fn agent_send(
         Err(e @ Error::Coded { .. }) => return Err(e),
         Err(e) => {
             let kind = if matches!(e, Error::Unauthorized) { "auth" } else { agent::classify(&e.to_string()) };
-            let _ = channel.send(agent::Event::Failed { kind, message: e.to_string() });
+            let _ = channel.send(agent::Event::Failed { kind, message: agent::scrub_failure(e.to_string(), "") });
             return Ok(id);
         }
     };
     tauri::async_runtime::spawn(async move {
         let ch = channel.clone();
+        let key = prep.api_key.clone();
         if let Err(e) = agent::run_turn(registered, options, prep, channel).await {
-            let _ = ch.send(agent::Event::Failed { kind: "other", message: e.to_string() });
+            let _ = ch.send(agent::Event::Failed { kind: "other", message: agent::scrub_failure(e.to_string(), &key) });
         }
     });
     Ok(id)
@@ -1697,6 +1713,45 @@ mod auth_tests {
     use super::*;
     use crate::api::test_relay::{ok, serve};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn agent_send_prepares_every_harness_without_key_or_group_requests() {
+        use crate::session::tests::{gateway, session, sign_in};
+        for (harness, model) in [
+            ("builtin", "deepseek-chat"),
+            ("codex", "gpt-5.4"),
+            ("claude", "claude-sonnet-4-6"),
+            ("antigravity", "gemini-helium"),
+            ("pi", "deepseek-chat"),
+            ("dsh", "deepseek-chat"),
+        ] {
+            let mut replies = vec![
+                gateway("cb_dt_turn"),
+                ("200 OK", json!({"data":[{"id":model}]}).to_string()),
+            ];
+            if harness == "codex" {
+                replies.push(("404 Not Found", "{}".into()));
+            }
+            let (origin, seen) = serve(replies).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let s = std::sync::Arc::new(session(tmp.path(), &origin));
+            sign_in(&s, 51).await;
+            let mut options = serde_json::from_value(json!({
+                "session": uuid::Uuid::new_v4().to_string(), "prompt": "test", "harness": harness
+            })).unwrap();
+            let prep = prepare_agent_turn(&s, agent_owner(&s).await.unwrap(), tmp.path(), &mut options).await.unwrap();
+            assert_eq!(prep.api_key, "cb_dt_turn");
+            assert_eq!(options.model, model);
+            let requests = seen.await.unwrap();
+            assert!(requests[0].starts_with("POST /api/v1/desktop/gateway-token "));
+            let path = if harness == "antigravity" { "GET /v1beta/models " } else { "GET /v1/models " };
+            assert!(requests[1].starts_with(path));
+            if harness == "codex" {
+                assert!(requests[2].starts_with("GET /api/v1/user/agent-tokens?"));
+            }
+            assert!(!requests.iter().any(|r| r.starts_with("POST /api/v1/keys ")));
+        }
+    }
 
     #[tokio::test]
     async fn connect_existing_key_probes_after_install_and_undoes_rejection() {
@@ -1751,11 +1806,10 @@ mod auth_tests {
             "[model_providers.cloudborne]\nwire_api = 'responses'\nbase_url = 'https://relay.example/v1'\nexperimental_bearer_token = 'dummy'").unwrap();
         crate::fsx::write_atomic(&tools::codex::config_path(home), &old).unwrap();
         let models = ("200 OK", json!({"data":[{"id":"gpt-5.4"}]}).to_string());
-        let rows = ok(json!({"items":[{"id":6,"name":"omni","group_id":null,"is_omni":true,"key":"dummy","status":"active"}]}));
         let (origin, seen) = serve(vec![
             ok(json!({"items":[{"id":6,"name":key_name(tool),"group_id":4,"key":"dummy","status":"active"}]})),
-            models.clone(), models.clone(), rows.clone(), models, ok(json!({})),
-            rows, ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
+            models.clone(), models.clone(), ok(json!({"token":"cb_dt_test","expires_at":"2099-01-01T00:00:00Z","expires_in":7200})),
+            models, ok(json!({})), ("200 OK", json!({"data":[{"id":"gpt-6.2-sol"}]}).to_string()),
         ]).await;
         let s = session(home, &origin);
         sign_in(&s, 3).await;
@@ -1999,42 +2053,6 @@ mod agent_tests {
     #[test]
     fn empty_query_values_are_dropped() {
         assert_eq!(q(&[("date", ""), ("page", "2")]), vec![("page".to_string(), "2".to_string())]);
-    }
-
-    #[test]
-    fn agent_tries_groups_it_has_keys_in_first() {
-        let key = |id: i64, name: &str, group: i64, status: &str| ApiKey {
-            id,
-            key: format!("sk-{id}"),
-            name: name.into(),
-            group_id: Some(group),
-            status: status.into(),
-        };
-        // Relay order: a video group first, as an admin who can see it gets them.
-        let groups = vec![
-            group(109, "openai", 1.0, "active"),
-            group(114, "openai", 1.0, "active"),
-            group(3, "anthropic", 1.0, "active"),
-            group(115, "openai", 1.0, "active"),
-            group(102, "openai", 1.0, "active"),
-            group(8, "openai", 1.0, "disabled"),
-            group(57, "openai", 1.0, "active"),
-        ];
-        let keys = [
-            key(1, "mine", 102, "active"),
-            key(2, AGENT_KEY_NAME, 57, "active"),
-            key(3, AGENT_KEY_NAME, 115, "active"),
-            key(4, AGENT_KEY_NAME, 114, "inactive"),
-            key(5, "old", 109, "inactive"),
-        ];
-        let order: Vec<_> = agent::catalog::agent_candidates(groups, &keys, "codex")
-            .into_iter()
-            .map(|c| (c.group, c.own.map(|k| k.id), c.other.map(|k| k.id)))
-            .collect();
-        assert_eq!(
-            order,
-            [(115, Some(3), None), (57, Some(2), None), (102, None, Some(1)), (109, None, None), (114, None, None)]
-        );
     }
 
     #[test]

@@ -109,6 +109,13 @@ pub struct Tokens {
     pub refresh_token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DesktopGatewayToken {
+    pub token: String,
+    pub expires_at: String,
+    pub expires_in: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PublicSettings {
@@ -919,6 +926,34 @@ impl Client {
         self.send(self.http().get(self.url("/api/v1/user/profile")).bearer_auth(access)).await
     }
 
+    pub async fn desktop_gateway_token(&self, access: &str) -> Result<DesktopGatewayToken> {
+        let response = self
+            .send_no_redirect_request(
+                self.no_redirect_http()
+                    .post(self.url("/api/v1/desktop/gateway-token"))
+                    .bearer_auth(access),
+            )
+            .await
+            .map_err(Error::from_reqwest)?;
+        if response.status().is_redirection() {
+            return Err(Error::Api(tr(
+                "中转站返回异常重定向，已中止网关令牌请求",
+                "The relay returned an unexpected redirect. Gateway token request aborted.",
+            ).into()));
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(Error::Api(tr(
+                "当前中转站不支持 Desktop Direct Gateway Token，请升级 Relay 后重试",
+                "This relay does not support Desktop Direct Gateway Tokens. Upgrade Relay and try again.",
+            ).into()));
+        }
+        match Self::read_response(response, false).await {
+            Err(Unauth401(_)) => Err(Error::Unauthorized),
+            Err(Other(e)) => Err(e),
+            Ok(token) => Ok(token),
+        }
+    }
+
     pub async fn groups(&self, access: &str) -> Result<Vec<Group>> {
         self.send(self.http().get(self.url("/api/v1/groups/available")).bearer_auth(access)).await
     }
@@ -1209,7 +1244,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn bind_local_listener() -> (TcpListener, u16) {
-        let listener = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         (listener, port)
     }
@@ -1595,6 +1630,72 @@ mod tests {
         let (origin, _) = test_relay::serve(vec![("404 Not Found", "404 page not found".into())]).await;
         let c = Client::new(&origin, &origin, "d").unwrap();
         assert!(matches!(c.agent_tokens_list("test-jwt").await, Err(Error::AgentTokensUnsupported)));
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_token_uses_authenticated_endpoint_and_parses_envelope() {
+        let (origin, seen) = test_relay::serve(vec![test_relay::ok(json!({
+            "token": "cb_dt_test.A-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "expires_in": 7200
+        }))])
+        .await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        let token = c.desktop_gateway_token("access-jwt").await.unwrap();
+        assert_eq!(token.token, "cb_dt_test.A-1");
+        assert_eq!(token.expires_in, 7200);
+        let request = seen.await.unwrap().pop().unwrap();
+        assert!(request.starts_with("POST /api/v1/desktop/gateway-token HTTP/1.1"));
+        assert!(request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer access-jwt")));
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_token_reports_upgrade_message_on_404() {
+        let (origin, seen) = test_relay::serve(vec![("404 Not Found", "not found".into())]).await;
+        let c = Client::new(&origin, &origin, "d").unwrap();
+        let error = c
+            .desktop_gateway_token("access-jwt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Desktop Direct Gateway Token"));
+        assert!(error.contains("升级") || error.contains("Upgrade"));
+        assert_eq!(seen.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_token_does_not_follow_redirect_to_keys() {
+        use tokio::time::timeout;
+
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let client = Client::new(&origin, &origin, "d").unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut seen = vec![test_relay::read_request(&mut socket).await];
+                let redirect = format!(
+                    "HTTP/1.1 {status}\r\nLocation: /api/v1/keys\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(redirect.as_bytes()).await.unwrap();
+                drop(socket);
+                if let Ok(connection) = timeout(Duration::from_millis(300), listener.accept()).await {
+                    let (mut replay, _) = connection.unwrap();
+                    seen.push(test_relay::read_request(&mut replay).await);
+                    replay.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                }
+                seen
+            });
+            let result = timeout(Duration::from_secs(5), client.desktop_gateway_token("test-jwt")).await.unwrap();
+            let seen = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert_eq!(seen.iter().filter(|r| r.contains(" /api/v1/keys ")).count(), 0);
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].starts_with("POST /api/v1/desktop/gateway-token "));
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("重定向") || message.contains("redirect"));
+        }
     }
 
     // Must match desktopDeviceID in the relay's internal/service/session_binding.go.

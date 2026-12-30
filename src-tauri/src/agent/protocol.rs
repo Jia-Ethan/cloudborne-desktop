@@ -124,7 +124,7 @@ fn stream_failure(v: &Value, api_key: &str) -> Error {
         .or_else(|| v["response"]["incomplete_details"]["reason"].as_str())
         .or_else(|| v["error"]["message"].as_str())
         .or_else(|| v["incomplete_details"]["reason"].as_str())
-        .map(scrub)
+        .map(|text| scrub_with_key(text, api_key))
         .filter(|s| !s.is_empty());
     if detail.is_none() {
         let stop = v["choices"][0]["finish_reason"]
@@ -138,12 +138,7 @@ fn stream_failure(v: &Value, api_key: &str) -> Error {
         }
     }
     match detail {
-        Some(mut text) => {
-            if !api_key.is_empty() {
-                text = text.replace(api_key, "[redacted]");
-            }
-            Error::Api(format!("Relay stream error: {text}"))
-        }
+        Some(text) => Error::Api(format!("Relay stream error: {text}")),
         None => invalid(),
     }
 }
@@ -167,34 +162,142 @@ fn adaptive_claude(model: &str) -> bool {
 // Redact before shortening or serializing so escaped whitespace or a
 // length cutoff cannot leave a token fragment in a transcript or failure.
 pub(super) fn scrub(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if rest.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("bearer")) {
-            let tail = &rest[6..];
-            let token = tail.trim_start();
-            if token.len() < tail.len() && !token.is_empty() {
-                out.push_str("[redacted]");
-                rest = &token[token.find(char::is_whitespace).unwrap_or(token.len())..];
-                continue;
-            }
-        }
-        let start = text.len() - rest.len();
-        if let Some(key) = rest.strip_prefix("sk-").filter(|_| {
-            start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric()
-        }) {
-            let len = key.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
-            if len > 0 {
-                out.push_str("[redacted]");
-                rest = &key[len..];
-                continue;
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
+    scrub_with_key(text, "")
+}
+
+pub(super) fn scrub_with_key(text: &str, api_key: &str) -> String {
+    let mut stream = StreamScrubber::default();
+    let mut out = stream.push(text, api_key);
+    out.push_str(&stream.finish());
     out
+}
+
+pub(super) fn scrub_preview_with_key(text: &str, api_key: &str) -> String {
+    let mut stream = StreamScrubber::default();
+    let mut out = stream.push(text, api_key);
+    out.push_str(&stream.finish_preview(api_key));
+    out
+}
+
+#[derive(Default)]
+enum Redacting {
+    #[default]
+    None,
+    Key,
+    Bearer,
+}
+
+/// Keep only an undecided prefix across chunks. Once a key is recognized,
+/// emit one marker and discard its remaining bytes, even on a later read.
+#[derive(Default)]
+pub(super) struct StreamScrubber {
+    pending: String,
+    inside_identifier: bool,
+    active: Redacting,
+}
+
+impl StreamScrubber {
+    const PREFIXES: [&str; 2] = ["cb_dt_", "sk-"];
+
+    pub fn push(&mut self, input: &str, api_key: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match self.active {
+                Redacting::Key if token_char(ch) => continue,
+                Redacting::Bearer if bearer_token_char(ch) => continue,
+                _ => self.active = Redacting::None,
+            }
+            self.pending.push(ch);
+            self.drain(&mut out, api_key, false);
+        }
+        out
+    }
+
+    fn bearer_prefix(rest: &str) -> Option<&str> {
+        let after = rest
+            .get(..6)
+            .filter(|s| s.eq_ignore_ascii_case("bearer"))
+            .map(|_| &rest[6..])?;
+        after.starts_with(char::is_whitespace).then(|| after.trim_start())
+    }
+
+    fn drain(&mut self, out: &mut String, api_key: &str, finishing: bool) {
+        while !self.pending.is_empty() {
+            let rest = self.pending.as_str();
+            let bearer_after = Self::bearer_prefix(rest);
+            let bearer_match = bearer_after.is_some_and(|tail| tail.starts_with(bearer_token_char));
+            let bearer_waiting = bearer_after == Some("");
+            let key = !self.inside_identifier && Self::PREFIXES.iter().any(|prefix| {
+                rest.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(token_char))
+            });
+            if key || bearer_match || (!api_key.is_empty() && rest == api_key) {
+                out.push_str("[redacted]");
+                self.active = if bearer_match {
+                    Redacting::Bearer
+                } else if key {
+                    Redacting::Key
+                } else {
+                    Redacting::None
+                };
+                self.pending.clear();
+                self.inside_identifier = false;
+                return;
+            }
+            if !finishing && (bearer_waiting
+                || (!api_key.is_empty() && api_key.starts_with(rest))
+                || "bearer".get(..rest.len()).is_some_and(|s| s.eq_ignore_ascii_case(rest))
+                || (!self.inside_identifier && Self::PREFIXES.iter().any(|p| p.starts_with(rest))))
+            {
+                return;
+            }
+
+            // Retry every suffix, including a repeated first letter at a
+            // boundary ("ccb_dt_…" or "ssk-…"). Keep "task-list" intact.
+            let first = self.pending.remove(0);
+            let overlap = !self.inside_identifier && matches!(first, 'c' | 's')
+                && self.pending.starts_with(first);
+            self.inside_identifier = first.is_ascii_alphanumeric() && !overlap;
+            out.push(first);
+        }
+    }
+
+    pub fn finish(&mut self) -> String {
+        let mut tail = String::new();
+        self.drain(&mut tail, "", true);
+        *self = Self::default();
+        tail
+    }
+
+    /// Flush only a non-secret trailing prefix (such as a partial "bearer" word)
+    /// while holding back any undecided prefix of the active key, `cb_dt_`, `sk-`,
+    /// or `Bearer <ws>`.
+    pub fn finish_preview(&mut self, api_key: &str) -> String {
+        let mut tail = String::new();
+        while !self.pending.is_empty() {
+            let rest = self.pending.as_str();
+            let may_be_secret = Self::bearer_prefix(rest).is_some()
+                || (!api_key.is_empty() && api_key.starts_with(rest))
+                || (!self.inside_identifier && Self::PREFIXES.iter().any(|p| p.starts_with(rest)));
+            if may_be_secret {
+                break;
+            }
+            let first = self.pending.remove(0);
+            let overlap = !self.inside_identifier && matches!(first, 'c' | 's')
+                && self.pending.starts_with(first);
+            self.inside_identifier = first.is_ascii_alphanumeric() && !overlap;
+            tail.push(first);
+        }
+        *self = Self::default();
+        tail
+    }
+}
+
+fn token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+}
+
+fn bearer_token_char(ch: char) -> bool {
+    token_char(ch) || matches!(ch, '~' | '+' | '/' | '=')
 }
 
 fn previous_reply(turn: &store::Turn) -> String {
@@ -299,10 +402,7 @@ fn relay_detail(body: &str, api_key: &str) -> String {
         Err(_) if body.starts_with(['{', '[', '<']) => "",
         Err(_) => body,
     };
-    let mut detail = scrub(message);
-    if !api_key.is_empty() {
-        detail = detail.replace(api_key, "[redacted]");
-    }
+    let detail = scrub_with_key(message, api_key);
     detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(512).collect()
 }
 
@@ -327,6 +427,7 @@ async fn relay_error(mut response: reqwest::Response, api_key: &str) -> Error {
 // enters the transcript, even when the channel is disconnected.
 pub(super) struct Activity<'a> {
     ch: &'a Channel<Event>,
+    api_key: String,
     chars: usize,
     sent: usize,
     phase: &'static str,
@@ -336,7 +437,12 @@ pub(super) struct Activity<'a> {
 
 impl<'a> Activity<'a> {
     pub fn new(ch: &'a Channel<Event>) -> Self {
-        Self { ch, chars: 0, sent: 0, phase: "", tool: None, target: None }
+        Self { ch, api_key: String::new(), chars: 0, sent: 0, phase: "", tool: None, target: None }
+    }
+
+    pub fn set_key(&mut self, key: &str) {
+        self.api_key.clear();
+        self.api_key.push_str(key);
     }
 
     fn update(&mut self, phase: &'static str, tool: Option<&str>, target: Option<&str>) {
@@ -359,6 +465,10 @@ impl<'a> Activity<'a> {
     }
 
     pub fn tool(&mut self, name: &str, target: Option<&str>) {
+        self.tool_preview(name, target, true);
+    }
+
+    pub fn tool_preview(&mut self, name: &str, target: Option<&str>, complete: bool) {
         let phase = match name {
             "edit_file" | "write_file" | "delete_file" | "move_file" => "editing",
             "exec" | "run_command" | "exec_command" => "command",
@@ -366,8 +476,16 @@ impl<'a> Activity<'a> {
             "todo_write" => "thinking",
             _ => "exploring",
         };
-        let target = target.map(|v| scrub(v).chars().take(160).collect::<String>());
-        self.update(phase, Some(name), target.as_deref());
+        let target = target.map(|v| {
+            let clean = if complete {
+                scrub_with_key(v, &self.api_key)
+            } else {
+                scrub_preview_with_key(v, &self.api_key)
+            };
+            clean.chars().take(160).collect::<String>()
+        });
+        let name = scrub_with_key(name, &self.api_key);
+        self.update(phase, Some(&name), target.as_deref());
     }
 }
 
@@ -382,6 +500,7 @@ pub(super) struct Preview {
     key: bool,
     capture: bool,
     target: Option<String>,
+    closed: bool,
 }
 
 impl Preview {
@@ -406,7 +525,7 @@ impl Preview {
                             _ => field == "path",
                         };
                     } else if self.depth == 1 && self.capture {
-                        self.value(&args[start..i]);
+                        self.value(&args[start..i], true);
                         self.capture = false;
                     }
                 }
@@ -425,16 +544,18 @@ impl Preview {
             }
         }
         if let Some(start) = self.start.filter(|_| self.depth == 1 && !self.key && self.capture) {
-            self.value(&args[start..]);
+            self.value(&args[start..], false);
         }
     }
 
-    fn value(&mut self, raw: &str) {
+    fn value(&mut self, raw: &str, closed: bool) {
+        let truncated = raw.len() > 1024;
         let raw = &raw[..raw.floor_char_boundary(1024)];
         if !raw.is_empty() {
             // A split escape sequence will decode once the next chunk arrives.
             if let Ok(value) = serde_json::from_str::<String>(&format!("\"{raw}\"")) {
                 self.target = Some(value);
+                self.closed = closed && !truncated;
             }
         }
     }
@@ -477,7 +598,8 @@ impl Call {
         activity.chars += delta.chars().count();
         if !self.name.is_empty() {
             self.preview.scan(&self.args, &self.name);
-            activity.tool(&self.name, self.preview.target.as_deref());
+            // Hold back undecided credential prefixes until the string closes.
+            activity.tool_preview(&self.name, self.preview.target.as_deref(), self.preview.closed);
         }
     }
 }
@@ -676,6 +798,7 @@ impl Wire {
         activity: &mut Activity<'_>,
         mut emit: impl FnMut(&'static str, &str),
     ) -> Result<Reply> {
+        activity.set_key(&prep.api_key);
         let mut attempts = 0;
         loop {
             let mut visible = false;
@@ -1749,7 +1872,7 @@ mod tests {
         mark_answered(&mut question, &BTreeMap::from([
             ("style".into(), vec!["simple".into(), "sk-test_12-34".into()]),
             ("secret".into(), vec!["hidden answer".into()]),
-        ]));
+        ]), "");
         question["rawAnswers"] = json!({"secret":"unmasked"});
         let session: store::Session = serde_json::from_value(json!({
             "id":"session","title":"test","updated_at":1,
@@ -1833,6 +1956,118 @@ mod tests {
     }
 
     #[test]
+    fn scrub_redacts_desktop_gateway_tokens_with_safe_boundaries() {
+        let text = "cb_dt_abc.DEF-91 xcb_dt_keep cb_dt_123/stop 字cb_dt_xyz";
+        let redacted = scrub(text);
+        assert_eq!(
+            redacted,
+            "[redacted] xcb_dt_keep [redacted]/stop 字[redacted]"
+        );
+    }
+
+    #[test]
+    fn streaming_scrubber_retries_suffixes_and_flushes_safe_tails_at_every_split() {
+        for (text, expected) in [
+            ("abc", "abc"),
+            ("success", "success"),
+            ("sk- cb_dt_ c", "sk- cb_dt_ c"),
+            ("ccb_dt_TEST_ONLY", "c[redacted]"),
+            ("ssk-123456", "s[redacted]"),
+            ("字cb_dt_TEST.123-a_B/abc", "字[redacted]/abc"),
+            ("bbEaRer \t token+/== end", "b[redacted] end"),
+            ("xxopaque-value success", "xx[redacted] success"),
+            ("xopaque-opaque-value", "xopaque-[redacted]"),
+            ("desk-app 7sk-test xcb_dt_keep", "desk-app 7sk-test xcb_dt_keep"),
+        ] {
+            for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let mut stream = StreamScrubber::default();
+                let mut output = stream.push(&text[..split], "opaque-value");
+                output.push_str(&stream.push(&text[split..], "opaque-value"));
+                output.push_str(&stream.finish());
+                assert_eq!(output, expected, "split at {split} in {text}");
+                assert_eq!(stream.finish(), "");
+            }
+        }
+        let mut stream = StreamScrubber::default();
+        let mut output = String::new();
+        for ch in "cb_dt_TEST.123-a_B".chars() {
+            output.push_str(&stream.push(&ch.to_string(), ""));
+            assert!(output.is_empty() || output == "[redacted]");
+        }
+        assert_eq!(output + &stream.finish(), "[redacted]");
+    }
+
+    #[test]
+    fn streaming_tool_previews_never_leak_partial_gateway_tokens() {
+        let key = "cb_dt_TEST_ONLY";
+        for wire in [Wire::Chat, Wire::Responses, Wire::Messages] {
+            let (ch, mut events) = activities();
+            let mut activity = Activity::new(&ch);
+            activity.set_key(key);
+            let mut reply = Reply::default();
+            let start = match wire {
+                Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"exec"}}]}}]}),
+                Wire::Responses => json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"exec"}}),
+                Wire::Messages => json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"exec","id":"a","input":{}}}),
+            };
+            reply.accept(wire, &start, key, &mut activity, &mut |_, _| {}).unwrap();
+            let full = format!(r#"{{"command":"echo x{key} cb_dt_OTHER Bearer secret~tok;pwd"}}"#);
+            for ch_in in full.chars() {
+                let part = ch_in.to_string();
+                let delta = match wire {
+                    Wire::Chat => json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":part}}]}}]}),
+                    Wire::Responses => json!({"type":"response.function_call_arguments.delta","delta":part}),
+                    Wire::Messages => json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":part}}),
+                };
+                reply.accept(wire, &delta, key, &mut activity, &mut |_, _| {}).unwrap();
+            }
+            let mut targets = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let raw = event.to_string();
+                for forbidden in ["cb_dt", "TEST_ON", "OTHER", "secret", "~tok"] {
+                    assert!(!raw.contains(forbidden), "leaked {forbidden} in {raw}");
+                }
+                if let Some(target) = event["target"].as_str() {
+                    targets.push(target.to_owned());
+                }
+            }
+            assert_eq!(targets.last().map(String::as_str), Some("echo x[redacted] [redacted] [redacted];pwd"));
+        }
+    }
+
+    #[test]
+    fn bearer_redaction_preserves_shell_syntax_and_quotes() {
+        assert_eq!(scrub("echo Bearer example;pwd"), "echo [redacted];pwd");
+        assert_eq!(scrub("echo Bearer ~FAKE123"), "echo [redacted]");
+        assert_eq!(scrub("echo Bearer abc~FAKE123;pwd"), "echo [redacted];pwd");
+        assert_eq!(scrub("echo Bearer example&&rm -rf /"), "echo [redacted]&&rm -rf /");
+        assert_eq!(scrub("echo Bearer example|sh"), "echo [redacted]|sh");
+        assert_eq!(scrub(r#"echo "Authorization: Bearer tok.1~+/==" && pwd"#),
+            r#"echo "Authorization: [redacted]" && pwd"#);
+        assert_eq!(scrub("echo Bearer ;pwd"), "echo Bearer ;pwd");
+        assert_eq!(scrub("echo Bearer ;cb_dt_SECRET"), "echo Bearer ;[redacted]");
+        for text in ["Bearer ~FAKE123", "Bearer abc~FAKE123;pwd"] {
+            let expected = if text.ends_with(";pwd") { "[redacted];pwd" } else { "[redacted]" };
+            for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let mut stream = StreamScrubber::default();
+                let mut out = stream.push(&text[..split], "");
+                out.push_str(&stream.push(&text[split..], ""));
+                out.push_str(&stream.finish());
+                assert_eq!(out, expected, "split {split} in {text}");
+            }
+            assert_eq!(scrub_preview_with_key(text, ""), expected);
+        }
+    }
+
+    #[test]
+    fn gateway_secrets_are_scrubbed_in_stream_and_relay_errors() {
+        let value = json!({"error":{"message":"failed cb_dt_other.123 xcb_dt_literal!"}});
+        let message = stream_failure(&value, "cb_dt_literal").to_string();
+        assert!(message.ends_with("failed [redacted] x[redacted]!"));
+        assert_eq!(relay_detail(&value.to_string(), "cb_dt_literal"), "failed [redacted] x[redacted]!");
+    }
+
+    #[test]
     fn relay_details_are_decoded_before_redaction_and_truncation() {
         let message = json!({"error":{"message":"请求失败 sk-a_AB-23, Bearer\n\t abc.1+/== end"},
             "request":{"answers":{"q":["hidden answer"]}}});
@@ -1857,7 +2092,7 @@ mod tests {
         ]).await;
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         for (wire, status, reason) in [
             (Wire::Chat, "429", "quota exceeded"),
@@ -1987,7 +2222,7 @@ mod tests {
         });
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2014,7 +2249,7 @@ mod tests {
         ]).await;
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2130,7 +2365,7 @@ mod tests {
             let wire = Wire::for_vendor(vendor);
             let prep = Prepared {
                 owner: store::Owner { account_id: 1, origin: origin.clone() },
-                api_key: "dummy".into(), agent_pat: None, vendor: vendor.into(),
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
                 network: Default::default(), http: reqwest::Client::new(),
             };
             let opts: SendOptions = serde_json::from_value(json!({

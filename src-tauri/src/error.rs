@@ -94,15 +94,15 @@ fn redact_network_text(input: &str) -> String {
                 .chars()
                 .next_back()
                 .is_some_and(|ch| !ch.is_ascii_alphanumeric());
-        if boundary && rest.get(..3).is_some_and(|value| value.eq_ignore_ascii_case("sk-")) {
-            let end = rest[3..]
-                .char_indices()
-                .find(|(_, ch)| !ch.is_ascii_alphanumeric() && *ch != '_' && *ch != '-')
-                .map(|(offset, _)| index + 3 + offset)
-                .unwrap_or(input.len());
-            if end > index + 3 {
+        if let Some(prefix) = ["sk-", "cb_dt_"].into_iter().find(|prefix| {
+            boundary && rest.get(..prefix.len()).is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+        }) {
+            let len = rest[prefix.len()..].bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            if len > 0 {
                 out.push_str("[redacted]");
-                index = end;
+                index += prefix.len() + len;
                 continue;
             }
         }
@@ -156,6 +156,7 @@ mod tests {
         let redacted = redact_network_text("https://user:pass@example.test/path sk-live-secret");
         assert!(!redacted.contains("user:pass@"));
         assert!(!redacted.contains("sk-live-secret"));
+        assert_eq!(redact_network_text("gateway cb_dt_test.A-1"), "gateway [redacted]");
         assert!(redacted.contains("[redacted]"));
         assert_eq!(redact_network_text("task-list.tsx desk-app mask-image"), "task-list.tsx desk-app mask-image");
         assert_eq!(redact_network_text("(https://u:p@ss@proxy.test)"), "(https://[redacted]@proxy.test)");

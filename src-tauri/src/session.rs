@@ -9,8 +9,10 @@
 //!   wrote. Users saw that prompt after every update.
 //! - Windows and Linux: the OS credential store, which never prompts.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -188,11 +190,90 @@ pub struct StationSession {
     pub station: StationInfo,
     pub client: Client,
     store: Box<dyn Store>,
-    accounts: Mutex<Accounts>,
+    accounts: Mutex<AccountState>,
     /// Serializes PAT provisioning with sign-in, sign-out and account removal.
     assistant_pat: Mutex<()>,
     /// Pending 2FA login between the two login steps.
     pub pending_2fa: Mutex<Option<Pending2fa>>,
+}
+
+// Only the account index can be serialized. All gateway state shares its
+// lock, so checking a login and publishing a token are a single operation.
+#[derive(Default)]
+struct AccountState {
+    saved: Accounts,
+    gateway: HashMap<i64, GatewayEntry>,
+}
+
+#[derive(Default)]
+struct GatewayEntry {
+    epoch: u64,
+    signing_out: Weak<()>,
+    cached: Option<CachedDesktopGatewayToken>,
+}
+
+impl AccountState {
+    fn invalidate(&mut self, uid: i64) -> &mut GatewayEntry {
+        let entry = self.gateway.entry(uid).or_default();
+        entry.epoch += 1;
+        entry.cached = None;
+        entry
+    }
+
+    // The caller holds assistant_pat through revocation. Dropping its only
+    // strong reference also lifts the barrier on error or future cancellation.
+    fn begin_sign_out(&mut self, uid: i64) -> Arc<()> {
+        let guard = Arc::new(());
+        self.invalidate(uid).signing_out = Arc::downgrade(&guard);
+        guard
+    }
+
+    fn signed_in_gateway(&mut self, uid: i64) -> Result<&mut GatewayEntry> {
+        self.saved.tokens(uid).ok_or(Error::Unauthorized)?;
+        let entry = self.gateway.entry(uid).or_default();
+        if entry.signing_out.strong_count() != 0 {
+            return Err(Error::Unauthorized);
+        }
+        Ok(entry)
+    }
+}
+
+struct CachedDesktopGatewayToken {
+    token: String,
+    expires_at: Instant,
+}
+
+impl CachedDesktopGatewayToken {
+    fn validate(minted: crate::api::DesktopGatewayToken, min_remaining: Duration) -> Result<Self> {
+        let invalid = || Error::Api(crate::lang::tr(
+            "中转站返回了无效的桌面网关令牌或过期时间",
+            "The relay returned an invalid desktop gateway token or expiry.",
+        ).into());
+        let payload = minted.token.strip_prefix("cb_dt_").ok_or_else(invalid)?;
+        if payload.is_empty() || minted.token.len() > 128 || minted.expires_in <= 0
+            || !payload.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(invalid());
+        }
+        let now = Instant::now();
+        // Instant's range differs by platform. Reject overflow in Unix seconds too.
+        let utc_now = chrono::Utc::now();
+        utc_now.timestamp().checked_add(minted.expires_in).ok_or_else(invalid)?;
+        let ttl = Duration::from_secs(minted.expires_in as u64);
+        let mut expires_at = now.checked_add(ttl).ok_or_else(invalid)?;
+        if !minted.expires_at.is_empty() {
+            let absolute = chrono::DateTime::parse_from_rfc3339(&minted.expires_at).map_err(|_| invalid())?;
+            let remaining = absolute.signed_duration_since(utc_now).to_std().unwrap_or_default();
+            expires_at = expires_at.min(now.checked_add(remaining).ok_or_else(invalid)?);
+        }
+        if expires_at <= now || expires_at.saturating_duration_since(now) < min_remaining {
+            return Err(Error::Api(crate::lang::tr(
+                "中转站返回的桌面网关令牌已过期或剩余有效期不足",
+                "The relay returned an expired desktop gateway token or its lifetime is too short.",
+            ).into()));
+        }
+        Ok(Self { token: minted.token, expires_at })
+    }
 }
 
 impl Session {
@@ -285,7 +366,7 @@ impl StationSession {
         Ok(Self {
             client: Client::configured(&station.origin, admin, device, NetworkConfig::load(base.as_ref()))?,
             station,
-            accounts: Mutex::new(Accounts::load(store.as_ref())),
+            accounts: Mutex::new(AccountState { saved: Accounts::load(store.as_ref()), ..Default::default() }),
             assistant_pat: Mutex::new(()),
             store,
             pending_2fa: Mutex::new(None),
@@ -299,7 +380,7 @@ impl StationSession {
 
     /// The active account's id, when it is signed in.
     pub async fn active(&self) -> Option<i64> {
-        self.accounts.lock().await.active_signed_in()
+        self.accounts.lock().await.saved.active_signed_in()
     }
 
     pub async fn active_identified(&self) -> Result<i64> {
@@ -319,8 +400,63 @@ impl StationSession {
         self.active().await.is_some()
     }
 
+    async fn gateway_is_current(&self, uid: i64, epoch: u64) -> bool {
+        self.accounts.lock().await.signed_in_gateway(uid).is_ok_and(|entry| entry.epoch == epoch)
+    }
+
+    pub async fn desktop_gateway_token(
+        &self,
+        uid: i64,
+        min_remaining: Duration,
+        force_refresh: bool,
+    ) -> Result<String> {
+        let epoch = {
+            let mut state = self.accounts.lock().await;
+            let entry = state.signed_in_gateway(uid)?;
+            if !force_refresh {
+                if let Some(cached) = &entry.cached {
+                    let remaining = cached.expires_at.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() && remaining >= min_remaining {
+                        return Ok(cached.token.clone());
+                    }
+                }
+            }
+            entry.epoch
+        };
+
+        let minted = self.authed_as(uid, |access| async move {
+            // A local sign-out must not trigger authed_as's HTTP 401 retry.
+            if !self.gateway_is_current(uid, epoch).await {
+                return Ok(None);
+            }
+            let result = self.client.desktop_gateway_token(&access).await;
+            if matches!(result, Err(Error::Unauthorized)) && !self.gateway_is_current(uid, epoch).await {
+                return Ok(None);
+            }
+            result.map(Some)
+        }).await?.ok_or(Error::Unauthorized)?;
+        let cached = CachedDesktopGatewayToken::validate(minted, min_remaining)?;
+        let mut state = self.accounts.lock().await;
+        let entry = state.signed_in_gateway(uid)?;
+        if entry.epoch != epoch || cached.expires_at <= Instant::now() {
+            return Err(Error::Unauthorized);
+        }
+        let token = cached.token.clone();
+        entry.cached = Some(cached);
+        Ok(token)
+    }
+
+    pub async fn evict_desktop_gateway_token_if(&self, uid: i64, rejected: &str) {
+        let mut state = self.accounts.lock().await;
+        if let Some(entry) = state.gateway.get_mut(&uid) {
+            if entry.cached.as_ref().is_some_and(|cached| cached.token == rejected) {
+                entry.cached = None;
+            }
+        }
+    }
+
     pub async fn list(&self) -> Vec<AccountInfo> {
-        self.accounts.lock().await.list()
+        self.accounts.lock().await.saved.list()
     }
 
     /// A finished login: saves the account and makes it active. With
@@ -373,7 +509,7 @@ impl StationSession {
 
     fn save_signed_in_account(
         &self,
-        a: &mut Accounts,
+        state: &mut AccountState,
         user: &User,
         t: Tokens,
         password: PasswordUpdate<'_>,
@@ -388,9 +524,11 @@ impl StationSession {
             }
             PasswordUpdate::Keep => match accounts::load_password(self.store.as_ref(), user.id) {
                 Ok(password) => password.is_some(),
-                Err(_) => a.get(user.id).is_some_and(|account| account.has_password),
+                Err(_) => state.saved.get(user.id).is_some_and(|account| account.has_password),
             },
         };
+        state.invalidate(user.id);
+        let a = &mut state.saved;
         a.upsert(user.id, &user.email, &user.username, t);
         a.set_has_password(user.id, has);
         self.save_index(a);
@@ -405,7 +543,7 @@ impl StationSession {
 
     /// The remembered password and email of a saved account, if it has one.
     pub async fn saved_login(&self, user_id: i64) -> Option<(String, String)> {
-        let email = self.accounts.lock().await.get(user_id)?.email.clone();
+        let email = self.accounts.lock().await.saved.get(user_id)?.email.clone();
         let pw = accounts::load_password(self.store.as_ref(), user_id).ok()??;
         Some((email, pw))
     }
@@ -413,17 +551,20 @@ impl StationSession {
     /// The relay turned a remembered password down (it was changed); stop offering it.
     pub async fn forget_password(&self, user_id: i64) {
         let _ = accounts::delete_password(self.store.as_ref(), user_id);
-        self.accounts.lock().await.set_has_password(user_id, false);
+        self.accounts.lock().await.saved.set_has_password(user_id, false);
     }
 
     /// Fills in who account `id` is from its profile. A v0.8 session moves
     /// to its own entry here.
     async fn identify(&self, id: i64, user: &User) {
-        let mut a = self.accounts.lock().await;
-        if !a.identify(id, user.id, &user.email, &user.username) {
+        let mut state = self.accounts.lock().await;
+        if !state.saved.identify(id, user.id, &user.email, &user.username) {
             return;
         }
         if id != user.id {
+            state.invalidate(id);
+            state.invalidate(user.id);
+            let a = &state.saved;
             let Some(t) = a.tokens(user.id).cloned() else { return };
             if accounts::save_tokens(self.store.as_ref(), user.id, &t).is_err() {
                 // Keep the old entry; the move is tried again next launch.
@@ -435,7 +576,7 @@ impl StationSession {
                 let _ = accounts::delete_tokens(self.store.as_ref(), id);
             }
         } else {
-            self.save_index(&a);
+            self.save_index(&state.saved);
         }
     }
 
@@ -461,7 +602,7 @@ impl StationSession {
         let c = &self.client;
         let result = self.authed_as(id, |a| async move { c.password_change(&a, old, new, revoke).await }).await?;
         let store = self.store.as_ref();
-        let remembered = self.accounts.lock().await.get(id).is_some_and(|account| account.has_password);
+        let remembered = self.accounts.lock().await.saved.get(id).is_some_and(|account| account.has_password);
         if remembered {
             if accounts::save_password(store, id, new).is_err() {
                 self.forget_password(id).await;
@@ -488,23 +629,25 @@ impl StationSession {
     /// marked signed out and the previous account stays active.
     pub async fn switch(&self, user_id: i64) -> Result<SwitchOutcome> {
         let prev = {
-            let mut a = self.accounts.lock().await;
+            let mut state = self.accounts.lock().await;
+            let a = &mut state.saved;
             let acc = a.get(user_id).ok_or_else(|| Error::Other(crate::lang::tr("找不到这个账号", "Account not found").into()))?;
             if acc.tokens.is_none() {
                 return Ok(SwitchOutcome::SignedOut { email: acc.email.clone() });
             }
             let prev = a.active.replace(user_id);
-            self.save_index(&a);
+            self.save_index(a);
             prev
         };
         *self.pending_2fa.lock().await = None;
         match self.profile(user_id).await {
             Ok(user) => Ok(SwitchOutcome::Done { user }),
             Err(e) => {
-                let mut a = self.accounts.lock().await;
+                let mut state = self.accounts.lock().await;
+                let a = &mut state.saved;
                 if a.active == Some(user_id) {
                     a.active = prev;
-                    self.save_index(&a);
+                    self.save_index(a);
                 }
                 match e {
                     Error::Unauthorized => {
@@ -520,12 +663,16 @@ impl StationSession {
     /// account hands over to the next signed-in one; returns the new active id.
     pub async fn remove(&self, user_id: i64, on_remove: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
+        let signing_out = self.accounts.lock().await.begin_sign_out(user_id);
         self.clear_agent_pat(user_id).await?;
         let gone = {
-            let mut a = self.accounts.lock().await;
+            let mut state = self.accounts.lock().await;
+            state.invalidate(user_id);
+            drop(signing_out);
+            let a = &mut state.saved;
             let gone = a.remove(user_id);
             on_remove(user_id);
-            self.save_index(&a);
+            self.save_index(a);
             gone
         };
         if let Some(t) = gone.and_then(|g| g.tokens) {
@@ -533,7 +680,7 @@ impl StationSession {
         }
         accounts::delete_tokens(self.store.as_ref(), user_id)?;
         let _ = accounts::delete_password(self.store.as_ref(), user_id);
-        Ok(self.accounts.lock().await.active_signed_in())
+        Ok(self.accounts.lock().await.saved.active_signed_in())
     }
 
     /// Signs the active account out on the relay. It stays in the list (with
@@ -541,23 +688,30 @@ impl StationSession {
     /// next signed-in account takes over. Returns the new active id.
     pub async fn logout(&self, on_logout: impl FnOnce(i64)) -> Result<Option<i64>> {
         let _guard = self.assistant_pat.lock().await;
-        let Some(id) = self.accounts.lock().await.active else { return Ok(None) };
+        let (id, signing_out) = {
+            let mut state = self.accounts.lock().await;
+            let Some(id) = state.saved.active else { return Ok(None) };
+            (id, state.begin_sign_out(id))
+        };
         self.clear_agent_pat(id).await?;
         let tokens = {
-            let mut a = self.accounts.lock().await;
+            let mut state = self.accounts.lock().await;
+            state.invalidate(id);
+            drop(signing_out);
+            let a = &mut state.saved;
             let tokens = a.get(id).and_then(|x| x.tokens.clone());
             a.log_out(id);
             // Notify with the actual departing account before network cleanup
             // or a fallible token deletion can delay or interrupt sign-out.
             on_logout(id);
-            self.save_index(&a);
+            self.save_index(a);
             tokens
         };
         if let Some(t) = tokens {
             self.client.logout(t.refresh_token.as_deref()).await;
         }
         accounts::delete_tokens(self.store.as_ref(), id)?;
-        Ok(self.accounts.lock().await.active_signed_in())
+        Ok(self.accounts.lock().await.saved.active_signed_in())
     }
 
     pub async fn ensure_agent_pat(&self, user_id: i64) -> Result<Option<String>> {
@@ -659,7 +813,7 @@ impl StationSession {
     }
 
     async fn access(&self, id: i64) -> Result<String> {
-        self.accounts.lock().await.tokens(id).map(|t| t.access_token.clone()).ok_or(Error::Unauthorized)
+        self.accounts.lock().await.saved.tokens(id).map(|t| t.access_token.clone()).ok_or(Error::Unauthorized)
     }
 
     /// Exchanges account `id`'s refresh token for a new pair. `stale` is the
@@ -667,7 +821,7 @@ impl StationSession {
     /// replaced it, that one's result is used rather than rotating again.
     async fn refresh(&self, id: i64, stale: &str) -> Result<String> {
         let mut guard = self.accounts.lock().await;
-        let cur = guard.tokens(id).ok_or(Error::Unauthorized)?;
+        let cur = guard.saved.tokens(id).ok_or(Error::Unauthorized)?;
         if cur.access_token != stale {
             return Ok(cur.access_token.clone());
         }
@@ -681,7 +835,7 @@ impl StationSession {
                 // is kept in memory even if saving it fails.
                 let a = t.access_token.clone();
                 let saved = accounts::save_tokens(self.store.as_ref(), id, &t);
-                guard.set_tokens(id, t);
+                guard.saved.set_tokens(id, t);
                 saved.map(|()| a)
             }
             // A rejected refresh token ends this account's session; a network error does not.
@@ -691,13 +845,15 @@ impl StationSession {
                 if let Ok(Some(t)) = accounts::load_tokens(self.store.as_ref(), id) {
                     if t.refresh_token.as_deref() != Some(rt.as_str()) {
                         let a = t.access_token.clone();
-                        guard.set_tokens(id, t);
+                        guard.invalidate(id);
+                        guard.saved.set_tokens(id, t);
                         return Ok(a);
                     }
                 }
-                guard.sign_out(id);
+                guard.saved.sign_out(id);
+                guard.invalidate(id);
                 let _ = accounts::delete_tokens(self.store.as_ref(), id);
-                self.save_index(&guard);
+                self.save_index(&guard.saved);
                 Err(Error::Unauthorized)
             }
             Err(e) => Err(e),
@@ -745,7 +901,7 @@ pub(crate) mod tests {
             station: StationInfo { id: "custom", origin: origin.into(), can_switch: false },
             client: Client::new(origin, origin, "test-device").unwrap(),
             store: Box::new(FileStore::new(path.into())),
-            accounts: Mutex::new(Accounts::default()),
+            accounts: Mutex::new(AccountState::default()),
             assistant_pat: Mutex::new(()),
             pending_2fa: Mutex::new(None),
         }
@@ -779,6 +935,254 @@ pub(crate) mod tests {
         assert!(store.get("session.3").unwrap().is_some());
         let restarted = Session::start(store, None).unwrap();
         assert_eq!(restarted.current().await.access(accounts::UNKNOWN).await.unwrap(), "legacy");
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_tokens_are_cached_per_account_and_cleared_on_logout() {
+        let (origin, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_one","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+            ok(json!({"token":"cb_dt_two","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+            ok(json!({})),
+            ok(json!({"token":"cb_dt_one_again","expires_at":"2099-01-01T00:00:00Z","expires_in":3600})),
+        ]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = session(tmp.path(), &origin);
+        sign_in(&s, 1).await;
+        s.add(
+            &serde_json::from_value(json!({"id":2,"email":"two@example.com"})).unwrap(),
+            Tokens {
+                access_token: "access-2".into(),
+                refresh_token: Some("refresh-2".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.desktop_gateway_token(1, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one"
+        );
+        assert_eq!(
+            s.desktop_gateway_token(1, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one"
+        );
+        assert_eq!(
+            s.desktop_gateway_token(2, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_two"
+        );
+        s.logout(|_| {}).await.unwrap();
+        s.add(
+            &serde_json::from_value(json!({"id":2,"email":"two@example.com"})).unwrap(),
+            Tokens {
+                access_token: "access-2-again".into(),
+                refresh_token: Some("refresh-2-again".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.desktop_gateway_token(2, Duration::from_secs(1), false)
+                .await
+                .unwrap(),
+            "cb_dt_one_again"
+        );
+        let requests = seen.await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("POST /api/v1/desktop/gateway-token "))
+                .count(),
+            3
+        );
+        assert!(requests
+            .iter()
+            .all(|r| !r.starts_with("POST /api/v1/keys ")));
+    }
+
+    pub(crate) async fn accept_request(listener: &TcpListener, expected: &str) -> tokio::net::TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = crate::api::test_relay::read_request(&mut socket).await;
+        assert!(request.starts_with(expected), "expected {expected}");
+        socket
+    }
+
+    pub(crate) async fn respond(mut socket: tokio::net::TcpStream, (status, body): (&str, String)) {
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    pub(crate) fn gateway(token: &str) -> (&'static str, String) {
+        ok(json!({"token":token, "expires_at":"2099-01-01T00:00:00Z", "expires_in":7200}))
+    }
+
+    #[tokio::test]
+    async fn stale_in_flight_gateway_response_cannot_repopulate_after_logout_and_relogin() {
+        timeout(Duration::from_secs(10), async {
+            for remove in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let dir = tempfile::tempdir().unwrap();
+                let s = Arc::new(session(dir.path(), &origin));
+                sign_in(&s, 77).await;
+                let pat = ManagedAgentPat { id: 7, token: "test-pat".into(), origin };
+                accounts::save_agent_pat(s.store.as_ref(), 77, &pat).unwrap();
+
+                let station = s.clone();
+                let pending = tokio::spawn(async move {
+                    station.desktop_gateway_token(77, Duration::ZERO, true).await
+                });
+                let stale = accept_request(&listener, "POST /api/v1/desktop/gateway-token ").await;
+                let station = s.clone();
+                let departing = tokio::spawn(async move {
+                    if remove { station.remove(77, |_| {}).await } else { station.logout(|_| {}).await }
+                });
+                // The token socket stays open while we serve both cleanup requests.
+                let revoke = accept_request(&listener, "DELETE /api/v1/user/agent-tokens/7 ").await;
+                for force in [false, true] {
+                    assert!(matches!(s.desktop_gateway_token(77, Duration::ZERO, force).await, Err(Error::Unauthorized)));
+                }
+                respond(revoke, ok(json!({"id":7,"revoked":true}))).await;
+                respond(accept_request(&listener, "POST /api/v1/auth/logout ").await, ok(Value::Null)).await;
+                assert_eq!(departing.await.unwrap().unwrap(), None);
+                assert!(matches!(s.desktop_gateway_token(77, Duration::ZERO, false).await, Err(Error::Unauthorized)));
+                sign_in(&s, 77).await;
+                respond(stale, gateway("cb_dt_stale")).await;
+                assert!(matches!(pending.await.unwrap(), Err(Error::Unauthorized)));
+                assert!(s.accounts.lock().await.gateway[&77].cached.is_none());
+            }
+        }).await.expect("gateway mint or account cleanup stalled");
+    }
+
+    #[tokio::test]
+    async fn passive_sign_out_during_gateway_writeback_does_not_deadlock() {
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let s = Arc::new(session(dir.path(), &origin));
+            sign_in(&s, 77).await;
+            let station = s.clone();
+            let pending = tokio::spawn(async move {
+                station.desktop_gateway_token(77, Duration::ZERO, false).await
+            });
+            let stale = accept_request(&listener, "POST /api/v1/desktop/gateway-token ").await;
+            let station = s.clone();
+            let refreshing = tokio::spawn(async move { station.refresh(77, "dummy-jwt-77").await });
+            let refresh = accept_request(&listener, "POST /api/v1/auth/refresh ").await;
+            // refresh holds the account lock until it processes this 401.
+            assert!(s.accounts.try_lock().is_err());
+            respond(stale, gateway("cb_dt_stale")).await;
+            respond(refresh, ("401 Unauthorized", "{}".into())).await;
+            assert!(matches!(refreshing.await.unwrap(), Err(Error::Unauthorized)));
+            assert!(matches!(pending.await.unwrap(), Err(Error::Unauthorized)));
+            assert!(s.active().await.is_none());
+            assert!(s.accounts.lock().await.gateway[&77].cached.is_none());
+        }).await.expect("passive sign-out and token write-back deadlocked");
+    }
+
+    #[tokio::test]
+    async fn cancelled_revocation_releases_the_gateway_barrier() {
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let s = Arc::new(session(dir.path(), &origin));
+            sign_in(&s, 77).await;
+            let pat = ManagedAgentPat { id: 7, token: "test-pat".into(), origin };
+            accounts::save_agent_pat(s.store.as_ref(), 77, &pat).unwrap();
+            let station = s.clone();
+            let logout = tokio::spawn(async move { station.logout(|_| {}).await });
+            let _revoke = accept_request(&listener, "DELETE /api/v1/user/agent-tokens/7 ").await;
+            logout.abort();
+            assert!(logout.await.unwrap_err().is_cancelled());
+            assert!(s.accounts.lock().await.signed_in_gateway(77).is_ok());
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn gateway_accepts_exact_minimum_lifetime_and_maximum_token_length() {
+        let minted = crate::api::DesktopGatewayToken {
+            token: format!("cb_dt_{}.-_", "x".repeat(119)),
+            expires_at: String::new(),
+            expires_in: 300,
+        };
+        assert!(CachedDesktopGatewayToken::validate(minted, Duration::from_secs(300)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn gateway_cache_is_scoped_to_the_station_and_replaced_login() {
+        let (first, seen_first) = serve(vec![gateway("cb_dt_original"), gateway("cb_dt_relogin")]).await;
+        let (second, seen_second) = serve(vec![gateway("cb_dt_elsewhere")]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let one = session(&dir.path().join("first"), &first);
+        let two = session(&dir.path().join("second"), &second);
+        sign_in(&one, 7).await;
+        sign_in(&two, 7).await;
+        assert_eq!(one.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_original");
+        assert_eq!(two.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_elsewhere");
+        sign_in(&one, 7).await;
+        assert_eq!(one.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_relogin");
+        assert_eq!(two.desktop_gateway_token(7, Duration::ZERO, false).await.unwrap(), "cb_dt_elsewhere");
+        assert_eq!(seen_first.await.unwrap().len(), 2);
+        assert_eq!(seen_second.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_short_lived_gateway_tokens_are_never_cached() {
+        let future = "2099-01-01T00:00:00Z";
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        let long = format!("cb_dt_{}", "x".repeat(123));
+        let cases = [
+            ("", future, 7200), ("wrong", future, 7200), ("cb_dt_", future, 7200),
+            ("cb_dt_bad value", future, 7200), ("cb_dt_a\nb", future, 7200),
+            ("cb_dt_bad+", future, 7200), (long.as_str(), future, 7200),
+            ("cb_dt_a", "2099", 7200), ("cb_dt_a", "2000-01-01T00:00:00Z", 7200),
+            ("cb_dt_a", future, 0), ("cb_dt_a", future, -1),
+            ("cb_dt_a", future, 299), ("cb_dt_a", soon.as_str(), 7200),
+            ("cb_dt_a", "", i64::MAX),
+        ];
+        let (origin, seen) = serve(cases.iter().map(|(token, at, ttl)| {
+            ok(json!({"token":token, "expires_at":at, "expires_in":ttl}))
+        }).collect()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 1).await;
+        for _ in cases {
+            assert!(matches!(s.desktop_gateway_token(1, Duration::from_secs(300), false).await, Err(Error::Api(_))));
+            assert!(s.accounts.lock().await.gateway[&1].cached.is_none());
+        }
+        assert_eq!(seen.await.unwrap().len(), cases.len());
+    }
+
+    #[tokio::test]
+    async fn gateway_cache_respects_both_expiries_and_late_rejections() {
+        let soon = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        let (origin, seen) = serve(vec![
+            ok(json!({"token":"cb_dt_short", "expires_at":soon, "expires_in":7200})),
+            ok(json!({"token":"cb_dt_new.A-1", "expires_at":"", "expires_in":7200})),
+            gateway("cb_dt_expiry"),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = session(dir.path(), &origin);
+        sign_in(&s, 3).await;
+        let short = s.desktop_gateway_token(3, Duration::from_secs(300), false).await.unwrap();
+        let fresh = s.desktop_gateway_token(3, Duration::from_secs(1800), false).await.unwrap();
+        assert_eq!(fresh, "cb_dt_new.A-1");
+        s.evict_desktop_gateway_token_if(3, &short).await;
+        assert_eq!(s.desktop_gateway_token(3, Duration::ZERO, false).await.unwrap(), fresh);
+        s.accounts.lock().await.gateway.get_mut(&3).unwrap().cached.as_mut().unwrap().expires_at = Instant::now();
+        assert_eq!(s.desktop_gateway_token(3, Duration::ZERO, false).await.unwrap(), "cb_dt_expiry");
+        assert_eq!(seen.await.unwrap().len(), 3);
     }
 
     #[tokio::test]
