@@ -903,16 +903,14 @@ impl Wire {
                 let mut message_blocks: Vec<(u64, Value)> = reply.redacted_thinking.iter()
                     .map(|(index, data)| (*index, json!({"type":"redacted_thinking","data":data})))
                     .chain(reply.thinking_blocks.iter().filter_map(|(index, (thinking, signature))| {
-                        (!signature.is_empty()).then(|| (*index, json!({"type":"thinking","thinking":thinking,"signature":signature})))
+                        if thinking.is_empty() { return None; }
+                        let mut block = json!({"type":"thinking","thinking":thinking});
+                        if !signature.is_empty() { block["signature"] = signature.clone().into(); }
+                        Some((*index, block))
                     }))
                     .collect();
                 message_blocks.sort_by_key(|(index, _)| *index);
                 for (_, block) in message_blocks { blocks.push(block); }
-                for (thinking, signature) in reply.thinking_blocks.values() {
-                    if signature.is_empty() && !thinking.is_empty() {
-                        blocks.push(json!({"type":"thinking","thinking":thinking}));
-                    }
-                }
                 if !reply.text.is_empty() {
                     blocks.push(json!({"type":"text","text":reply.text}));
                 }
