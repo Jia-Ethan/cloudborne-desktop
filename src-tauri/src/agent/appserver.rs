@@ -304,9 +304,28 @@ impl DeltaStreams {
         emit_with_key(session, ch, item, api_key);
     }
 
-    fn finish_item(&mut self, session: &mut store::Session, ch: &Channel<Event>, id: &str) {
-        if let Some((kind, mut stream)) = self.items.remove(id) {
-            Self::deliver(session, ch, id, kind, stream.finish());
+    fn complete(
+        &mut self, session: &mut store::Session, ch: &Channel<Event>,
+        item: &Value, ms: Option<i64>, api_key: &str,
+    ) {
+        let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), api_key);
+        let mut completed = convert(item, true, ms);
+        if let Some((kind, mut stream)) = self.items.remove(&id) {
+            Self::deliver(session, ch, &id, kind, stream.finish());
+            // Some completion messages contain only metadata. Do not overwrite
+            // a streamed transcript with the converter's empty default.
+            if let Some(snapshot) = &mut completed {
+                let field = Self::field(kind);
+                if snapshot[field] == "" {
+                    let items = &session.turns.last().expect("turn").items;
+                    if let Some(previous) = items.iter().find(|x| x["id"] == id && x["type"] == kind) {
+                        snapshot[field] = previous[field].clone();
+                    }
+                }
+            }
+        }
+        if let Some(snapshot) = completed {
+            emit_with_key(session, ch, snapshot, api_key);
         }
     }
 
@@ -549,11 +568,7 @@ async fn follow(
                 let start = item.get("id").and_then(Value::as_str).and_then(|id| began.get(id).copied());
                 let start = if item["type"] == "reasoning" { Some(start.map_or(mark, |s| s.min(mark))) } else { start };
                 let ms = start.zip(done).map(|(a, b)| (b - a).max(0));
-                let id = protocol::scrub_with_key(item["id"].as_str().unwrap_or(""), &prep.api_key);
-                streams.finish_item(session, ch, &id);
-                if let Some(v) = convert(item, true, ms) {
-                    emit_with_key(session, ch, v, &prep.api_key);
-                }
+                streams.complete(session, ch, item, ms, &prep.api_key);
                 if let Some(done) = done {
                     mark = done;
                 }
@@ -645,7 +660,7 @@ mod tests {
         for ch_in in "cb_dt_HIDDEN.1 final c".chars() {
             streams.append(&mut session, &ch, "why", "reasoning", &ch_in.to_string(), key);
         }
-        streams.finish_item(&mut session, &ch, "msg");
+        streams.complete(&mut session, &ch, &json!({"id":"msg", "type":"agentMessage"}), None, key);
         streams.finish(&mut session, &ch);
         let mut deltas = BTreeMap::<String, String>::new();
         while let Ok(event) = events.try_recv() {
@@ -653,6 +668,9 @@ mod tests {
             if event["type"] == "delta" {
                 let id = event["id"].as_str().unwrap().to_owned();
                 deltas.entry(id).or_default().push_str(event["text"].as_str().unwrap());
+            } else if event["item"]["id"] == "msg" {
+                assert_eq!(event["item"]["status"], "completed");
+                assert_eq!(event["item"]["text"], "c[redacted] s[redacted] x[redacted] success");
             } else {
                 assert_eq!(event["item"]["command"], "echo [redacted] x[redacted]");
                 assert_eq!(event["item"]["aggregated_output"], "");
@@ -661,6 +679,7 @@ mod tests {
         assert_eq!(deltas["cmd"], "[redacted] abc");
         assert_eq!(deltas["msg"], "c[redacted] s[redacted] x[redacted] success");
         assert_eq!(deltas["why"], "[redacted] final c");
+        assert_eq!(session.turns[0].items.iter().find(|v| v["id"] == "msg").unwrap()["status"], "completed");
         let raw = saved_json(&session);
         for forbidden in ["cb_dt_", "sk-", "COMMAND", "SECRET", "TEST_ONLY", "123456", "LITERAL", "HIDDEN"] {
             assert!(!raw.contains(forbidden));
