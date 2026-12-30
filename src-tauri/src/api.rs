@@ -41,10 +41,7 @@ impl std::fmt::Debug for AdminConfig {
 }
 
 fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 impl AdminConfig {
@@ -112,7 +109,7 @@ pub struct Tokens {
     pub refresh_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct DesktopGatewayToken {
     pub token: String,
     pub expires_at: String,
@@ -192,9 +189,7 @@ pub struct User {
     pub balance_notify_extra_emails: Vec<Value>,
 }
 
-fn nullable_emails<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Vec<Value>, D::Error> {
+fn nullable_emails<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Value>, D::Error> {
     Ok(Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default())
 }
 
@@ -343,13 +338,8 @@ pub enum UsageKind {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LoginOutcome {
-    Done {
-        user: User,
-    },
-    TwoFactor {
-        temp_token: String,
-        email_masked: String,
-    },
+    Done { user: User },
+    TwoFactor { temp_token: String, email_masked: String },
 }
 
 enum RawErr {
@@ -365,22 +355,13 @@ pub fn bad_credentials() -> &'static str {
 
 pub(crate) fn desktop_auth_error(reason: &str) -> Option<(&'static str, &'static str)> {
     Some(match reason {
-        "PASSKEY_DISABLED" => (
-            "当前中转站未开启 Passkey 登录",
-            "Passkey sign-in is not enabled on this relay",
-        ),
+        "PASSKEY_DISABLED" => ("当前中转站未开启 Passkey 登录", "Passkey sign-in is not enabled on this relay"),
         "DESKTOP_AUTH_CODE_INVALID" => (
             "授权已失效或已过期，请重新使用 Passkey 登录",
             "Authorization expired or invalid. Please sign in with Passkey again.",
         ),
-        "DESKTOP_AUTH_INVALID_REQUEST" => (
-            "桌面端授权参数无效，请重试",
-            "Invalid desktop authorization request. Please try again.",
-        ),
-        "BACKEND_MODE_ADMIN_ONLY" => (
-            "当前站点仅允许管理员登录",
-            "Only administrators can sign in right now",
-        ),
+        "DESKTOP_AUTH_INVALID_REQUEST" => ("桌面端授权参数无效，请重试", "Invalid desktop authorization request. Please try again."),
+        "BACKEND_MODE_ADMIN_ONLY" => ("当前站点仅允许管理员登录", "Only administrators can sign in right now"),
         _ => return None,
     })
 }
@@ -392,118 +373,39 @@ fn friendly(env: &Envelope) -> String {
     }
     match env.reason.as_deref() {
         Some("INVALID_CREDENTIALS") => bad_credentials().into(),
-        Some("USER_NOT_ACTIVE") | Some("USER_DISABLED") => {
-            tr("这个账号已被停用", "This account has been disabled").into()
-        }
-        Some("INVALID_TOTP_CODE") | Some("TOTP_INVALID") => {
-            tr("验证码不正确", "That code is not correct").into()
-        }
-        Some("REDEEM_CODE_NOT_FOUND") => tr(
-            "兑换码不存在，请检查后重试",
-            "That code does not exist. Check it and try again.",
-        )
-        .into(),
-        Some("REDEEM_CODE_USED") => {
-            tr("这个兑换码已经用过了", "That code has already been used").into()
-        }
+        Some("USER_NOT_ACTIVE") | Some("USER_DISABLED") => tr("这个账号已被停用", "This account has been disabled").into(),
+        Some("INVALID_TOTP_CODE") | Some("TOTP_INVALID") => tr("验证码不正确", "That code is not correct").into(),
+        Some("REDEEM_CODE_NOT_FOUND") => tr("兑换码不存在，请检查后重试", "That code does not exist. Check it and try again.").into(),
+        Some("REDEEM_CODE_USED") => tr("这个兑换码已经用过了", "That code has already been used").into(),
         Some("REDEEM_CODE_EXPIRED") => tr("这个兑换码已过期", "That code has expired").into(),
-        Some("REDEEM_RATE_LIMITED") => tr(
-            "尝试次数太多，请稍后再试",
-            "Too many attempts. Try again later.",
-        )
-        .into(),
-        Some("REDEEM_CODE_LOCKED") => tr(
-            "这个兑换码正在处理，请稍后再试",
-            "That code is being processed. Try again in a moment.",
-        )
-        .into(),
-        Some("REDEEM_CODE_UNSUPPORTED_TYPE") => {
-            tr("这个兑换码不能在这里使用", "That code cannot be used here").into()
-        }
+        Some("REDEEM_RATE_LIMITED") => tr("尝试次数太多，请稍后再试", "Too many attempts. Try again later.").into(),
+        Some("REDEEM_CODE_LOCKED") => tr("这个兑换码正在处理，请稍后再试", "That code is being processed. Try again in a moment.").into(),
+        Some("REDEEM_CODE_UNSUPPORTED_TYPE") => tr("这个兑换码不能在这里使用", "That code cannot be used here").into(),
         Some("LOTTERY_DISABLED") => tr("宝箱活动未开启", "The chest event is off").into(),
-        Some("LOTTERY_NOT_ACTIVE") => {
-            tr("不在活动时间内", "The chest event is not running right now").into()
-        }
-        Some("LOTTERY_NO_CHESTS") | Some("LOTTERY_NO_DRAWS") => {
-            tr("没有可开启的宝箱", "You have no chests to open").into()
-        }
-        Some("LOTTERY_BUY_DISABLED") => {
-            tr("现在不能购买宝箱", "Chests cannot be bought right now").into()
-        }
-        Some("LOTTERY_BUY_LIMIT") => tr(
-            "已达到今日购买上限",
-            "You have reached today's purchase limit",
-        )
-        .into(),
-        Some("LOTTERY_INSUFFICIENT_BALANCE") => {
-            tr("余额不足，无法购买", "Not enough balance to buy").into()
-        }
-        Some("LOTTERY_BUY_SOLD_OUT") => match env
-            .message
-            .chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>()
-        {
-            n if n.is_empty() || n == "0" => {
-                tr("今日宝箱已售罄", "Chests are sold out for today").into()
-            }
+        Some("LOTTERY_NOT_ACTIVE") => tr("不在活动时间内", "The chest event is not running right now").into(),
+        Some("LOTTERY_NO_CHESTS") | Some("LOTTERY_NO_DRAWS") => tr("没有可开启的宝箱", "You have no chests to open").into(),
+        Some("LOTTERY_BUY_DISABLED") => tr("现在不能购买宝箱", "Chests cannot be bought right now").into(),
+        Some("LOTTERY_BUY_LIMIT") => tr("已达到今日购买上限", "You have reached today's purchase limit").into(),
+        Some("LOTTERY_INSUFFICIENT_BALANCE") => tr("余额不足，无法购买", "Not enough balance to buy").into(),
+        Some("LOTTERY_BUY_SOLD_OUT") => match env.message.chars().filter(char::is_ascii_digit).collect::<String>() {
+            n if n.is_empty() || n == "0" => tr("今日宝箱已售罄", "Chests are sold out for today").into(),
             n => tr_fmt!("今日仅剩 {n} 个可购买", "Only {n} left to buy today"),
         },
-        Some("LOTTERY_CHEST_FULL") => tr(
-            "宝箱已满，先开启一些再购买",
-            "Your chests are full. Open some before buying more.",
-        )
-        .into(),
-        Some("LOTTERY_INVALID_COUNT") => {
-            tr("宝箱数量不正确", "That number of chests is not allowed").into()
-        }
-        Some("TRANSFER_INVALID_AMOUNT") => tr(
-            "转账金额至少 $10，最多两位小数",
-            "Transfer at least $10, with at most two decimals",
-        )
-        .into(),
+        Some("LOTTERY_CHEST_FULL") => tr("宝箱已满，先开启一些再购买", "Your chests are full. Open some before buying more.").into(),
+        Some("LOTTERY_INVALID_COUNT") => tr("宝箱数量不正确", "That number of chests is not allowed").into(),
+        Some("TRANSFER_INVALID_AMOUNT") => tr("转账金额至少 $10，最多两位小数", "Transfer at least $10, with at most two decimals").into(),
         Some("TRANSFER_PASSWORD_REQUIRED") => tr("请输入登录密码", "Enter your password").into(),
-        Some("TRANSFER_PASSWORD_INCORRECT") => {
-            tr("登录密码不正确", "That password is not correct").into()
-        }
-        Some("TRANSFER_RECIPIENT_REQUIRED") => tr(
-            "请输入收款人的邮箱或用户名",
-            "Enter the recipient's email or username",
-        )
-        .into(),
-        Some("TRANSFER_RECIPIENT_NOT_FOUND") => {
-            tr("没有找到这个用户", "No account matches that").into()
-        }
-        Some("TRANSFER_RECIPIENT_AMBIGUOUS") => tr(
-            "有多个用户使用这个用户名，请改用邮箱",
-            "Several accounts use that username. Use their email instead.",
-        )
-        .into(),
-        Some("TRANSFER_RECIPIENT_UNAVAILABLE") => {
-            tr("收款账号已停用", "That account is disabled").into()
-        }
+        Some("TRANSFER_PASSWORD_INCORRECT") => tr("登录密码不正确", "That password is not correct").into(),
+        Some("TRANSFER_RECIPIENT_REQUIRED") => tr("请输入收款人的邮箱或用户名", "Enter the recipient's email or username").into(),
+        Some("TRANSFER_RECIPIENT_NOT_FOUND") => tr("没有找到这个用户", "No account matches that").into(),
+        Some("TRANSFER_RECIPIENT_AMBIGUOUS") => tr("有多个用户使用这个用户名，请改用邮箱", "Several accounts use that username. Use their email instead.").into(),
+        Some("TRANSFER_RECIPIENT_UNAVAILABLE") => tr("收款账号已停用", "That account is disabled").into(),
         Some("TRANSFER_SELF") => tr("不能转给自己", "You cannot transfer to yourself").into(),
         Some("TRANSFER_INSUFFICIENT_BALANCE") => tr("余额不足", "Not enough balance").into(),
-        Some("INVITE_NOT_ALLOWED") => tr(
-            "你的账号还不能生成邀请链接",
-            "Your account cannot create invite links yet",
-        )
-        .into(),
-        Some("INVITE_LIMIT") => tr(
-            "可用的邀请链接已达上限，先撤回或等它过期",
-            "You have reached the limit of open invite links. Revoke one or wait for it to expire.",
-        )
-        .into(),
-        Some("INVITE_NOT_FOUND") => tr(
-            "邀请链接不存在或已失效",
-            "That invite link no longer exists",
-        )
-        .into(),
-        Some("RATE_LIMITED") => tr(
-            "操作太频繁，请稍后再试",
-            "Too many attempts. Try again later.",
-        )
-        .into(),
+        Some("INVITE_NOT_ALLOWED") => tr("你的账号还不能生成邀请链接", "Your account cannot create invite links yet").into(),
+        Some("INVITE_LIMIT") => tr("可用的邀请链接已达上限，先撤回或等它过期", "You have reached the limit of open invite links. Revoke one or wait for it to expire.").into(),
+        Some("INVITE_NOT_FOUND") => tr("邀请链接不存在或已失效", "That invite link no longer exists").into(),
+        Some("RATE_LIMITED") => tr("操作太频繁，请稍后再试", "Too many attempts. Try again later.").into(),
         _ => env.message.clone(),
     }
 }
@@ -540,12 +442,7 @@ impl From<WireEnvelope> for Envelope {
             }
             Some(n) => n.as_i64().unwrap_or(-1),
         };
-        Self {
-            code,
-            reason,
-            message: wire.message,
-            data: wire.data,
-        }
+        Self { code, reason, message: wire.message, data: wire.data }
     }
 }
 
@@ -587,21 +484,11 @@ impl Client {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    pub fn with_snapshot_provider(
-        mut self,
-        provider: impl Fn() -> crate::proxy::ProxySnapshot + Send + Sync + 'static,
-    ) -> Self {
-        let provider: Arc<dyn Fn() -> crate::proxy::ProxySnapshot + Send + Sync> =
-            Arc::new(provider);
+    pub fn with_snapshot_provider(mut self, provider: impl Fn() -> crate::proxy::ProxySnapshot + Send + Sync + 'static) -> Self {
+        let provider: Arc<dyn Fn() -> crate::proxy::ProxySnapshot + Send + Sync> = Arc::new(provider);
         let snapshot = provider();
-        let generation = self
-            .state
-            .read()
-            .expect("client state lock")
-            .generation
-            .wrapping_add(1);
-        let (http, no_redirect_http) =
-            Self::build_clients(&self.network, &self.user_agent, &snapshot)
+        let generation = self.state.read().expect("client state lock").generation.wrapping_add(1);
+        let (http, no_redirect_http) = Self::build_clients(&self.network, &self.user_agent, &snapshot)
             .expect("test snapshot provider must build valid clients");
         self.snapshot_provider = provider;
         let mut state = self.state.write().expect("client state lock");
@@ -614,31 +501,16 @@ impl Client {
         self
     }
 
-    pub fn reconfigure(
-        &self,
-        device: &str,
-        network: crate::station::NetworkConfig,
-    ) -> Result<Self> {
+    pub fn reconfigure(&self, device: &str, network: crate::station::NetworkConfig) -> Result<Self> {
         Self::configured(&self.origin, self.admin_config.clone(), device, network)
     }
 
-    pub fn configured(
-        origin: &str,
-        admin_config: AdminConfig,
-        device_id: &str,
-        network: crate::station::NetworkConfig,
-    ) -> Result<Self> {
+    pub fn configured(origin: &str, admin_config: AdminConfig, device_id: &str, network: crate::station::NetworkConfig) -> Result<Self> {
         let ua = user_agent(device_id);
         let snapshot = crate::proxy::current();
         let (http, no_redirect_http) = Self::build_clients(&network, &ua, &snapshot)?;
         Ok(Self {
-            state: std::sync::RwLock::new(ClientState {
-                http,
-                no_redirect_http,
-                snapshot: snapshot.clone(),
-                checked_at: Instant::now(),
-                generation: 0,
-            }),
+            state: std::sync::RwLock::new(ClientState { http, no_redirect_http, snapshot: snapshot.clone(), checked_at: Instant::now(), generation: 0 }),
             network,
             origin: origin.trim_end_matches('/').to_string(),
             admin_config: admin_config.normalized(),
@@ -647,37 +519,13 @@ impl Client {
         })
     }
 
-    fn build_clients(
-        network: &crate::station::NetworkConfig,
-        ua: &str,
-        snapshot: &crate::proxy::ProxySnapshot,
-    ) -> Result<(reqwest::Client, reqwest::Client)> {
-        let http = network
-            .builder_with_snapshot(snapshot)?
+    fn build_clients(network: &crate::station::NetworkConfig, ua: &str, snapshot: &crate::proxy::ProxySnapshot) -> Result<(reqwest::Client, reqwest::Client)> {
+        let http = network.builder_with_snapshot(snapshot)?
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| first.origin() == attempt.url().origin())
-                {
-                    reqwest::redirect::Policy::default().redirect(attempt)
-                } else {
-                    attempt.error("Cross-station redirect refused")
-                }
+                if attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) { reqwest::redirect::Policy::default().redirect(attempt) } else { attempt.error("Cross-station redirect refused") }
             }))
-            .user_agent(ua.to_owned())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(Error::from_reqwest)?;
-        let no_redirect_http = network
-            .builder_with_snapshot(snapshot)?
-            .user_agent(ua.to_owned())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(Error::from_reqwest)?;
+            .user_agent(ua.to_owned()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build().map_err(Error::from_reqwest)?;
+        let no_redirect_http = network.builder_with_snapshot(snapshot)?.user_agent(ua.to_owned()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().map_err(Error::from_reqwest)?;
         Ok((http, no_redirect_http))
     }
 
@@ -696,14 +544,11 @@ impl Client {
         let snapshot = (self.snapshot_provider)();
         if snapshot == baseline_snapshot {
             let mut state = self.state.write().expect("client state lock");
-            if state.generation == baseline_generation {
-                state.checked_at = now;
-            }
+            if state.generation == baseline_generation { state.checked_at = now; }
             return Ok(state.generation);
         }
         let generation = baseline_generation.wrapping_add(1);
-        let (http, no_redirect_http) =
-            Self::build_clients(&self.network, &self.user_agent, &snapshot)?;
+        let (http, no_redirect_http) = Self::build_clients(&self.network, &self.user_agent, &snapshot)?;
         let mut state = self.state.write().expect("client state lock");
         if state.generation == baseline_generation && state.snapshot != snapshot {
             state.http = http;
@@ -721,61 +566,33 @@ impl Client {
     }
     pub fn no_redirect_http(&self) -> reqwest::Client {
         let _ = self.refresh_proxy(false);
-        self.state
-            .read()
-            .expect("client state lock")
-            .no_redirect_http
-            .clone()
+        self.state.read().expect("client state lock").no_redirect_http.clone()
     }
 
-    async fn send_request(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    async fn send_request(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
         self.send_request_with(req, false).await
     }
 
-    pub(crate) async fn send_no_redirect_request(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    pub(crate) async fn send_no_redirect_request(&self, req: reqwest::RequestBuilder) -> std::result::Result<reqwest::Response, reqwest::Error> {
         self.send_request_with(req, true).await
     }
 
-    async fn send_request_with(
-        &self,
-        builder: reqwest::RequestBuilder,
-        no_redirect: bool,
-    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    async fn send_request_with(&self, builder: reqwest::RequestBuilder, no_redirect: bool) -> std::result::Result<reqwest::Response, reqwest::Error> {
         let retry_builder = builder.try_clone();
         let request = builder.build()?;
         let (client, sent_generation) = {
             let state = self.state.read().expect("client state lock");
-            (
-                if no_redirect {
-                    state.no_redirect_http.clone()
-                } else {
-                    state.http.clone()
-                },
-                state.generation,
-            )
+            (if no_redirect { state.no_redirect_http.clone() } else { state.http.clone() }, state.generation)
         };
         match client.execute(request).await {
-            Err(error)
-                if self.network.mode == crate::station::NetworkMode::System
-                    && error.is_connect() =>
-            {
+            Err(error) if self.network.mode == crate::station::NetworkMode::System && error.is_connect() => {
                 let refreshed_generation = self.refresh_proxy(true).unwrap_or(sent_generation);
                 if refreshed_generation != sent_generation {
                     if let Some(builder) = retry_builder {
                         let retry = builder.build()?;
                         let client = {
                             let state = self.state.read().expect("client state lock");
-                            if no_redirect {
-                                state.no_redirect_http.clone()
-                            } else {
-                                state.http.clone()
-                            }
+                            if no_redirect { state.no_redirect_http.clone() } else { state.http.clone() }
                         };
                         return client.execute(retry).await;
                     }
@@ -803,34 +620,16 @@ impl Client {
         self.send_authenticated(req, false).await
     }
 
-    async fn send_no_redirect<T: DeserializeOwned>(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> Result<T> {
+    async fn send_no_redirect<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T> {
         self.send_authenticated_with(req, false, true).await
     }
 
-    async fn send_authenticated<T: DeserializeOwned>(
-        &self,
-        req: reqwest::RequestBuilder,
-        agent_tokens_collection: bool,
-    ) -> Result<T> {
-        self.send_authenticated_with(req, agent_tokens_collection, false)
-            .await
+    async fn send_authenticated<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder, agent_tokens_collection: bool) -> Result<T> {
+        self.send_authenticated_with(req, agent_tokens_collection, false).await
     }
 
-    async fn send_authenticated_with<T: DeserializeOwned>(
-        &self,
-        req: reqwest::RequestBuilder,
-        agent_tokens_collection: bool,
-        no_redirect: bool,
-    ) -> Result<T> {
-        let response = if no_redirect {
-            self.send_no_redirect_request(req).await
-        } else {
-            self.send_request(req).await
-        }
-        .map_err(Error::from_reqwest)?;
+    async fn send_authenticated_with<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder, agent_tokens_collection: bool, no_redirect: bool) -> Result<T> {
+        let response = if no_redirect { self.send_no_redirect_request(req).await } else { self.send_request(req).await }.map_err(Error::from_reqwest)?;
         match Self::read_response(response, agent_tokens_collection).await {
             Err(Unauth401(_)) => Err(Error::Unauthorized),
             Err(Other(e)) => Err(e),
@@ -848,13 +647,8 @@ impl Client {
     async fn read_public_response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         match Self::read_response(response, false).await {
             Err(Unauth401(env)) => {
-                let message = env
-                    .as_ref()
-                    .map(friendly)
-                    .filter(|message| !message.is_empty());
-                Err(Error::Api(
-                    message.unwrap_or_else(|| bad_credentials().into()),
-                ))
+                let message = env.as_ref().map(friendly).filter(|message| !message.is_empty());
+                Err(Error::Api(message.unwrap_or_else(|| bad_credentials().into())))
             }
             Err(Other(e)) => Err(e),
             Ok(v) => Ok(v),
@@ -878,10 +672,7 @@ impl Client {
                 .into(),
             )));
         }
-        let banned = resp
-            .headers()
-            .get("x-security-guard")
-            .is_some_and(|v| v == "ip_banned");
+        let banned = resp.headers().get("x-security-guard").is_some_and(|v| v == "ip_banned");
         let body = resp.text().await.map_err(|e| {
             Other(Self::relay_unavailable(status).unwrap_or_else(|| Error::from_reqwest(e)))
         })?;
@@ -894,22 +685,13 @@ impl Client {
     }
 
     fn decode_response<T: DeserializeOwned>(
-        status: reqwest::StatusCode,
-        banned: bool,
-        body: &str,
+        status: reqwest::StatusCode, banned: bool, body: &str,
     ) -> std::result::Result<T, RawErr> {
         let parsed = serde_json::from_str::<Envelope>(body);
         if status == reqwest::StatusCode::FORBIDDEN && (banned || body.contains("ip_banned")) {
-            return Err(Other(Error::Api(
-                tr("当前 IP 已被封禁", "Access from this IP is banned.").into(),
-            )));
+            return Err(Other(Error::Api(tr("当前 IP 已被封禁", "Access from this IP is banned.").into())));
         }
-        if let Some(error) = parsed
-            .as_ref()
-            .ok()
-            .and_then(|env| env.reason.as_deref())
-            .and_then(Error::coded)
-        {
+        if let Some(error) = parsed.as_ref().ok().and_then(|env| env.reason.as_deref()).and_then(Error::coded) {
             return Err(Other(error));
         }
         if let Some(error) = Self::relay_unavailable(status) {
@@ -919,9 +701,7 @@ impl Client {
             return Err(Unauth401(parsed.ok()));
         }
         let env = parsed.map_err(|_| {
-            if status == reqwest::StatusCode::FORBIDDEN
-                && serde_json::from_str::<Value>(body).is_err()
-            {
+            if status == reqwest::StatusCode::FORBIDDEN && serde_json::from_str::<Value>(body).is_err() {
                 return Other(Error::coded("IP_BLOCKED").unwrap());
             }
             Other(Error::Api(tr_fmt!(
@@ -940,12 +720,8 @@ impl Client {
         if !status.is_success() {
             return Err(Other(Error::Api(format!("HTTP {status}"))));
         }
-        serde_json::from_value(env.data.unwrap_or(Value::Null)).map_err(|e| {
-            Other(Error::Api(tr_fmt!(
-                "响应格式不符：{e}",
-                "Unexpected response format: {e}"
-            )))
-        })
+        serde_json::from_value(env.data.unwrap_or(Value::Null))
+            .map_err(|e| Other(Error::Api(tr_fmt!("响应格式不符：{e}", "Unexpected response format: {e}"))))
     }
 
     fn url(&self, path: &str) -> String {
@@ -1016,203 +792,100 @@ impl Client {
 
     /// The lucky draw as this account sees it today.
     pub async fn lottery(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/lottery"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/lottery")).bearer_auth(access)).await
     }
 
     /// Opens up to `count` chests (1..10), today's low-spend ones first; the relay picks the prizes.
     pub async fn lottery_open(&self, access: &str, count: u32) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/lottery/open"))
-                .bearer_auth(access)
-                .json(&json!({ "count": count })),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/lottery/open")).bearer_auth(access).json(&json!({ "count": count }))).await
     }
 
     /// Buys chests with balance.
     pub async fn lottery_buy(&self, access: &str, count: u32) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/lottery/buy"))
-                .bearer_auth(access)
-                .json(&json!({ "count": count })),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/lottery/buy")).bearer_auth(access).json(&json!({ "count": count }))).await
     }
 
     pub async fn redeem(&self, access: &str, code: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/redeem"))
-                .bearer_auth(access)
-                .json(&json!({ "code": code })),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/redeem")).bearer_auth(access).json(&json!({ "code": code }))).await
     }
 
     /// Paged: `{ items, total, page, page_size }`.
     pub async fn redeem_history(&self, access: &str, page: u32, page_size: u32) -> Result<Value> {
-        let q = [
-            ("page", page.max(1)),
-            ("page_size", page_size.clamp(1, 100)),
-        ];
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/redeem/history"))
-                .query(&q)
-                .bearer_auth(access),
-        )
-        .await
+        let q = [("page", page.max(1)), ("page_size", page_size.clamp(1, 100))];
+        self.send(self.http().get(self.url("/api/v1/redeem/history")).query(&q).bearer_auth(access)).await
     }
 
     /// Time-limited token packs, newest first: `[{ group_name, tokens_total, tokens_used, expires_at, status }]`.
     pub async fn token_packs(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/redeem/token-packs"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/redeem/token-packs")).bearer_auth(access)).await
     }
 
     /// Moves balance to another account found by email or username; the password confirms it.
-    pub async fn transfer(
-        &self,
-        access: &str,
-        recipient: &str,
-        amount: f64,
-        password: &str,
-    ) -> Result<Value> {
+    pub async fn transfer(&self, access: &str, recipient: &str, amount: f64, password: &str) -> Result<Value> {
         let body = json!({ "recipient": recipient, "amount": amount, "password": password });
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/transfer"))
-                .bearer_auth(access)
-                .json(&body),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/transfer")).bearer_auth(access).json(&body)).await
     }
 
     /// `{ allowed, limit, open, ttl_days, items }`; `allowed` is false unless the admin turned invites on.
     pub async fn invites(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/invites"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/invites")).bearer_auth(access)).await
     }
 
     pub async fn invite_create(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/invites"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/invites")).bearer_auth(access)).await
     }
 
     pub async fn invite_revoke(&self, access: &str, id: i64) -> Result<Value> {
-        self.send(
-            self.http()
-                .delete(self.url(&format!("/api/v1/invites/{id}")))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().delete(self.url(&format!("/api/v1/invites/{id}"))).bearer_auth(access)).await
     }
 
     /// Announcements this account can see now, unread first: `[{ id, title, content, notify_mode, read_at, created_at }]`.
     pub async fn announcements(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/announcements"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/announcements")).bearer_auth(access)).await
     }
 
     pub async fn announcement_read(&self, access: &str, id: i64) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url(&format!("/api/v1/announcements/{id}/read")))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().post(self.url(&format!("/api/v1/announcements/{id}/read"))).bearer_auth(access)).await
     }
 
     pub async fn public_settings(&self) -> Result<PublicSettings> {
-        self.send_public(self.http().get(self.url("/api/v1/settings/public")))
-            .await
+        self.send_public(self.http().get(self.url("/api/v1/settings/public"))).await
     }
 
-    pub async fn desktop_exchange(
-        &self,
-        code: &str,
-        code_verifier: &str,
-        redirect_uri: &str,
-    ) -> Result<(User, Tokens)> {
-        let req = self
-            .no_redirect_http()
+    pub async fn desktop_exchange(&self, code: &str, code_verifier: &str, redirect_uri: &str) -> Result<(User, Tokens)> {
+        let req = self.no_redirect_http()
             .post(self.url("/api/v1/auth/desktop/exchange"))
             .json(&json!({
                 "code": code,
                 "code_verifier": code_verifier,
                 "redirect_uri": redirect_uri,
             }));
-        let response = self
-            .send_no_redirect_request(req)
-            .await
-            .map_err(Error::from_reqwest)?;
+        let response = self.send_no_redirect_request(req).await.map_err(Error::from_reqwest)?;
         if response.status().is_redirection() {
-            return Err(Error::Api(
-                tr(
+            return Err(Error::Api(tr(
                 "中转站返回异常重定向，已中止登录",
                 "The relay returned an unexpected redirect; sign-in was aborted",
-                )
-                .into(),
-            ));
+            ).into()));
         }
         Self::login_details(Self::read_public_response(response).await?)
     }
 
-    pub async fn login(
-        &self,
-        email: &str,
-        password: &str,
-    ) -> Result<(LoginOutcome, Option<Tokens>)> {
+    pub async fn login(&self, email: &str, password: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
         let v: Value = self
-            .send_public(
-                self.http()
-                    .post(self.url("/api/v1/auth/login"))
-                    .json(&json!({
+            .send_public(self.http().post(self.url("/api/v1/auth/login")).json(&json!({
                 "email": email,
                 "password": password,
-                    })),
-            )
+            })))
             .await?;
         Self::finish_login(v)
     }
 
-    pub async fn login_2fa(
-        &self,
-        temp_token: &str,
-        code: &str,
-    ) -> Result<(LoginOutcome, Option<Tokens>)> {
+    pub async fn login_2fa(&self, temp_token: &str, code: &str) -> Result<(LoginOutcome, Option<Tokens>)> {
         let v: Value = self
-            .send_public(
-                self.http()
-                    .post(self.url("/api/v1/auth/login/2fa"))
-                    .json(&json!({
+            .send_public(self.http().post(self.url("/api/v1/auth/login/2fa")).json(&json!({
                 "temp_token": temp_token,
                 "totp_code": code,
-                    })),
-            )
+            })))
             .await?;
         Self::finish_login(v)
     }
@@ -1220,35 +893,18 @@ impl Client {
     fn finish_login(v: Value) -> Result<(LoginOutcome, Option<Tokens>)> {
         if v.get("requires_2fa").and_then(Value::as_bool) == Some(true) {
             let temp_token = v["temp_token"].as_str().unwrap_or_default().to_string();
-            let email_masked = v["user_email_masked"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            return Ok((
-                LoginOutcome::TwoFactor {
-                    temp_token,
-                    email_masked,
-                },
-                None,
-            ));
+            let email_masked = v["user_email_masked"].as_str().unwrap_or_default().to_string();
+            return Ok((LoginOutcome::TwoFactor { temp_token, email_masked }, None));
         }
         let (user, tokens) = Self::login_details(v)?;
         Ok((LoginOutcome::Done { user }, Some(tokens)))
     }
 
     fn login_details(v: Value) -> Result<(User, Tokens)> {
-        let tokens: Tokens = serde_json::from_value(v.clone()).map_err(|e| {
-            Error::Api(tr_fmt!(
-                "登录响应缺少令牌：{e}",
-                "The sign-in response had no token: {e}"
-            ))
-        })?;
-        let user: User = serde_json::from_value(v["user"].clone()).map_err(|e| {
-            Error::Api(tr_fmt!(
-                "登录响应缺少用户信息：{e}",
-                "The sign-in response had no user: {e}"
-            ))
-        })?;
+        let tokens: Tokens =
+            serde_json::from_value(v.clone()).map_err(|e| Error::Api(tr_fmt!("登录响应缺少令牌：{e}", "The sign-in response had no token: {e}")))?;
+        let user: User = serde_json::from_value(v["user"].clone())
+            .map_err(|e| Error::Api(tr_fmt!("登录响应缺少用户信息：{e}", "The sign-in response had no user: {e}")))?;
         Ok((user, tokens))
     }
 
@@ -1263,22 +919,11 @@ impl Client {
 
     pub async fn logout(&self, refresh_token: Option<&str>) {
         let body = json!({ "refresh_token": refresh_token.unwrap_or_default() });
-        let _ = self
-            .send_request(
-                self.http()
-                    .post(self.url("/api/v1/auth/logout"))
-                    .json(&body),
-            )
-            .await;
+        let _ = self.send_request(self.http().post(self.url("/api/v1/auth/logout")).json(&body)).await;
     }
 
     pub async fn profile(&self, access: &str) -> Result<User> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/user/profile"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/user/profile")).bearer_auth(access)).await
     }
 
     pub async fn desktop_gateway_token(&self, access: &str) -> Result<DesktopGatewayToken> {
@@ -1290,6 +935,12 @@ impl Client {
             )
             .await
             .map_err(Error::from_reqwest)?;
+        if response.status().is_redirection() {
+            return Err(Error::Api(tr(
+                "中转站返回异常重定向，已中止网关令牌请求",
+                "The relay returned an unexpected redirect. Gateway token request aborted.",
+            ).into()));
+        }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(Error::Api(tr(
                 "当前中转站不支持 Desktop Direct Gateway Token，请升级 Relay 后重试",
@@ -1304,42 +955,21 @@ impl Client {
     }
 
     pub async fn groups(&self, access: &str) -> Result<Vec<Group>> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/groups/available"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/groups/available")).bearer_auth(access)).await
     }
 
     /// The account's own multipliers by group id, where an admin set one.
     pub async fn group_rates(&self, access: &str) -> Result<std::collections::HashMap<i64, f64>> {
-        let m: Option<std::collections::HashMap<String, f64>> = self
-            .send(
-                self.http()
-                    .get(self.url("/api/v1/groups/rates"))
-                    .bearer_auth(access),
-            )
-            .await?;
-        Ok(m.unwrap_or_default()
-            .into_iter()
-            .filter_map(|(k, v)| Some((k.parse().ok()?, v)))
-            .collect())
+        let m: Option<std::collections::HashMap<String, f64>> =
+            self.send(self.http().get(self.url("/api/v1/groups/rates")).bearer_auth(access)).await?;
+        Ok(m.unwrap_or_default().into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect())
     }
 
     /// Yuan per US dollar as set in the relay admin (the subscription
     /// exchange rate); 0 when unset.
     pub async fn cny_per_usd(&self, access: &str) -> Result<f64> {
-        let v: Value = self
-            .send(
-                self.http()
-                    .get(self.url("/api/v1/payment/config"))
-                    .bearer_auth(access),
-            )
-            .await?;
-        Ok(v.get("subscription_usd_to_cny_rate")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0))
+        let v: Value = self.send(self.http().get(self.url("/api/v1/payment/config")).bearer_auth(access)).await?;
+        Ok(v.get("subscription_usd_to_cny_rate").and_then(Value::as_f64).unwrap_or(0.0))
     }
 
     pub async fn keys(&self, access: &str) -> Result<Vec<ApiKey>> {
@@ -1347,40 +977,19 @@ impl Client {
     }
 
     pub async fn agent_tokens_list(&self, access: &str) -> Result<Vec<AgentToken>> {
-        let req = self
-            .http()
-            .get(self.url(AGENT_TOKENS_PATH))
+        let req = self.http().get(self.url(AGENT_TOKENS_PATH))
             .query(&[("include_revoked", false)])
             .bearer_auth(access);
         self.send_authenticated(req, true).await
     }
 
-    pub async fn agent_token_create(
-        &self,
-        access: &str,
-        req: &CreateAgentTokenRequest,
-    ) -> Result<CreatedAgentToken> {
-        let req = self
-            .http()
-            .post(self.url(AGENT_TOKENS_PATH))
-            .bearer_auth(access)
-            .json(req);
+    pub async fn agent_token_create(&self, access: &str, req: &CreateAgentTokenRequest) -> Result<CreatedAgentToken> {
+        let req = self.http().post(self.url(AGENT_TOKENS_PATH)).bearer_auth(access).json(req);
         self.send_authenticated(req, true).await
     }
 
-    pub async fn agent_token_update(
-        &self,
-        access: &str,
-        id: i64,
-        req: &UpdateAgentTokenRequest,
-    ) -> Result<AgentToken> {
-        self.send(
-            self.http()
-                .patch(self.url(&format!("{AGENT_TOKENS_PATH}/{id}")))
-                .bearer_auth(access)
-                .json(req),
-        )
-        .await
+    pub async fn agent_token_update(&self, access: &str, id: i64, req: &UpdateAgentTokenRequest) -> Result<AgentToken> {
+        self.send(self.http().patch(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access).json(req)).await
     }
 
     pub async fn agent_token_revoke(&self, access: &str, id: i64) -> Result<()> {
@@ -1389,35 +998,15 @@ impl Client {
             id: i64,
             revoked: bool,
         }
-        let result: Revoked = self
-            .send(
-                self.http()
-                    .delete(self.url(&format!("{AGENT_TOKENS_PATH}/{id}")))
-                    .bearer_auth(access),
-            )
-            .await?;
+        let result: Revoked = self.send(self.http().delete(self.url(&format!("{AGENT_TOKENS_PATH}/{id}"))).bearer_auth(access)).await?;
         if result.id != id || !result.revoked {
-            return Err(Error::Api(
-                tr(
-                    "中转站未确认令牌已撤销",
-                    "The relay did not confirm token revocation",
-                )
-                .into(),
-            ));
+            return Err(Error::Api(tr("中转站未确认令牌已撤销", "The relay did not confirm token revocation").into()));
         }
         Ok(())
     }
 
-    pub async fn agent_token_audit_logs(
-        &self,
-        access: &str,
-        id: i64,
-        page: i64,
-        page_size: i64,
-    ) -> Result<AgentTokenAuditLogPage> {
-        let req = self
-            .http()
-            .get(self.url(&format!("{AGENT_TOKENS_PATH}/{id}/audit-logs")))
+    pub async fn agent_token_audit_logs(&self, access: &str, id: i64, page: i64, page_size: i64) -> Result<AgentTokenAuditLogPage> {
+        let req = self.http().get(self.url(&format!("{AGENT_TOKENS_PATH}/{id}/audit-logs")))
             .query(&[("page", page), ("page_size", page_size)])
             .bearer_auth(access);
         self.send(req).await
@@ -1438,24 +1027,11 @@ impl Client {
         }
         let mut all = Vec::new();
         let mut ids = std::collections::HashSet::new();
-        let incomplete = || {
-            Error::Api(
-                tr(
-                    "密钥分页数据不完整，请重试",
-                    "Incomplete key list. Please retry.",
-                )
-                .into(),
-            )
-        };
+        let incomplete = || Error::Api(tr("密钥分页数据不完整，请重试", "Incomplete key list. Please retry.").into());
         for page in 1..=MAX_PAGES {
-            let p: Page = self
-                .send(
-                    self.http()
-                        .get(self.url("/api/v1/keys"))
+            let p: Page = self.send(self.http().get(self.url("/api/v1/keys"))
                 .query(&[("page", page), ("page_size", SIZE)])
-                        .bearer_auth(access),
-                )
-                .await?;
+                .bearer_auth(access)).await?;
             let count = p.items.len();
             let before = all.len();
             for item in p.items {
@@ -1478,47 +1054,23 @@ impl Client {
 
     pub async fn omni_key_create(&self, access: &str, name: Option<&str>) -> Result<Value> {
         let mut body = json!({});
-        if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
-            body["name"] = name.into();
-        }
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/keys/omni"))
-                .bearer_auth(access)
-                .json(&body),
-        )
-        .await
+        if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) { body["name"] = name.into(); }
+        self.send(self.http().post(self.url("/api/v1/keys/omni")).bearer_auth(access).json(&body)).await
     }
 
     /// Creates a key from the relay's create body (name, group_id, quota, ...).
     pub async fn create_key_with(&self, access: &str, body: &Value) -> Result<Value> {
-        self.send(
-            self.http()
-                .post(self.url("/api/v1/keys"))
-                .bearer_auth(access)
-                .json(body),
-        )
-        .await
+        self.send(self.http().post(self.url("/api/v1/keys")).bearer_auth(access).json(body)).await
     }
 
     /// Changes only the fields present in `body`.
     pub async fn update_key(&self, access: &str, id: i64, body: &Value) -> Result<Value> {
-        self.send(
-            self.http()
-                .put(self.url(&format!("/api/v1/keys/{id}")))
-                .bearer_auth(access)
-                .json(body),
-        )
-        .await
+        self.send(self.http().put(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access).json(body)).await
     }
 
     /// Today's and the last 7 days' spend per key id. The relay takes at most
     /// 100 ids per call; relays before `.66` ignore `days` and send 30 days.
-    pub async fn key_costs(
-        &self,
-        access: &str,
-        ids: &[i64],
-    ) -> Result<std::collections::HashMap<i64, KeyCost>> {
+    pub async fn key_costs(&self, access: &str, ids: &[i64]) -> Result<std::collections::HashMap<i64, KeyCost>> {
         #[derive(Deserialize)]
         struct Out {
             #[serde(default)]
@@ -1534,23 +1086,14 @@ impl Client {
                         .json(&key_costs_body(chunk)),
                 )
                 .await?;
-            all.extend(
-                o.stats
-                    .into_iter()
-                    .filter_map(|(k, v)| Some((k.parse().ok()?, v))),
-            );
+            all.extend(o.stats.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))));
         }
         Ok(all)
     }
 
     /// The service status probes, one per monitored provider route.
     pub async fn monitors(&self, access: &str) -> Result<Value> {
-        self.send(
-            self.http()
-                .get(self.url("/api/v1/channel-monitors"))
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url("/api/v1/channel-monitors")).bearer_auth(access)).await
     }
 
     pub async fn create_key(&self, access: &str, name: &str, group_id: i64) -> Result<ApiKey> {
@@ -1565,11 +1108,7 @@ impl Client {
 
     pub async fn delete_key(&self, access: &str, id: i64) -> Result<()> {
         let _: Value = self
-            .send(
-                self.http()
-                    .delete(self.url(&format!("/api/v1/keys/{id}")))
-                    .bearer_auth(access),
-            )
+            .send(self.http().delete(self.url(&format!("/api/v1/keys/{id}"))).bearer_auth(access))
             .await?;
         Ok(())
     }
@@ -1578,24 +1117,13 @@ impl Client {
     /// for the totals, `snapshot` for the trend and per-model breakdown.
     /// `query` holds `start_date`, `end_date`, `timezone` and, optionally,
     /// `api_key_id` and `granularity`.
-    pub async fn usage(
-        &self,
-        access: &str,
-        kind: UsageKind,
-        query: &[(String, String)],
-    ) -> Result<Value> {
+    pub async fn usage(&self, access: &str, kind: UsageKind, query: &[(String, String)]) -> Result<Value> {
         let path = match kind {
             UsageKind::Stats => "/api/v1/usage/stats",
             UsageKind::Snapshot => "/api/v1/usage/dashboard/snapshot-v2",
             UsageKind::Records => "/api/v1/usage",
         };
-        self.send(
-            self.http()
-                .get(self.url(path))
-                .query(query)
-                .bearer_auth(access),
-        )
-        .await
+        self.send(self.http().get(self.url(path)).query(query).bearer_auth(access)).await
     }
 
     /// Model ids the key's group serves. All relay platforms answer with a
@@ -1606,32 +1134,20 @@ impl Client {
 
     pub async fn probe_models(&self, api_key: &str, gemini: bool) -> Result<Vec<String>> {
         let req = if gemini {
-            self.no_redirect_http()
-                .get(self.url("/v1beta/models"))
-                .header("x-goog-api-key", api_key)
+            self.no_redirect_http().get(self.url("/v1beta/models")).header("x-goog-api-key", api_key)
         } else {
-            self.no_redirect_http()
-                .get(self.url("/v1/models"))
-                .bearer_auth(api_key)
-                .header("x-api-key", api_key)
+            self.no_redirect_http().get(self.url("/v1/models")).bearer_auth(api_key).header("x-api-key", api_key)
         };
-        let resp = self
-            .send_no_redirect_request(req)
-            .await
-            .map_err(Error::from_reqwest)?;
+        let resp = self.send_no_redirect_request(req).await.map_err(Error::from_reqwest)?;
         if matches!(resp.status().as_u16(), 401 | 403) {
             let status = resp.status().as_u16();
             if status == 403 {
-                if let Err(Other(error @ Error::Coded { .. })) =
-                    Self::read_response::<Value>(resp, false).await
-                {
+                if let Err(Other(error @ Error::Coded { .. })) = Self::read_response::<Value>(resp, false).await {
                     return Err(error);
                 }
             }
-            return Err(Error::Api(tr_fmt!(
-                "中转站拒绝了密钥（HTTP {status}），请检查密钥和分组权限",
-                "Relay authentication failed (HTTP {status}). Check the key and group permissions."
-            )));
+            return Err(Error::Api(tr_fmt!("中转站拒绝了密钥（HTTP {status}），请检查密钥和分组权限",
+                "Relay authentication failed (HTTP {status}). Check the key and group permissions.")));
         }
         if !resp.status().is_success() {
             return Err(Error::Api(tr_fmt!(
@@ -1649,19 +1165,10 @@ pub fn parse_model_ids(v: &Value) -> Vec<String> {
     let mut ids: Vec<String> = v
         .get("data")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.get("id")?.as_str().map(str::to_string))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|m| m.get("id")?.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     if let Some(models) = v.get("models").and_then(Value::as_array) {
-        ids.extend(
-            models
-                .iter()
-                .filter_map(|m| m.get("name")?.as_str())
-                .map(|m| m.trim_start_matches("models/").to_owned()),
-        );
+        ids.extend(models.iter().filter_map(|m| m.get("name")?.as_str()).map(|m| m.trim_start_matches("models/").to_owned()));
     }
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
@@ -1675,9 +1182,7 @@ pub(crate) mod test_relay {
 
     use super::*;
 
-    pub async fn serve(
-        responses: Vec<(&'static str, String)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    pub async fn serve(responses: Vec<(&'static str, String)>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         serve_with(responses, |_| {}).await
     }
 
@@ -1708,9 +1213,7 @@ pub(crate) mod test_relay {
             assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
             if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                 let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                let content_length = headers
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
+                let content_length = headers.lines().filter_map(|line| line.split_once(':'))
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, size)| size.trim().parse::<usize>().unwrap());
                 if bytes.len() >= end + 4 + content_length {
@@ -1721,10 +1224,7 @@ pub(crate) mod test_relay {
     }
 
     pub fn ok(data: Value) -> (&'static str, String) {
-        (
-            "200 OK",
-            json!({"code": 0, "message": "success", "data": data}).to_string(),
-        )
+        ("200 OK", json!({"code": 0, "message": "success", "data": data}).to_string())
     }
 
     pub fn token() -> Value {
@@ -1744,16 +1244,12 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn bind_local_listener() -> (TcpListener, u16) {
-        let listener = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         (listener, port)
     }
 
-    async fn serve_fixed(
-        listener: TcpListener,
-        body: String,
-        count: usize,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
+    async fn serve_fixed(listener: TcpListener, body: String, count: usize) -> tokio::task::JoinHandle<Vec<String>> {
         tokio::spawn(async move {
             let mut requests = Vec::new();
             for _ in 0..count {
@@ -1770,10 +1266,7 @@ mod tests {
     }
 
     fn proxy_snapshot(proxy: &str) -> crate::proxy::ProxySnapshot {
-        crate::proxy::ProxySnapshot {
-            http: Some(proxy.to_owned()),
-            ..Default::default()
-        }
+        crate::proxy::ProxySnapshot { http: Some(proxy.to_owned()), ..Default::default() }
     }
 
     fn public_settings_body(passkey_enabled: bool) -> String {
@@ -1797,14 +1290,9 @@ mod tests {
         let (first, second) = tokio::join!(client.public_settings(), client.public_settings());
         assert!(first.unwrap().passkey_enabled);
         assert!(second.unwrap().passkey_enabled);
-        let requests = tokio::time::timeout(Duration::from_secs(2), proxy_task)
-            .await
-            .unwrap()
-            .unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests
-            .iter()
-            .all(|request| request.starts_with("GET http://example.test/")));
+        assert!(requests.iter().all(|request| request.starts_with("GET http://example.test/")));
     }
 
     #[tokio::test]
@@ -1816,18 +1304,13 @@ mod tests {
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
         let current = Arc::new(std::sync::Mutex::new(proxy_snapshot(&proxy_url)));
         let provider = current.clone();
-        let client = Client::new(&origin_url, &origin_url, "test")
-            .unwrap()
-            .with_snapshot_provider(move || provider.lock().unwrap().clone());
+        let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
         assert!(client.public_settings().await.unwrap().passkey_enabled);
         proxy_task.abort();
         *current.lock().unwrap() = crate::proxy::ProxySnapshot::default();
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
         assert!(!client.public_settings().await.unwrap().passkey_enabled);
-        let requests = tokio::time::timeout(Duration::from_secs(2), direct_task)
-            .await
-            .unwrap()
-            .unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap();
         assert_eq!(requests.len(), 1);
     }
 
@@ -1837,9 +1320,7 @@ mod tests {
         let origin_url = format!("http://127.0.0.1:{origin_port}");
         let current = Arc::new(std::sync::Mutex::new(crate::proxy::ProxySnapshot::default()));
         let provider = current.clone();
-        let client = Client::new(&origin_url, &origin_url, "test")
-            .unwrap()
-            .with_snapshot_provider(move || provider.lock().unwrap().clone());
+        let client = Client::new(&origin_url, &origin_url, "test").unwrap().with_snapshot_provider(move || provider.lock().unwrap().clone());
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
         assert!(!client.public_settings().await.unwrap().passkey_enabled);
         let (proxy, proxy_port) = bind_local_listener().await;
@@ -1848,22 +1329,8 @@ mod tests {
         *current.lock().unwrap() = proxy_snapshot(&proxy_url);
         tokio::time::sleep(Duration::from_millis(1050)).await;
         assert!(client.public_settings().await.unwrap().passkey_enabled);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), direct_task)
-                .await
-                .unwrap()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), proxy_task)
-                .await
-                .unwrap()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap().len(), 1);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1875,39 +1342,13 @@ mod tests {
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy_task = serve_fixed(proxy, public_settings_body(true), 1).await;
         let direct_task = serve_fixed(origin, public_settings_body(false), 1).await;
-        let snapshot = crate::proxy::ProxySnapshot {
-            http: Some(proxy_url.clone()),
-            bypass: vec!["localhost".into()],
-            ..Default::default()
-        };
-        let client = Client::new(&direct_url, &direct_url, "test")
-            .unwrap()
-            .with_snapshot_provider(move || snapshot.clone());
+        let snapshot = crate::proxy::ProxySnapshot { http: Some(proxy_url.clone()), bypass: vec!["localhost".into()], ..Default::default() };
+        let client = Client::new(&direct_url, &direct_url, "test").unwrap().with_snapshot_provider(move || snapshot.clone());
         assert!(!client.public_settings().await.unwrap().passkey_enabled);
-        let client = Client::new(&proxied_url, &proxied_url, "test")
-            .unwrap()
-            .with_snapshot_provider(move || crate::proxy::ProxySnapshot {
-                http: Some(proxy_url.clone()),
-                bypass: vec!["localhost".into()],
-                ..Default::default()
-            });
+        let client = Client::new(&proxied_url, &proxied_url, "test").unwrap().with_snapshot_provider(move || crate::proxy::ProxySnapshot { http: Some(proxy_url.clone()), bypass: vec!["localhost".into()], ..Default::default() });
         assert!(client.public_settings().await.unwrap().passkey_enabled);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), direct_task)
-                .await
-                .unwrap()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), proxy_task)
-                .await
-                .unwrap()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), direct_task).await.unwrap().unwrap().len(), 1);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), proxy_task).await.unwrap().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1915,19 +1356,10 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
+        let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_millis(200)).build().unwrap();
         let error = http.get(url).send().await.unwrap_err();
         let message = Error::from_reqwest(error).to_string().to_ascii_lowercase();
-        assert!(
-            message.contains("connection refused")
-                || message.contains("connect error")
-                || message.contains("failed to connect"),
-            "{message}"
-        );
+        assert!(message.contains("connection refused") || message.contains("connect error") || message.contains("failed to connect"), "{message}");
     }
 
     #[tokio::test]
@@ -1943,27 +1375,15 @@ mod tests {
             ("400 Bad Request", 400, "ORDER_RESUME_UNAVAILABLE"),
             ("400 Bad Request", 400, "INVALID_ORDER_TYPE"),
         ];
-        let replies = cases
-            .iter()
-            .map(|&(status, code, reason)| {
-                (
-                    status,
-                    json!({"code":code, "reason":reason, "message":"raw"}).to_string(),
-                )
-            })
-            .collect();
+        let replies = cases.iter().map(|&(status, code, reason)| {
+            (status, json!({"code":code, "reason":reason, "message":"raw"}).to_string())
+        }).collect();
         let (origin, seen) = test_relay::serve(replies).await;
         let client = Client::new(&origin, &origin, "d").unwrap();
         for (_, _, reason) in cases {
-            let err = client
-                .payment_order_resume("mock", 42, None)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, Error::Coded { code, message }
-                if code == reason && message == Error::coded(reason).unwrap().to_string()),
-                "{reason}"
-            );
+            let err = client.payment_order_resume("mock", 42, None).await.unwrap_err();
+            assert!(matches!(err, Error::Coded { code, message }
+                if code == reason && message == Error::coded(reason).unwrap().to_string()), "{reason}");
         }
         assert_eq!(seen.await.unwrap().len(), cases.len());
     }
@@ -1981,22 +1401,16 @@ mod tests {
             r#"{"reason":"UNKNOWN","message":"PAYMENT_PROXY_UNAVAILABLE"}"#,
             r#"{"code":0,"data":{}}"#,
         ];
-        let replies = statuses
-            .iter()
-            .flat_map(|&(status, _)| bodies.iter().map(move |body| (status, body.to_string())))
-            .collect();
+        let replies = statuses.iter().flat_map(|&(status, _)| {
+            bodies.iter().map(move |body| (status, body.to_string()))
+        }).collect();
         let (origin, seen) = test_relay::serve(replies).await;
         let client = Client::new(&origin, &origin, "d").unwrap();
         for (_, expected) in statuses {
             for body in bodies {
-                let err = client
-                    .payment_order_resume("mock", 42, None)
-                    .await
-                    .unwrap_err();
-                assert!(
-                    matches!(err, Error::RelayUnavailable(status) if status == expected),
-                    "HTTP {expected}, body {body:?}: {err:?}"
-                );
+                let err = client.payment_order_resume("mock", 42, None).await.unwrap_err();
+                assert!(matches!(err, Error::RelayUnavailable(status) if status == expected),
+                    "HTTP {expected}, body {body:?}: {err:?}");
             }
         }
         assert_eq!(seen.await.unwrap().len(), statuses.len() * bodies.len());
@@ -2004,39 +1418,19 @@ mod tests {
 
     #[tokio::test]
     async fn only_recognized_relay_errors_have_a_structured_wire_format() {
-        let codes = [
-            "IP_BLOCKED",
-            "PASSWORD_MANAGED_BY_PRIMARY",
-            "BALANCE_MANAGED_BY_PRIMARY",
-            "TOO_MANY_PENDING",
-            "ALIPAY_MOBILE_NOT_SUPPORTED",
-        ];
-        let (origin, seen) = test_relay::serve(
-            codes
-                .iter()
-                .map(|reason| {
-                    (
-                        "400 Bad Request",
-                        json!({"code":400, "reason":reason, "message":"raw"}).to_string(),
-                    )
-                })
-                .collect(),
-        )
-        .await;
+        let codes = ["IP_BLOCKED", "PASSWORD_MANAGED_BY_PRIMARY", "BALANCE_MANAGED_BY_PRIMARY",
+            "TOO_MANY_PENDING", "ALIPAY_MOBILE_NOT_SUPPORTED"];
+        let (origin, seen) = test_relay::serve(codes.iter().map(|reason| {
+            ("400 Bad Request", json!({"code":400, "reason":reason, "message":"raw"}).to_string())
+        }).collect()).await;
         let client = Client::new(&origin, &origin, "test-device").unwrap();
         for code in codes {
             let err = client.public_settings().await.unwrap_err();
             assert_ne!(err.to_string(), "raw");
-            assert_eq!(
-                serde_json::to_value(&err).unwrap(),
-                json!({"code":code, "message":err.to_string()})
-            );
+            assert_eq!(serde_json::to_value(&err).unwrap(), json!({"code":code, "message":err.to_string()}));
         }
         assert_eq!(seen.await.unwrap().len(), codes.len());
-        assert_eq!(
-            serde_json::to_value(Error::Api("legacy".into())).unwrap(),
-            "legacy"
-        );
+        assert_eq!(serde_json::to_value(Error::Api("legacy".into())).unwrap(), "legacy");
     }
 
     #[tokio::test]
@@ -2048,14 +1442,10 @@ mod tests {
             test_relay::ok(json!({"passkey_enabled": "true"})),
             test_relay::ok(json!({"passkey_enabled": null})),
             ("404 Not Found", "404 page not found".into()),
-        ])
-        .await;
+        ]).await;
         let client = Client::new(&origin, &origin, "test-device").unwrap();
         for expected in [true, false, false, false, false] {
-            assert_eq!(
-                client.public_settings().await.unwrap().passkey_enabled,
-                expected
-            );
+            assert_eq!(client.public_settings().await.unwrap().passkey_enabled, expected);
         }
         assert!(client.public_settings().await.is_err());
         for request in seen.await.unwrap() {
@@ -2075,10 +1465,7 @@ mod tests {
         let client = Client::new(&origin, &origin, "test-device").unwrap();
         let redirect_uri = "http://127.0.0.1:12345/callback";
         for refresh in [Some("dummy-refresh"), None] {
-            let (user, tokens) = client
-                .desktop_exchange("test-code", "test-verifier", redirect_uri)
-                .await
-                .unwrap();
+            let (user, tokens) = client.desktop_exchange("test-code", "test-verifier", redirect_uri).await.unwrap();
             assert_eq!(user.id, 3);
             assert_eq!(tokens.access_token, "dummy-access");
             assert_eq!(tokens.refresh_token.as_deref(), refresh);
@@ -2086,15 +1473,10 @@ mod tests {
         for request in seen.await.unwrap() {
             let (headers, body) = request.split_once("\r\n\r\n").unwrap();
             assert!(headers.starts_with("POST /api/v1/auth/desktop/exchange HTTP/1.1\r\n"));
-            assert!(headers
-                .lines()
-                .any(|line| line == format!("user-agent: {}", user_agent("test-device"))));
-            assert_eq!(
-                serde_json::from_str::<Value>(body).unwrap(),
-                json!({
+            assert!(headers.lines().any(|line| line == format!("user-agent: {}", user_agent("test-device"))));
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
                 "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
-                })
-            );
+            }));
         }
     }
 
@@ -2124,16 +1506,10 @@ mod tests {
             }
             _ = destination.accept() => panic!("refresh followed a cross-station redirect"),
         }
-        timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        let (origin, seen) =
-            test_relay::serve(vec![("403 Forbidden", "<html>restricted</html>".into())]).await;
+        timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        let (origin, seen) = test_relay::serve(vec![("403 Forbidden", "<html>restricted</html>".into())]).await;
         let client = Client::new(&origin, &origin, "test-device").unwrap();
-        assert!(
-            matches!(client.models("test").await, Err(Error::Coded { code, .. }) if code == "IP_BLOCKED")
-        );
+        assert!(matches!(client.models("test").await, Err(Error::Coded { code, .. }) if code == "IP_BLOCKED"));
         assert_eq!(seen.await.unwrap().len(), 1);
     }
 
@@ -2164,68 +1540,33 @@ mod tests {
                 }
                 _ = destination.accept() => panic!("desktop exchange followed {status}"),
             };
-            assert_eq!(
-                error.to_string(),
-                tr(
+            assert_eq!(error.to_string(), tr(
                 "中转站返回异常重定向，已中止登录",
                 "The relay returned an unexpected redirect; sign-in was aborted",
-                )
-            );
+            ));
             let request = relay.await.unwrap();
             assert!(request.starts_with("POST /api/v1/auth/desktop/exchange HTTP/1.1\r\n"));
             let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(body).unwrap(),
-                json!({
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
                 "code": "test-code", "code_verifier": "test-verifier", "redirect_uri": redirect_uri,
-                })
-            );
+            }));
         }
     }
 
     #[tokio::test]
     async fn desktop_exchange_localizes_relay_reasons_without_requiring_a_message() {
         let cases = [
-            (
-                "403 Forbidden",
-                "PASSKEY_DISABLED",
-                "当前中转站未开启 Passkey 登录",
-                "Passkey sign-in is not enabled on this relay",
-            ),
-            (
-                "401 Unauthorized",
-                "DESKTOP_AUTH_CODE_INVALID",
-                "授权已失效或已过期，请重新使用 Passkey 登录",
-                "Authorization expired or invalid. Please sign in with Passkey again.",
-            ),
-            (
-                "400 Bad Request",
-                "DESKTOP_AUTH_INVALID_REQUEST",
-                "桌面端授权参数无效，请重试",
-                "Invalid desktop authorization request. Please try again.",
-            ),
-            (
-                "403 Forbidden",
-                "BACKEND_MODE_ADMIN_ONLY",
-                "当前站点仅允许管理员登录",
-                "Only administrators can sign in right now",
-            ),
+            ("403 Forbidden", "PASSKEY_DISABLED", "当前中转站未开启 Passkey 登录", "Passkey sign-in is not enabled on this relay"),
+            ("401 Unauthorized", "DESKTOP_AUTH_CODE_INVALID", "授权已失效或已过期，请重新使用 Passkey 登录", "Authorization expired or invalid. Please sign in with Passkey again."),
+            ("400 Bad Request", "DESKTOP_AUTH_INVALID_REQUEST", "桌面端授权参数无效，请重试", "Invalid desktop authorization request. Please try again."),
+            ("403 Forbidden", "BACKEND_MODE_ADMIN_ONLY", "当前站点仅允许管理员登录", "Only administrators can sign in right now"),
         ];
-        let (origin, seen) = test_relay::serve(
-            cases
-                .iter()
-                .map(|(status, reason, _, _)| {
+        let (origin, seen) = test_relay::serve(cases.iter().map(|(status, reason, _, _)| {
             (*status, json!({"code": 400, "reason": reason}).to_string())
-                })
-                .collect(),
-        )
-        .await;
+        }).collect()).await;
         let client = Client::new(&origin, &origin, "test-device").unwrap();
         for (_, reason, zh, en) in cases {
-            let err = client
-                .desktop_exchange("test-code", "test-verifier", "test-uri")
-                .await
-                .unwrap_err();
+            let err = client.desktop_exchange("test-code", "test-verifier", "test-uri").await.unwrap_err();
             assert_eq!(err.to_string(), tr(zh, en));
             assert_eq!(desktop_auth_error(reason), Some((zh, en)));
         }
@@ -2241,38 +1582,21 @@ mod tests {
             "total": 1, "page": 2, "page_size": 10});
         let created = json!({"token": "dummy-pat", "agent_token": token});
         let (origin, seen) = test_relay::serve(vec![
-            test_relay::ok(json!([token])),
-            test_relay::ok(created.clone()),
-            test_relay::ok(token.clone()),
-            test_relay::ok(json!({"id": 7, "revoked": true})),
-            test_relay::ok(audit.clone()),
-        ])
-        .await;
+            test_relay::ok(json!([token])), test_relay::ok(created.clone()), test_relay::ok(token.clone()),
+            test_relay::ok(json!({"id": 7, "revoked": true})), test_relay::ok(audit.clone()),
+        ]).await;
         let c = Client::new(&origin, &origin, "d").unwrap();
         let create = json!({"name": "Example", "scopes": ["profile:read"], "expires_in_days": 7,
             "allowed_ips": ["127.0.0.1"], "source": "desktop_local_mcp"});
         let patch = json!({"allowed_ips": [], "scopes": ["keys:read"]});
         let list = c.agent_tokens_list("test-jwt").await.unwrap();
         assert_eq!(serde_json::to_value(list).unwrap(), json!([token]));
-        let result = c
-            .agent_token_create("test-jwt", &serde_json::from_value(create.clone()).unwrap())
-            .await
-            .unwrap();
+        let result = c.agent_token_create("test-jwt", &serde_json::from_value(create.clone()).unwrap()).await.unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), created);
-        let result = c
-            .agent_token_update(
-                "test-jwt",
-                7,
-                &serde_json::from_value(patch.clone()).unwrap(),
-            )
-            .await
-            .unwrap();
+        let result = c.agent_token_update("test-jwt", 7, &serde_json::from_value(patch.clone()).unwrap()).await.unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), token);
         c.agent_token_revoke("test-jwt", 7).await.unwrap();
-        let result = c
-            .agent_token_audit_logs("test-jwt", 7, 2, 10)
-            .await
-            .unwrap();
+        let result = c.agent_token_audit_logs("test-jwt", 7, 2, 10).await.unwrap();
         assert_eq!(serde_json::to_value(result).unwrap(), audit);
 
         let seen = seen.await.unwrap();
@@ -2284,9 +1608,7 @@ mod tests {
             "GET /api/v1/user/agent-tokens/7/audit-logs?page=2&page_size=10 HTTP/1.1",
         ]) {
             assert_eq!(request.lines().next(), Some(line));
-            assert!(request
-                .lines()
-                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-jwt")));
+            assert!(request.lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer test-jwt")));
         }
         for (index, expected) in [(1, create), (2, patch)] {
             let body = seen[index].split_once("\r\n\r\n").unwrap().1;
@@ -2298,23 +1620,15 @@ mod tests {
     fn agent_token_create_accepts_null_expiry_and_omitted_options() {
         let req: CreateAgentTokenRequest = serde_json::from_value(json!({
             "name": "Example", "scopes": ["keys:read"], "expires_in_days": null
-        }))
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(req).unwrap(),
-            json!({"name": "Example", "scopes": ["keys:read"]})
-        );
+        })).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), json!({"name": "Example", "scopes": ["keys:read"]}));
     }
 
     #[tokio::test]
     async fn agent_token_collection_reports_an_unsupported_relay() {
-        let (origin, _) =
-            test_relay::serve(vec![("404 Not Found", "404 page not found".into())]).await;
+        let (origin, _) = test_relay::serve(vec![("404 Not Found", "404 page not found".into())]).await;
         let c = Client::new(&origin, &origin, "d").unwrap();
-        assert!(matches!(
-            c.agent_tokens_list("test-jwt").await,
-            Err(Error::AgentTokensUnsupported)
-        ));
+        assert!(matches!(c.agent_tokens_list("test-jwt").await, Err(Error::AgentTokensUnsupported)));
     }
 
     #[tokio::test]
@@ -2352,20 +1666,35 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_gateway_token_does_not_follow_redirect_to_keys() {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let client = Client::new(&origin, &origin, "d").unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = test_relay::read_request(&mut socket).await;
-            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/v1/keys\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-            request
-        });
-        let error = client.desktop_gateway_token("access-jwt").await.unwrap_err();
-        assert!(!error.to_string().is_empty());
-        let request = timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
-        assert!(request.starts_with("POST /api/v1/desktop/gateway-token "));
+        use tokio::time::timeout;
+
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let client = Client::new(&origin, &origin, "d").unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut seen = vec![test_relay::read_request(&mut socket).await];
+                let redirect = format!(
+                    "HTTP/1.1 {status}\r\nLocation: /api/v1/keys\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(redirect.as_bytes()).await.unwrap();
+                drop(socket);
+                if let Ok(connection) = timeout(Duration::from_millis(300), listener.accept()).await {
+                    let (mut replay, _) = connection.unwrap();
+                    seen.push(test_relay::read_request(&mut replay).await);
+                    replay.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                }
+                seen
+            });
+            let result = timeout(Duration::from_secs(5), client.desktop_gateway_token("test-jwt")).await.unwrap();
+            let seen = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert_eq!(seen.iter().filter(|r| r.contains(" /api/v1/keys ")).count(), 0);
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].starts_with("POST /api/v1/desktop/gateway-token "));
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("重定向") || message.contains("redirect"));
+        }
     }
 
     // Must match desktopDeviceID in the relay's internal/service/session_binding.go.
@@ -2408,9 +1737,8 @@ mod tests {
     fn envelope_accepts_string_codes() {
         let e: Envelope = serde_json::from_str(r#"{"code":"UNAUTHORIZED","message":"x"}"#).unwrap();
         assert_eq!(e.code, -1);
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":401,"message":"invalid email or password","reason":"INVALID_CREDENTIALS"}"#,
-        )
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":401,"message":"invalid email or password","reason":"INVALID_CREDENTIALS"}"#)
                 .unwrap();
         assert_eq!(friendly(&e), "邮箱或密码不正确");
     }
@@ -2422,8 +1750,7 @@ mod tests {
         assert_eq!(empty.cf_access_client_id, None);
         assert_eq!(empty.cf_access_client_secret, None);
 
-        let fallback =
-            AdminConfig::resolve(None, Some("  "), None, None, Some("http://127.0.0.1:8080/"));
+        let fallback = AdminConfig::resolve(None, Some("  "), None, None, Some("http://127.0.0.1:8080/"));
         assert_eq!(fallback.origin, "http://127.0.0.1:8080");
 
         let stored = AdminConfig {
@@ -2439,34 +1766,22 @@ mod tests {
             Some("http://127.0.0.1:8080"),
         );
         assert_eq!(resolved.origin, "https://override.example");
-        assert_eq!(
-            resolved.cf_access_client_id.as_deref(),
-            Some("stored-id.access")
-        );
-        assert_eq!(
-            resolved.cf_access_client_secret.as_deref(),
-            Some("env-secret")
-        );
+        assert_eq!(resolved.cf_access_client_id.as_deref(), Some("stored-id.access"));
+        assert_eq!(resolved.cf_access_client_secret.as_deref(), Some("env-secret"));
 
         let dbg = format!("{resolved:?}");
         assert!(dbg.contains("[redacted]"));
         assert!(!dbg.contains("env-secret"));
 
         let c = Client::new("https://api.cloudborne.cn", "https://ops.example/", "d").unwrap();
-        assert_eq!(
-            c.admin_url("/users/3/balance"),
-            "https://ops.example/api/v1/admin/users/3/balance"
-        );
+        assert_eq!(c.admin_url("/users/3/balance"), "https://ops.example/api/v1/admin/users/3/balance");
     }
 
     #[tokio::test]
     async fn admin_calls_require_config_and_complete_access_headers() {
-        let unconfigured =
-            Client::with_admin("https://api.cloudborne.cn", AdminConfig::default(), "d").unwrap();
+        let unconfigured = Client::with_admin("https://api.cloudborne.cn", AdminConfig::default(), "d").unwrap();
         assert!(matches!(
-            unconfigured
-                .admin("jwt", Method::Get, "/users", &[], None)
-                .await,
+            unconfigured.admin("jwt", Method::Get, "/users", &[], None).await,
             Err(Error::Api(_))
         ));
 
@@ -2505,13 +1820,7 @@ mod tests {
         .unwrap();
 
         let ok_res = c
-            .admin(
-                "admin-jwt",
-                Method::Post,
-                "/users/3/balance",
-                &[],
-                Some(&json!({"amount": 1})),
-            )
+            .admin("admin-jwt", Method::Post, "/users/3/balance", &[], Some(&json!({"amount": 1})))
             .await
             .unwrap();
         assert_eq!(ok_res, json!({"items": []}));
@@ -2522,70 +1831,45 @@ mod tests {
         let requests = seen.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("POST /api/v1/admin/users/3/balance HTTP/1.1"));
-        assert!(requests[0]
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer admin-jwt")));
-        assert!(requests[0]
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case("cf-access-client-id: client-123.access")));
-        assert!(requests[0]
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case("cf-access-client-secret: secret-xyz")));
-        assert!(requests[0]
-            .lines()
-            .any(|l| l.to_ascii_lowercase().starts_with("idempotency-key: ")));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("authorization: Bearer admin-jwt")));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("cf-access-client-id: client-123.access")));
+        assert!(requests[0].lines().any(|l| l.eq_ignore_ascii_case("cf-access-client-secret: secret-xyz")));
+        assert!(requests[0].lines().any(|l| l.to_ascii_lowercase().starts_with("idempotency-key: ")));
     }
 
     #[test]
     fn lottery_errors_are_worded() {
         let e: Envelope =
-            serde_json::from_str(r#"{"code":409,"message":"x","reason":"LOTTERY_NO_CHESTS"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"code":409,"message":"x","reason":"LOTTERY_NO_CHESTS"}"#).unwrap();
         assert_eq!(friendly(&e), "没有可开启的宝箱");
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":409,"message":"x","reason":"LOTTERY_INSUFFICIENT_BALANCE"}"#,
-        )
-        .unwrap();
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":409,"message":"x","reason":"LOTTERY_INSUFFICIENT_BALANCE"}"#).unwrap();
         assert_eq!(friendly(&e), "余额不足，无法购买");
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":409,"message":"今日仅剩 3 个可购买","reason":"LOTTERY_BUY_SOLD_OUT"}"#,
-        )
-        .unwrap();
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":409,"message":"今日仅剩 3 个可购买","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
         assert_eq!(friendly(&e), "今日仅剩 3 个可购买");
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":409,"message":"今日宝箱已售罄","reason":"LOTTERY_BUY_SOLD_OUT"}"#,
-        )
-        .unwrap();
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":409,"message":"今日宝箱已售罄","reason":"LOTTERY_BUY_SOLD_OUT"}"#).unwrap();
         assert_eq!(friendly(&e), "今日宝箱已售罄");
     }
 
     #[test]
     fn redeem_errors_are_worded() {
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":409,"message":"redeem code already used","reason":"REDEEM_CODE_USED"}"#,
-        )
-        .unwrap();
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":409,"message":"redeem code already used","reason":"REDEEM_CODE_USED"}"#).unwrap();
         assert_eq!(friendly(&e), "这个兑换码已经用过了");
-        let e: Envelope = serde_json::from_str(
-            r#"{"code":404,"message":"redeem code not found","reason":"REDEEM_CODE_NOT_FOUND"}"#,
-        )
-        .unwrap();
+        let e: Envelope =
+            serde_json::from_str(r#"{"code":404,"message":"redeem code not found","reason":"REDEEM_CODE_NOT_FOUND"}"#).unwrap();
         assert_eq!(friendly(&e), "兑换码不存在，请检查后重试");
     }
 
     #[test]
     fn key_costs_ask_for_seven_days() {
-        assert_eq!(
-            key_costs_body(&[3, 4]),
-            json!({ "api_key_ids": [3, 4], "days": 7 })
-        );
+        assert_eq!(key_costs_body(&[3, 4]), json!({ "api_key_ids": [3, 4], "days": 7 }));
     }
 
     /// Answers each connection with `body` and reports the request line and Authorization header.
-    async fn mock_relay(
-        body: &'static str,
-        hits: usize,
-    ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+    async fn mock_relay(body: &'static str, hits: usize) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -2599,10 +1883,7 @@ mod tests {
                 let line = req.lines().next().unwrap_or_default().to_string();
                 let auth = req
                     .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("authorization: ")
-                            .or_else(|| l.strip_prefix("Authorization: "))
-                    })
+                    .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
                     .unwrap_or_default()
                     .to_string();
                 seen.push((line, auth));
@@ -2630,20 +1911,8 @@ mod tests {
         assert_eq!(list[0]["notify_mode"], "popup");
         c.announcement_read("acc", 18).await.unwrap();
         let seen = seen.await.unwrap();
-        assert_eq!(
-            seen[0],
-            (
-                "GET /api/v1/announcements HTTP/1.1".into(),
-                "Bearer acc".into()
-            )
-        );
-        assert_eq!(
-            seen[1],
-            (
-                "POST /api/v1/announcements/18/read HTTP/1.1".into(),
-                "Bearer acc".into()
-            )
-        );
+        assert_eq!(seen[0], ("GET /api/v1/announcements HTTP/1.1".into(), "Bearer acc".into()));
+        assert_eq!(seen[1], ("POST /api/v1/announcements/18/read HTTP/1.1".into(), "Bearer acc".into()));
     }
 
     // Announcement covers are served by the relay; the webview may load images from it and nowhere else remote.
@@ -2651,21 +1920,9 @@ mod tests {
     fn csp_lets_relay_images_load() {
         let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let csp = conf["app"]["security"]["csp"].as_str().unwrap();
-        let directive = |name: &str| {
-            csp.split(';')
-                .map(str::trim)
-                .find(|d| d.starts_with(name))
-                .unwrap()
-                .to_string()
-        };
-        assert_eq!(
-            directive("img-src"),
-            "img-src 'self' data: https://api.cloudborne.cn https://cn.cloudborne.cn"
-        );
-        assert_eq!(
-            directive("connect-src"),
-            "connect-src 'self' ipc: http://ipc.localhost"
-        );
+        let directive = |name: &str| csp.split(';').map(str::trim).find(|d| d.starts_with(name)).unwrap().to_string();
+        assert_eq!(directive("img-src"), "img-src 'self' data: https://api.cloudborne.cn https://cn.cloudborne.cn");
+        assert_eq!(directive("connect-src"), "connect-src 'self' ipc: http://ipc.localhost");
     }
 
     #[test]
@@ -2679,14 +1936,8 @@ mod tests {
         });
         let decoded: User = serde_json::from_value(user.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), user);
-        let legacy: User = serde_json::from_value(
-            json!({"id":1, "email":"user", "balance_notify_extra_emails":null}),
-        )
-        .unwrap();
-        assert!(
-            legacy.balance_notify_extra_emails.is_empty()
-                && legacy.balance_notify_threshold.is_none()
-        );
+        let legacy: User = serde_json::from_value(json!({"id":1, "email":"user", "balance_notify_extra_emails":null})).unwrap();
+        assert!(legacy.balance_notify_extra_emails.is_empty() && legacy.balance_notify_threshold.is_none());
         let group = json!({
             "id":1,"name":"G","description":"Group","platform":"openai","status":"active","rate_multiplier":1.0,
             "is_exclusive":true,"min_membership_tier":"gold","subscription_type":"standard",
@@ -2702,15 +1953,11 @@ mod tests {
     async fn keys_paginate_beyond_one_thousand_and_respect_server_page_caps() {
         let mut pages = Vec::new();
         for page in 0..6 {
-            let items: Vec<_> = (page * 200..((page + 1) * 200).min(1001))
-                .map(|id| json!({"id":id,"extra":true}))
-                .collect();
+            let items: Vec<_> = (page*200..((page+1)*200).min(1001)).map(|id| json!({"id":id,"extra":true})).collect();
             pages.push(test_relay::ok(json!({"total":1001,"items":items})));
         }
         for id in [1, 2] {
-            pages.push(test_relay::ok(
-                json!({"total":2,"items":[{"id":id,"name":"n","key":"mock"}]}),
-            ));
+            pages.push(test_relay::ok(json!({"total":2,"items":[{"id":id,"name":"n","key":"mock"}]})));
         }
         let (origin, seen) = test_relay::serve(pages).await;
         let c = Client::new(&origin, &origin, "d").unwrap();
@@ -2736,8 +1983,7 @@ mod tests {
     fn profile_role_defaults_to_empty() {
         let u: User = serde_json::from_value(json!({ "id": 1, "email": "a@b.c" })).unwrap();
         assert_eq!(u.role, "");
-        let u: User =
-            serde_json::from_value(json!({ "id": 1, "email": "a@b.c", "role": "admin" })).unwrap();
+        let u: User = serde_json::from_value(json!({ "id": 1, "email": "a@b.c", "role": "admin" })).unwrap();
         assert_eq!(u.role, "admin");
     }
 
