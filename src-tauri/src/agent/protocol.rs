@@ -903,10 +903,8 @@ impl Wire {
                 let mut message_blocks: Vec<(u64, Value)> = reply.redacted_thinking.iter()
                     .map(|(index, data)| (*index, json!({"type":"redacted_thinking","data":data})))
                     .chain(reply.thinking_blocks.iter().filter_map(|(index, (thinking, signature))| {
-                        if thinking.is_empty() { return None; }
-                        let mut block = json!({"type":"thinking","thinking":thinking});
-                        if !signature.is_empty() { block["signature"] = signature.clone().into(); }
-                        Some((*index, block))
+                        if signature.is_empty() { return None; }
+                        Some((*index, json!({"type":"thinking","thinking":thinking,"signature":signature})))
                     }))
                     .collect();
                 message_blocks.sort_by_key(|(index, _)| *index);
@@ -1070,10 +1068,21 @@ impl Reply {
                 }
                 let keep = CLOSE.len() - 1;
                 if self.inline_pending.len() > keep {
-                    let n = self.inline_pending.len() - keep;
-                    let reasoning = self.inline_pending[..n].to_owned();
-                    self.inline_pending.drain(..n);
-                    self.emit_reasoning(&reasoning, activity, emit);
+                    let suffix = (1..CLOSE.len())
+                        .rev()
+                        .find(|n| self.inline_pending.ends_with(&CLOSE[..*n]))
+                        .unwrap_or(0);
+                    let boundary = self.inline_pending.len().saturating_sub(suffix);
+                    if boundary > 0 {
+                        let boundary = self.inline_pending.floor_char_boundary(boundary);
+                        if boundary > 0 {
+                            let reasoning = self.inline_pending[..boundary].to_owned();
+                            self.inline_pending.drain(..boundary);
+                            self.emit_reasoning(&reasoning, activity, emit);
+                        }
+                    }
+                } else {
+                    break;
                 }
             } else if let Some(start) = self.inline_pending.find(OPEN) {
                 let visible = self.inline_pending[..start].to_owned();
@@ -1086,9 +1095,19 @@ impl Reply {
                 self.inline_think = true;
             } else {
                 if let Some(pos) = self.inline_pending.rfind('<') {
-                    let visible = self.inline_pending[..pos].to_owned();
-                    self.inline_pending.drain(..pos);
-                    if !visible.is_empty() {
+                    let tail_len = self.inline_pending.len() - pos;
+                    let is_open_prefix = OPEN.starts_with(&self.inline_pending[pos..]);
+                    if is_open_prefix {
+                        let visible = self.inline_pending[..pos].to_owned();
+                        self.inline_pending.drain(..pos);
+                        if !visible.is_empty() {
+                            activity.text("responding", &visible);
+                            self.text.push_str(&visible);
+                            emit("agent_message", &visible);
+                        }
+                        if self.inline_pending.len() == tail_len { break; }
+                    } else {
+                        let visible = std::mem::take(&mut self.inline_pending);
                         activity.text("responding", &visible);
                         self.text.push_str(&visible);
                         emit("agent_message", &visible);
@@ -1391,6 +1410,28 @@ mod tests {
     }
 
     #[test]
+    fn inline_think_handles_utf8_chunks_and_flushes_generic_text_immediately() {
+        let (ch, _events) = activities();
+        let mut activity = Activity::new(&ch);
+        let mut reply = Reply::default();
+        let mut out = Vec::new();
+        for chunk in ["<think>正在思", "考中文内容</think>回答"] {
+            reply.inline_content(chunk, &mut activity, &mut |kind, text| out.push((kind, text.to_owned())));
+        }
+        reply.finish_inline(&mut activity, &mut |kind, text| out.push((kind, text.to_owned())));
+        assert_eq!(reply.reasoning, "正在思考中文内容");
+        assert_eq!(reply.text, "回答");
+        assert!(!reply.text.contains("<think>") && !reply.text.contains("</think>"));
+
+        let mut generic = Reply::default();
+        let mut streamed = Vec::new();
+        generic.inline_content("Vec<String> done", &mut activity, &mut |kind, text| streamed.push((kind, text.to_owned())));
+        assert_eq!(generic.text, "Vec<String> done");
+        assert!(streamed.iter().any(|(kind, text)| *kind == "agent_message" && text == "Vec<String> done"));
+        assert!(generic.inline_pending.is_empty());
+    }
+
+    #[test]
     fn messages_replay_redacted_thinking_blocks() {
         let (ch, _events) = activities();
         let mut activity = Activity::new(&ch);
@@ -1401,6 +1442,22 @@ mod tests {
         reply.calls.get_mut(&1).unwrap().args = "{}".into();
         Wire::Messages.follow(&mut history, &reply, &["ok".into()]).unwrap();
         assert_eq!(history[0]["content"][0], json!({"type":"redacted_thinking","data":"opaque"}));
+    }
+
+    #[test]
+    fn messages_follow_replays_only_signed_thinking_with_redacted_blocks_in_index_order() {
+        let mut reply = Reply::default();
+        reply.thinking_blocks.insert(0, (String::new(), "sig-empty-text".into()));
+        reply.thinking_blocks.insert(1, ("unsigned".into(), String::new()));
+        reply.redacted_thinking.insert(2, "opaque".into());
+        reply.thinking_blocks.insert(3, ("signed".into(), "sig".into()));
+        reply.calls.insert(4, Call { id: "tool".into(), name: "exec".into(), args: "{}".into(), ..Default::default() });
+        let mut history = Vec::new();
+        Wire::Messages.follow(&mut history, &reply, &["ok".into()]).unwrap();
+        assert_eq!(history[0]["content"][0], json!({"type":"thinking","thinking":"","signature":"sig-empty-text"}));
+        assert_eq!(history[0]["content"][1], json!({"type":"redacted_thinking","data":"opaque"}));
+        assert_eq!(history[0]["content"][2], json!({"type":"thinking","thinking":"signed","signature":"sig"}));
+        assert!(history[0]["content"].as_array().unwrap().iter().all(|block| block["thinking"] != "unsigned"));
     }
 
     #[test]

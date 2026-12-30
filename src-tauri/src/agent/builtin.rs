@@ -559,7 +559,8 @@ impl Turn<'_> {
                 system_work = self.work.clone();
             }
             let mut reasoning = uid();
-            let mut reasoning_started = Instant::now();
+            let stream_started = Instant::now();
+            let mut reasoning_started = stream_started;
             let mut reasoning_active = false;
             let message = uid();
             let reply_result = tokio::select! {
@@ -590,7 +591,9 @@ impl Turn<'_> {
                         "reasoning" => {
                             if !reasoning_active {
                                 reasoning = uid();
-                                reasoning_started = Instant::now();
+                                reasoning_started = if self.session.turns.last().is_some_and(|turn| {
+                                    !turn.items.iter().any(|item| item["type"] == "reasoning")
+                                }) { stream_started } else { Instant::now() };
                                 reasoning_active = true;
                             }
                             appserver::append(self.session, self.ch, &reasoning, "reasoning", "text", text);

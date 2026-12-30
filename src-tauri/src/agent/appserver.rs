@@ -119,6 +119,14 @@ pub fn convert(item: &Value, done: bool, ms: Option<i64>) -> Option<Value> {
                         if scrubbed.len() <= 16 * 1024 {
                             change["diff"] = scrubbed.into();
                         }
+                        for (key, marker) in [("additions", '+'), ("deletions", '-')] {
+                            if c.get(key).and_then(Value::as_u64).is_none() {
+                                let count = diff.lines().filter(|line| {
+                                    line.starts_with(marker) && !line.starts_with(if marker == '+' { "+++" } else { "---" })
+                                }).count();
+                                change[key] = count.into();
+                            }
+                        }
                     }
                     for key in ["additions", "deletions"] {
                         if let Some(count) = c.get(key).and_then(Value::as_u64) {
@@ -581,6 +589,9 @@ mod tests {
         .unwrap();
         assert_eq!(f["changes"], json!([{"path": "/a", "kind": "add", "diff": "+x", "additions": 1, "deletions": 0}, {"path": "/b", "kind": "update"}]));
         assert_eq!(f["status"], "completed");
+        let derived = convert(&json!({"type":"fileChange","id":"f2","changes":[{"path":"/c","diff":"--- a/c\n+++ b/c\n-old\n+new\n context"}]}), true, None).unwrap();
+        assert_eq!(derived["changes"][0]["additions"], 1);
+        assert_eq!(derived["changes"][0]["deletions"], 1);
 
         assert_eq!(convert(&json!({"type": "webSearch", "id": "w", "query": "q"}), true, None).unwrap()["query"], "q");
         assert_eq!(convert(&json!({"type": "mcpToolCall", "id": "t", "server": "s", "tool": "x", "status": "failed", "arguments": {}}), true, None).unwrap()["status"], "failed");
