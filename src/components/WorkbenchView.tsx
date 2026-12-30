@@ -1,26 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { isScratchWorkdir } from '../agent';
 import { api, errorText } from '../api';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n } from '../i18n';
 import { formatMentionToken } from '../mention';
 import { buildPriceTable, type ModelPricePerMillion } from '../turnUsage';
 import type { Updater } from '../update';
 import type { Agent } from '../useAgent';
+import { CloudborneCodeHero } from './CloudborneCodeHero';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
 import { FloatingMenu } from './FloatingMenu';
-import { Icon, type IconName } from './Icon';
+import { Icon } from './Icon';
 import { InspectorDrawer, type InspectorTab } from './InspectorDrawer';
-import { Logo } from './Logo';
+import { LiveStepsBar } from './LiveStepsBar';
+import { MemoryModal } from './MemoryModal';
 import { SessionUsageBar } from './SessionUsageBar';
 import { TotpStepUpDialog } from './TotpStepUpDialog';
 import { UpdateButton } from './UpdateButton';
-
-const CODING_CASES: { icon: IconName; titleKey: MessageKey; promptKey: MessageKey }[] = [
-  { icon: 'layers', titleKey: 'wb.case1Title', promptKey: 'wb.case1' },
-  { icon: 'code', titleKey: 'wb.case2Title', promptKey: 'wb.case2' },
-  { icon: 'bolt', titleKey: 'wb.case3Title', promptKey: 'wb.case3' },
-];
 
 function basenameOf(p: string | null | undefined): string {
   if (!p) return '';
@@ -50,6 +46,8 @@ export function WorkbenchView({
   const [focusDiffFile, setFocusDiffFile] = useState<{ seq: number; path: string } | null>(null);
   const [focusOpenFile, setFocusOpenFile] = useState<{ seq: number; path: string } | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [compactingId, setCompactingId] = useState<string | null>(null);
   const [gitChangedCount, setGitChangedCount] = useState(0);
   const [priceTable, setPriceTable] = useState<Map<string, ModelPricePerMillion> | null>(null);
   const toolbarRef = useRef<HTMLElement>(null);
@@ -280,6 +278,26 @@ export function WorkbenchView({
     }
   }, [agent, session?.id, onToast, t]);
 
+  const handleCompactSession = useCallback(
+    async (targetId: string | null | undefined) => {
+      if (!targetId || compactingId) return;
+      setCompactingId(targetId);
+      try {
+        const res = await agent.compactSession(targetId);
+        if (res && res.compacted_turns > 0) {
+          onToast(t('compact.doneToast', { n: res.compacted_turns }));
+        } else {
+          onToast(t('compact.nothingToCompact'));
+        }
+      } catch (e) {
+        onToast(errorText(e, t('common.genericError')));
+      } finally {
+        setCompactingId((cur) => (cur === targetId ? null : cur));
+      }
+    },
+    [agent, compactingId, onToast, t],
+  );
+
   const stepUpModal = agent.pendingStepUp && (
     <TotpStepUpDialog onClose={agent.cancelStepUp} onVerified={agent.retryStepUp} />
   );
@@ -389,6 +407,16 @@ export function WorkbenchView({
           )}
           <button
             type="button"
+            className={`cb-wb-tool-btn ${memoryOpen ? 'is-on' : ''}`}
+            title={t('memory.title')}
+            onClick={() => setMemoryOpen(true)}
+          >
+            <Icon name="brain" className="size-3.5" />
+            <span className="cb-wb-toolbar-label">{t('memory.btn')}</span>
+          </button>
+
+          <button
+            type="button"
             className={`cb-wb-tool-btn ${agent.splitOpen ? 'is-on' : ''}`}
             title={agent.splitOpen ? t('wb.splitClose') : t('wb.splitToggle')}
             onClick={() => agent.setSplitOpen(!agent.splitOpen)}
@@ -444,24 +472,9 @@ export function WorkbenchView({
           {!session || session.turns.length === 0 ? (
             <div className="task-empty">
               <div className="task-empty-column">
-                <div className="cb-wb-hero rise" style={{ '--i': 0 } as CSSProperties}>
-                  <span className="cb-wb-hero-mark" aria-hidden>
-                    <Logo id="cloudborne" className="size-6" />
-                  </span>
-                  <h1>{t('wb.heroTitle')}</h1>
-                  <button
-                    type="button"
-                    className={`cb-wb-hero-folder ${realWorkdir ? 'is-bound' : ''}`}
-                    onClick={() => void pickFolder()}
-                  >
-                    <Icon name="folder" className="size-3.5 shrink-0" />
-                    <span className="max-w-[220px] truncate">
-                      {realWorkdir ? basenameOf(realWorkdir) : t('wb.pickFolder')}
-                    </span>
-                  </button>
-                </div>
+                <CloudborneCodeHero style={{ '--i': 0 } as CSSProperties} />
 
-                <div className="rise mt-5 min-w-0" style={{ '--i': 1 } as CSSProperties}>
+                <div className="rise mt-6 min-w-0" style={{ '--i': 1 } as CSSProperties}>
                   {agent.modelsError || agent.models?.models.length === 0 ? (
                     <div className="card p-5 text-center">
                       <p className="text-[13px] text-ink-3">{agent.modelsError || t('agent.noModels')}</p>
@@ -475,23 +488,16 @@ export function WorkbenchView({
                       </button>
                     </div>
                   ) : (
-                    <Composer agent={agent} continuing={false} slot="primary" workdir={realWorkdir} />
+                    <Composer
+                      agent={agent}
+                      continuing={false}
+                      slot="primary"
+                      workdir={realWorkdir}
+                      onOpenMemory={() => setMemoryOpen(true)}
+                      onNewTask={() => void agent.select(null)}
+                      onToast={onToast}
+                    />
                   )}
-                </div>
-
-                <div className="cb-wb-starters">
-                  {CODING_CASES.map((item, i) => (
-                    <button
-                      key={item.promptKey}
-                      type="button"
-                      className="cb-wb-starter rise"
-                      style={{ '--i': i + 2 } as CSSProperties}
-                      onClick={() => agent.setDraft((d) => ({ ...d, text: t(item.promptKey) }))}
-                    >
-                      <Icon name={item.icon} className="size-3.5 shrink-0" />
-                      <span>{t(item.titleKey)}</span>
-                    </button>
-                  ))}
                 </div>
               </div>
             </div>
@@ -516,8 +522,25 @@ export function WorkbenchView({
                 isPrimary
               />
               <div className="composer-dock">
-                <SessionUsageBar session={session} activeModel={agent.model} priceTable={priceTable} />
-                <Composer agent={agent} continuing slot="primary" workdir={realWorkdir} />
+                <LiveStepsBar session={session} running={primaryRunning} />
+                <SessionUsageBar
+                  session={session}
+                  activeModel={agent.model}
+                  priceTable={priceTable}
+                  compacting={compactingId === session.id}
+                  canCompact={!primaryBusy}
+                  onCompact={() => void handleCompactSession(session.id)}
+                />
+                <Composer
+                  agent={agent}
+                  continuing
+                  slot="primary"
+                  workdir={realWorkdir}
+                  onOpenMemory={() => setMemoryOpen(true)}
+                  onCompact={() => void handleCompactSession(session.id)}
+                  onNewTask={() => void agent.select(null)}
+                  onToast={onToast}
+                />
               </div>
             </div>
           )}
@@ -535,7 +558,16 @@ export function WorkbenchView({
                     </span>
                     <p>{t('wb.splitEmpty')}</p>
                   </div>
-                  <Composer agent={agent} continuing={false} slot="split" sessionId={null} workdir={splitWorkdir} />
+                  <Composer
+                    agent={agent}
+                    continuing={false}
+                    slot="split"
+                    sessionId={null}
+                    workdir={splitWorkdir}
+                    onOpenMemory={() => setMemoryOpen(true)}
+                    onNewTask={() => void agent.selectSplit(null)}
+                    onToast={onToast}
+                  />
                   {agent.summaries.filter((s) => !s.archived && s.id !== agent.currentId).length > 0 && (
                     <div className="mt-3.5 flex flex-wrap justify-center gap-1.5">
                       {agent.summaries
@@ -587,8 +619,26 @@ export function WorkbenchView({
                   isPrimary={false}
                 />
                 <div className="composer-dock">
-                  <SessionUsageBar session={splitSession} activeModel={agent.splitModel} priceTable={priceTable} />
-                  <Composer agent={agent} continuing slot="split" sessionId={splitSession.id} workdir={splitWorkdir} />
+                  <LiveStepsBar session={splitSession} running={splitRunning} />
+                  <SessionUsageBar
+                    session={splitSession}
+                    activeModel={agent.splitModel}
+                    priceTable={priceTable}
+                    compacting={compactingId === splitSession.id}
+                    canCompact={!splitBusy}
+                    onCompact={() => void handleCompactSession(splitSession.id)}
+                  />
+                  <Composer
+                    agent={agent}
+                    continuing
+                    slot="split"
+                    sessionId={splitSession.id}
+                    workdir={splitWorkdir}
+                    onOpenMemory={() => setMemoryOpen(true)}
+                    onCompact={() => void handleCompactSession(splitSession.id)}
+                    onNewTask={() => void agent.selectSplit(null)}
+                    onToast={onToast}
+                  />
                 </div>
               </div>
             )}
@@ -634,6 +684,13 @@ export function WorkbenchView({
       </div>
 
       {stepUpModal}
+
+      <MemoryModal
+        open={memoryOpen}
+        workdir={realWorkdir}
+        onClose={() => setMemoryOpen(false)}
+        onToast={onToast}
+      />
     </div>
   );
 }

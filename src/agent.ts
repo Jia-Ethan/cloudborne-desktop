@@ -1,5 +1,42 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 
+export type PermissionMode = 'ask' | 'workspace' | 'full';
+export const PERMISSION_MODES: readonly PermissionMode[] = ['ask', 'workspace', 'full'];
+
+export interface TextAttachment {
+  name: string;
+  content: string;
+  mime?: string;
+}
+
+export interface SkillInfo {
+  id: string;
+  name: string;
+  description: string;
+  description_zh?: string | null;
+  source: 'project' | 'cloudborne' | 'claude' | 'codex' | 'agents';
+  path: string;
+}
+
+export interface MemorySnapshot {
+  global: string;
+  project: string;
+  project_name?: string | null;
+  has_project: boolean;
+}
+
+export interface CompactSessionResult {
+  summary: string;
+  compacted_turns: number;
+  session: Session;
+}
+
+export interface WebSearchResultItem {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 /** A question the agent asked mid-turn (Codex's request_user_input). */
 export interface Question {
   id: string;
@@ -46,7 +83,10 @@ export type AgentItem =
       status: 'in_progress' | 'completed' | 'failed';
     }
   | { id: string; type: 'mcp_tool_call'; server: string; tool: string; status: 'in_progress' | 'completed' | 'failed' }
-  | { id: string; type: 'web_search'; query: string }
+  | { id: string; type: 'web_search'; query: string; results?: WebSearchResultItem[] }
+  | { id: string; type: 'subagent'; role: string; task: string; status: 'in_progress' | 'completed' | 'failed'; summary?: string }
+  | { id: string; type: 'memory_update'; scope: 'global' | 'project'; summary: string }
+  | { id: string; type: 'compaction'; compacted_turns: number; summary: string }
   | { id: string; type: 'todo_list'; items: { text: string; completed: boolean }[] }
   | {
       id: string;
@@ -144,6 +184,8 @@ export interface Turn {
   prompt: string;
   /** Data URLs of attached screenshots, for display only. */
   images: string[];
+  /** Attached text/code files sent with this turn. */
+  attachments?: TextAttachment[];
   /** The model used for this turn (persisted by backend). */
   model?: string | null;
   items: AgentItem[];
@@ -174,6 +216,8 @@ export interface Session {
   workdir_is_scratch?: boolean;
   harness?: string | null;
   model?: string | null;
+  compacted_summary?: string | null;
+  compacted_through_turn?: number | null;
 }
 
 export type SessionSummary = Pick<
@@ -224,6 +268,7 @@ export interface QueuedSteerItem {
   id: string;
   prompt: string;
   images: Attachment[];
+  attachments?: TextAttachment[];
   createdAt: number;
   backendAccepted?: boolean;
 }
@@ -269,12 +314,21 @@ export const agentApi = {
   mergeWorktree: (session: string, deleteAfter = true) =>
     invoke<WorktreeMergeResult>('agent_merge_worktree', { session, deleteAfter }),
   removeWorktree: (session: string) => invoke<SessionSummary>('agent_remove_worktree', { session }),
+  listSkills: (workdir?: string | null) =>
+    invoke<SkillInfo[]>('agent_list_skills', { workdir: workdir ?? null }),
+  memoryGet: (workdir?: string | null) =>
+    invoke<MemorySnapshot>('agent_memory_get', { workdir: workdir ?? null }),
+  memorySave: (scope: 'global' | 'project', workdir: string | null, content: string) =>
+    invoke<MemorySnapshot>('agent_memory_save', { scope, workdir, content }),
+  compactSession: (session: string) =>
+    invoke<CompactSessionResult>('agent_compact_session', { session }),
   /** Starts a turn; returns the session id (new when `session` is null). */
   send: (
     opts: {
       session: string;
       prompt: string;
       images: Attachment[];
+      attachments?: TextAttachment[];
       model: string;
       effort: Effort;
       lang: string;
@@ -282,6 +336,7 @@ export const agentApi = {
       workdir?: string | null;
       use_worktree?: boolean;
       clarify?: boolean;
+      permission_mode?: PermissionMode;
     },
     onEvent: (e: AgentEvent) => void,
   ) => {
@@ -297,6 +352,7 @@ export const agentApi = {
     id: string;
     prompt: string;
     images: Attachment[];
+    attachments?: TextAttachment[];
     interrupt?: boolean;
   }) => invoke<{ accepted: boolean }>('agent_steer', { options: opts }),
   cancelSteer: (session: string, steerId: string) =>
@@ -334,7 +390,14 @@ function inferActivityFromItem(
       }
       return prev;
     case 'web_search':
-      return { phase: 'exploring', tool: 'web_fetch', target: item.query, streamed_chars: chars };
+      return { phase: 'exploring', tool: item.results ? 'web_search' : 'web_fetch', target: item.query, streamed_chars: chars };
+    case 'subagent':
+      if (item.status === 'in_progress') {
+        return { phase: 'exploring', tool: 'subagent', target: item.task, streamed_chars: chars };
+      }
+      return prev;
+    case 'memory_update':
+      return { phase: 'thinking', tool: 'memory_write', target: item.summary, streamed_chars: chars };
     case 'reasoning':
       if (item.status === 'in_progress') {
         return { phase: 'thinking', streamed_chars: Math.max(chars, item.text.length) };

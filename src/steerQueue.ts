@@ -1,6 +1,7 @@
-import type { Attachment, Effort, QueuedSteerItem } from './agent';
+import type { Attachment, Effort, PermissionMode, QueuedSteerItem, TextAttachment } from './agent';
 
 export const MAX_ATTACHMENTS_PER_TURN = 4;
+export const MAX_TEXT_ATTACHMENTS_PER_TURN = 6;
 
 export interface SteerRoutingSnapshot {
   harness: string;
@@ -8,6 +9,7 @@ export interface SteerRoutingSnapshot {
   effort: Effort;
   workdir: string | null;
   clarify: boolean;
+  permissionMode?: PermissionMode;
   slot: 'primary' | 'split';
 }
 
@@ -39,7 +41,7 @@ export type SettleTurnOutcome =
   | { kind: 'idle' }
   | { kind: 'auto_send'; next: SteerQueueEntry }
   | { kind: 'wait_head_ipc' }
-  | { kind: 'restore_draft'; text: string; images: Attachment[] };
+  | { kind: 'restore_draft'; text: string; images: Attachment[]; attachments?: TextAttachment[] };
 
 interface ProgrammaticInterrupt {
   runToken: number;
@@ -218,6 +220,7 @@ export class SteerQueueController {
         id: e.id,
         prompt: e.prompt,
         images: e.images,
+        attachments: e.attachments,
         createdAt: e.createdAt,
         backendAccepted: e.delivery === 'backend',
       }));
@@ -256,6 +259,7 @@ export class SteerQueueController {
       id: string;
       prompt: string;
       images: Attachment[];
+      attachments?: TextAttachment[];
       createdAt: number;
       interrupt: boolean;
       routing: SteerRoutingSnapshot;
@@ -270,6 +274,7 @@ export class SteerQueueController {
       orderSeq: ++this.entrySeq,
       prompt: item.prompt,
       images: item.images,
+      attachments: item.attachments,
       createdAt: item.createdAt,
       backendAccepted: false,
       delivery: 'pending_ipc',
@@ -523,17 +528,22 @@ export class SteerQueueController {
 
     const prompts: string[] = [];
     const images: Attachment[] = [];
+    const attachments: TextAttachment[] = [];
     const budget = Math.max(0, MAX_ATTACHMENTS_PER_TURN - existingDraftImagesCount);
     const overflow = remaining.filter((entry) => {
       if (images.length + entry.images.length > budget) return true;
+      if (entry.attachments?.length && attachments.length + entry.attachments.length > MAX_TEXT_ATTACHMENTS_PER_TURN) {
+        return true;
+      }
       if (entry.prompt) prompts.push(entry.prompt);
       images.push(...entry.images);
+      if (entry.attachments?.length) attachments.push(...entry.attachments);
       return false;
     });
     if (overflow.length) st.queues.set(sessionId, overflow);
     else st.queues.delete(sessionId);
-    return prompts.length || images.length
-      ? { kind: 'restore_draft', text: prompts.join('\n'), images }
+    return prompts.length || images.length || attachments.length
+      ? { kind: 'restore_draft', text: prompts.join('\n'), images, ...(attachments.length ? { attachments } : {}) }
       : { kind: 'idle' };
   }
 

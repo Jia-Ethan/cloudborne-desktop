@@ -9,17 +9,22 @@ import {
   type AgentEvent,
   type AgentModels,
   type Attachment,
+  type CompactSessionResult,
   type Effort,
   type HarnessInfo,
+  type PermissionMode,
   type QueuedSteerItem,
   type Session,
   type SessionPatch,
   type SessionSummary,
+  type SkillInfo,
+  type TextAttachment,
   type Turn,
 } from './agent';
 import { errorCode, errorText } from './api';
 import {
   MAX_ATTACHMENTS_PER_TURN,
+  MAX_TEXT_ATTACHMENTS_PER_TURN,
   SteerQueueController,
   type SteerQueueEntry,
 } from './steerQueue';
@@ -31,6 +36,7 @@ const SPLIT_HARNESS_KEY = 'cloudborne.agent.splitHarness';
 const WORKDIR_KEY = 'cloudborne.agent.workdir';
 const RECENT_WORKDIRS_KEY = 'cloudborne.agent.recentDirs';
 const CLARIFY_KEY = 'cloudborne.agent.clarify';
+const PERMISSION_KEY = 'cloudborne.agent.permission';
 const EFFORT_KEY = 'cloudborne.agent.effort';
 const NEW_TASK = '';
 const EMPTY_DRAFT: Draft = { text: '', images: [] };
@@ -96,6 +102,22 @@ function loadClarifyPref(accountKey: string | number | null): boolean {
   }
 }
 
+export function normalizePermissionMode(raw: string | null | undefined): PermissionMode {
+  if (raw === 'ask' || raw === 'workspace' || raw === 'full') return raw;
+  return 'workspace';
+}
+
+export function loadPermissionPref(accountKey: string | number | null): PermissionMode {
+  if (!accountKey) return 'workspace';
+  try {
+    return normalizePermissionMode(
+      localStorage.getItem(`${PERMISSION_KEY}.${accountKey}`) ?? localStorage.getItem(PERMISSION_KEY),
+    );
+  } catch {
+    return 'workspace';
+  }
+}
+
 export function loadRecentWorkdirs(accountKey: string | number | null): string[] {
   if (!accountKey) return [];
   try {
@@ -137,6 +159,8 @@ const FALLBACK_HARNESSES: HarnessInfo[] = [
 export interface Draft {
   text: string;
   images: Attachment[];
+  /** Attached text/code documents sent alongside the prompt. */
+  files?: TextAttachment[];
   /** Pinned workdir snapshot for a new-task draft once `@file` mentions are chosen (H01). */
   workdir?: string | null;
 }
@@ -169,6 +193,33 @@ export function pickPreferredDefaultModel(m: AgentModels, preferred?: string | n
   const anyDs = m.models.find((id) => id.toLowerCase().startsWith('deepseek'));
   if (anyDs) return anyDs;
   return m.models[0] ?? '';
+}
+
+/**
+ * Resolves the active model for a new task or loaded session:
+ * - Opening a historical session honors its saved session model when still served.
+ * - Otherwise (startup / new task / harness switch), always restores the user's
+ *   last explicitly remembered model before falling back to the catalog default.
+ */
+export function resolveCatalogModel(opts: {
+  catalog: AgentModels;
+  sessionPreferred?: string | null;
+  sessionMatches?: boolean;
+  saved?: string | null;
+  current?: string | null;
+  isNewTask?: boolean;
+}): string {
+  const { catalog, sessionPreferred, sessionMatches = true, saved, current, isNewTask = false } = opts;
+  if (!isNewTask && sessionMatches && isSessionModelAvailable(catalog, sessionPreferred)) {
+    return sessionPreferred;
+  }
+  if (saved && isSessionModelAvailable(catalog, saved)) {
+    return saved;
+  }
+  if (!isNewTask && current && catalog.models.includes(current)) {
+    return current;
+  }
+  return pickPreferredDefaultModel(catalog);
 }
 
 /** Resolves effective harness & workdir for continuing vs creating a session (preserves legacy null workdir). */
@@ -246,12 +297,14 @@ export interface PendingAgentStepUp {
   sessionId: string;
   prompt: string;
   images: Attachment[];
+  attachments?: TextAttachment[];
   model: string;
   effort: Effort;
   harness: string;
   workdir: string | null;
   useWorktree: boolean;
   clarify: boolean;
+  permissionMode: PermissionMode;
   accountKey: string | number | null;
   slot: 'primary' | 'split';
   background?: boolean;
@@ -262,6 +315,7 @@ export interface PendingAgentStepUp {
 function useModelCatalog(
   slot: 'primary' | 'split',
   station: string,
+  accountKeyRef: { current: string | number | null },
   sessionIdRef: { current: string | null },
 ) {
   const split = slot === 'split';
@@ -278,12 +332,21 @@ function useModelCatalog(
   const loading = useRef(false);
 
   const savedModel = useCallback((key: string, target: string) => {
-    const primary = localStorage.getItem(`${MODEL_KEY}.${key}.${target}`);
-    return split
-      ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}`) ?? primary ??
-        localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}`) ?? localStorage.getItem(`${MODEL_KEY}.${key}`)
-      : primary ?? localStorage.getItem(`${MODEL_KEY}.${key}`) ?? localStorage.getItem(MODEL_KEY);
-  }, [split]);
+    const scope = accountKeyRef.current;
+    const scopedPrimary = scope ? localStorage.getItem(`${MODEL_KEY}.${scope}.${target}`) : null;
+    const primary = scopedPrimary ?? localStorage.getItem(`${MODEL_KEY}.${key}.${target}`);
+    if (split) {
+      const scopedSplit = scope ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${scope}.${target}`) : null;
+      return (
+        scopedSplit ??
+        localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}`) ??
+        primary ??
+        localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}`) ??
+        localStorage.getItem(`${MODEL_KEY}.${key}`)
+      );
+    }
+    return primary ?? localStorage.getItem(`${MODEL_KEY}.${key}`) ?? localStorage.getItem(MODEL_KEY);
+  }, [split, accountKeyRef]);
 
   const reset = useCallback((target: string) => {
     request.current++;
@@ -315,12 +378,17 @@ function useModelCatalog(
         setLoaded(loadedRef.current);
         const matches = expectedSession === undefined || sessionIdRef.current === expectedSession;
         const saved = savedModel(key, target);
-        setModel((cur) => {
-          if (matches && isSessionModelAvailable(catalog, preferred)) return preferred;
-          if (saved && catalog.models.includes(saved)) return saved;
-          if (cur && catalog.models.includes(cur)) return cur;
-          return pickPreferredDefaultModel(catalog);
-        });
+        const isNewTask = expectedSession === null && !preferred;
+        setModel((cur) =>
+          resolveCatalogModel({
+            catalog,
+            sessionPreferred: preferred,
+            sessionMatches: matches,
+            saved,
+            current: cur,
+            isNewTask,
+          }),
+        );
       }).catch((e) => {
         if (id !== request.current) return;
         loading.current = false;
@@ -341,11 +409,14 @@ function useModelCatalog(
     request.current++;
     loading.current = false;
     const saved = savedModel(key, target);
-    setModel((cur) => {
-      if (cur && catalog.models.includes(cur)) return cur;
-      if (saved && catalog.models.includes(saved)) return saved;
-      return pickPreferredDefaultModel(catalog);
-    });
+    setModel((cur) =>
+      resolveCatalogModel({
+        catalog,
+        saved,
+        current: cur,
+        isNewTask: true,
+      }),
+    );
   }, [catalogFor, reload, savedModel]);
 
   const catalogForSteer = useCallback((target: string, key: string) => {
@@ -374,6 +445,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [workdir, setWorkdirState] = useState<string | null>(() => loadScopedWorkdir(accountKey));
   const [recentWorkdirs, setRecentWorkdirs] = useState<string[]>(() => loadRecentWorkdirs(accountKey));
   const [clarify, setClarifyState] = useState<boolean>(() => loadClarifyPref(accountKey));
+  const [permissionMode, setPermissionModeState] = useState<PermissionMode>(() => loadPermissionPref(accountKey));
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [useWorktree, setUseWorktree] = useState(false);
   const [pendingWorktrees, setPendingWorktrees] = useState<ReadonlySet<string>>(new Set());
 
@@ -406,17 +479,17 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   summariesRef.current = summaries;
   const openRef = useRef(open);
   openRef.current = open;
+  const accountKeyRef = useRef(accountKey);
+  accountKeyRef.current = accountKey;
   const {
     harness, harnessRef, models, model, error: modelsError, setModel: setModelState,
     reload: reloadModels, reset: resetModels, newTask: newTaskModels, catalogForSteer: primaryCatalogForSteer,
-  } = useModelCatalog('primary', st, currentIdRef);
+  } = useModelCatalog('primary', st, accountKeyRef, currentIdRef);
   const {
     harness: splitHarness, harnessRef: splitHarnessRef, models: splitModels, model: splitModel,
     error: splitModelsError, setModel: setSplitModelState, reload: reloadSplitModels,
     reset: resetSplitModels, newTask: newSplitTaskModels, catalogForSteer: splitCatalogForSteer,
-  } = useModelCatalog('split', st, splitIdRef);
-  const accountKeyRef = useRef(accountKey);
-  accountKeyRef.current = accountKey;
+  } = useModelCatalog('split', st, accountKeyRef, splitIdRef);
 
   const genRef = useRef(0);
   const primarySelectSeqRef = useRef(0);
@@ -572,6 +645,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setWorkdirState(savedWorkdir);
     setRecentWorkdirs(loadRecentWorkdirs(accountKey));
     setClarifyState(loadClarifyPref(accountKey));
+    setPermissionModeState(loadPermissionPref(accountKey));
+    setSkills([]);
     setUseWorktree(false);
     bump((n) => n + 1);
 
@@ -606,8 +681,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const setModel = useCallback(
     (m: string) => {
-      const sKey = stationOf(accountKeyRef.current);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
       const hKey = harnessRef.current;
+      if (scope) localStorage.setItem(`${MODEL_KEY}.${scope}.${hKey}`, m);
       localStorage.setItem(`${MODEL_KEY}.${sKey}.${hKey}`, m);
       localStorage.setItem(`${MODEL_KEY}.${sKey}`, m);
       localStorage.setItem(MODEL_KEY, m);
@@ -617,8 +694,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   );
 
   const setSplitModel = useCallback((m: string) => {
-    const sKey = stationOf(accountKeyRef.current);
+    const scope = accountKeyRef.current;
+    const sKey = stationOf(scope);
     const hKey = splitHarnessRef.current;
+    if (scope) localStorage.setItem(`${SPLIT_MODEL_KEY}.${scope}.${hKey}`, m);
     localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}`, m);
     localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}`, m);
     setSplitModelState(m);
@@ -672,6 +751,44 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     }
     setClarifyState(next);
   }, []);
+
+  const setPermissionMode = useCallback((next: PermissionMode) => {
+    const scope = accountKeyRef.current;
+    try {
+      if (scope) localStorage.setItem(`${PERMISSION_KEY}.${scope}`, next);
+      localStorage.setItem(PERMISSION_KEY, next);
+    } catch {
+      /* ignore storage errors */
+    }
+    setPermissionModeState(next);
+  }, []);
+
+  const skillsReqRef = useRef(0);
+  const activeSkillsWorkdir =
+    (currentId && open[currentId]?.workdir && !isScratchPath(open[currentId]?.workdir)
+      ? open[currentId]?.workdir
+      : null) ?? workdir;
+
+  const reloadSkills = useCallback(
+    (dir?: string | null) => {
+      if (accountKeyRef.current === null) return;
+      const reqId = ++skillsReqRef.current;
+      agentApi
+        .listSkills(dir !== undefined ? dir : activeSkillsWorkdir)
+        .then((list) => {
+          if (reqId === skillsReqRef.current) setSkills(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          if (reqId === skillsReqRef.current) setSkills([]);
+        });
+    },
+    [activeSkillsWorkdir],
+  );
+
+  useEffect(() => {
+    if (accountKey === null) return;
+    reloadSkills(activeSkillsWorkdir);
+  }, [accountKey, activeSkillsWorkdir, reloadSkills]);
 
   const sessionWorkdirVersionRef = useRef<Record<string, number>>({});
   const bumpWorkdirVersion = useCallback((sessionId: string) => {
@@ -871,12 +988,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       id: string,
       prompt: string,
       images: Attachment[],
+      attachments: TextAttachment[],
       useModel: string,
       useEffort: Effort,
       useHarness: string,
       targetWorkdir: string | null,
       wantWorktree: boolean,
       useClarify: boolean,
+      usePermissionMode: PermissionMode,
       existingTurn: boolean,
       targetSlot?: 'primary' | 'split',
       background?: boolean,
@@ -899,12 +1018,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         sessionId,
         entry.prompt,
         entry.images,
+        entry.attachments ?? [],
         entry.routing.model,
         entry.routing.effort,
         entry.routing.harness,
         entry.routing.workdir,
         false,
         entry.routing.clarify,
+        entry.routing.permissionMode ?? 'workspace',
         false,
         entry.routing.slot,
         !stillVisibleInSlot,
@@ -924,12 +1045,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       id: string,
       prompt: string,
       images: Attachment[],
+      attachments: TextAttachment[],
       useModel: string,
       useEffort: Effort,
       useHarness: string,
       targetWorkdir: string | null,
       wantWorktree: boolean,
       useClarify: boolean,
+      usePermissionMode: PermissionMode,
       existingTurn: boolean,
       targetSlot: 'primary' | 'split' = 'primary',
       background = false,
@@ -942,6 +1065,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         effort: useEffort,
         workdir: targetWorkdir,
         clarify: useClarify,
+        permissionMode: usePermissionMode,
         slot: targetSlot,
       };
       const runToken = queueCtl.current!.startRun(scope, id, routeSnapshot);
@@ -960,6 +1084,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         const turn: Turn = {
           prompt,
           images: images.map((a) => a.data),
+          ...(attachments.length ? { attachments } : {}),
           items: [],
           status: 'running',
           started_at: nowMs,
@@ -1042,7 +1167,18 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                 ? `${settled.text}\n${cur.text}`
                 : settled.text || cur.text;
             const mergedImages = [...settled.images, ...cur.images];
-            return { ...m, [id]: { text: mergedText, images: mergedImages } };
+            const mergedFiles = [...(settled.attachments ?? []), ...(cur.files ?? [])].slice(
+              0,
+              MAX_TEXT_ATTACHMENTS_PER_TURN,
+            );
+            return {
+              ...m,
+              [id]: {
+                text: mergedText,
+                images: mergedImages,
+                ...(mergedFiles.length ? { files: mergedFiles } : {}),
+              },
+            };
           });
         }
 
@@ -1116,6 +1252,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             session: id,
             prompt,
             images,
+            ...(attachments.length ? { attachments } : {}),
             model: useModel,
             effort: useEffort,
             lang,
@@ -1123,6 +1260,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             workdir: targetWorkdir,
             use_worktree: wantWorktree,
             clarify: useClarify,
+            permission_mode: usePermissionMode,
           },
           (e) => {
             if (settledOnce) return;
@@ -1238,12 +1376,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             sessionId: id,
             prompt,
             images,
+            attachments,
             model: useModel,
             effort: useEffort,
             harness: useHarness,
             workdir: targetWorkdir,
             useWorktree: wantWorktree,
             clarify: useClarify,
+            permissionMode: usePermissionMode,
             accountKey: scope,
             slot: targetSlot,
             background,
@@ -1272,6 +1412,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         slot?: 'primary' | 'split';
         sessionId?: string | null;
         background?: boolean;
+        attachments?: TextAttachment[];
+        permissionMode?: PermissionMode;
       },
     ): Promise<boolean> => {
       const slot = overrides?.slot ?? 'primary';
@@ -1296,16 +1438,19 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       });
       const effectiveModel = overrides?.model ?? slotModel;
       const effectiveWorktree = !baseId && Boolean(effectiveWorkdir) && (overrides?.useWorktree ?? useWorktree);
+      const effectivePermission = overrides?.permissionMode ?? permissionMode;
       const accepted = await dispatchSend(
         id,
         prompt,
         images,
+        overrides?.attachments ?? [],
         effectiveModel,
         effort,
         effectiveHarness,
         effectiveWorkdir,
         effectiveWorktree,
         clarify,
+        effectivePermission,
         false,
         slot,
         Boolean(overrides?.background),
@@ -1313,7 +1458,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       if (accepted && effectiveWorktree) setUseWorktree(false);
       return accepted;
     },
-    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify],
+    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify, permissionMode],
   );
 
   const requestBackendCancel = useCallback(
@@ -1335,17 +1480,18 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         sessionId?: string | null;
         slot?: 'primary' | 'split';
         interrupt?: boolean;
+        attachments?: TextAttachment[];
       },
     ): Promise<boolean> => {
       const scope = accountKeyRef.current;
       const slot = opts?.slot ?? 'primary';
       const target = opts?.sessionId !== undefined ? opts.sessionId : slot === 'split' ? splitIdRef.current : currentIdRef.current;
       if (!target) {
-        return send(prompt, images, { slot, sessionId: null });
+        return send(prompt, images, { slot, sessionId: null, attachments: opts?.attachments });
       }
       if (bindingWorkdirRef.current.has(target)) return false;
       if (!queueCtl.current!.isRunning(target, scope)) {
-        return send(prompt, images, { slot, sessionId: target });
+        return send(prompt, images, { slot, sessionId: target, attachments: opts?.attachments });
       }
 
       // Freeze coherent `{ harness, model }` from the active run's confirmed route (M-02),
@@ -1367,16 +1513,19 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         effort,
         workdir: activeRoute ? activeRoute.workdir : existing ? (existing.workdir ?? null) : workdir,
         clarify,
+        permissionMode: activeRoute?.permissionMode ?? permissionMode,
         slot,
       };
 
       const steerId = crypto.randomUUID();
       const interrupt = Boolean(opts?.interrupt);
+      const attachments = opts?.attachments ?? [];
 
       const inserted = queueCtl.current!.enqueuePending(scope, target, {
         id: steerId,
         prompt,
         images,
+        ...(attachments.length ? { attachments } : {}),
         createdAt: Date.now(),
         interrupt,
         routing: frozenRouting,
@@ -1391,6 +1540,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
           id: steerId,
           prompt,
           images,
+          ...(attachments.length ? { attachments } : {}),
           interrupt,
         });
         accepted = Boolean(res.accepted);
@@ -1412,7 +1562,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       return true;
     },
     [
-      send, splitModel, model, effort, workdir, clarify, syncQueueState, dispatchAutoFollowUp,
+      send, splitModel, model, effort, workdir, clarify, permissionMode, syncQueueState, dispatchAutoFollowUp,
       requestBackendCancel, primaryCatalogForSteer, splitCatalogForSteer, harnessRef, splitHarnessRef,
     ],
   );
@@ -1453,10 +1603,17 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         syncQueueState();
         return false;
       }
-      setDraftFor(sessionId, (draft) => ({
-        text: draft.text.trim() ? `${entry.prompt}\n${draft.text}` : entry.prompt,
-        images: [...entry.images, ...draft.images],
-      }));
+      setDraftFor(sessionId, (draft) => {
+        const mergedFiles = [...(entry.attachments ?? []), ...(draft.files ?? [])].slice(
+          0,
+          MAX_TEXT_ATTACHMENTS_PER_TURN,
+        );
+        return {
+          text: draft.text.trim() ? `${entry.prompt}\n${draft.text}` : entry.prompt,
+          images: [...entry.images, ...draft.images],
+          ...(mergedFiles.length ? { files: mergedFiles } : {}),
+        };
+      });
       return true;
     },
     [cancelSteer, setDraftFor, syncQueueState],
@@ -1494,6 +1651,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         sessionId,
         slot,
         interrupt: true,
+        attachments: cancelled.attachments,
       });
     },
     [cancelSteer, steer, setDraftFor, syncQueueState],
@@ -1515,12 +1673,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       req.sessionId,
       req.prompt,
       req.images,
+      req.attachments ?? [],
       req.model,
       req.effort,
       req.harness,
       req.workdir,
       req.useWorktree,
       req.clarify,
+      req.permissionMode,
       true,
       req.slot,
       Boolean(req.background),
@@ -1537,7 +1697,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       queueCtl.current!.requeueFront(req.accountKey, req.sessionId, req.fromQueueEntry);
       syncQueueState();
     } else {
-      setDrafts((m) => ({ ...m, [req.sessionId]: { text: req.prompt, images: req.images } }));
+      setDrafts((m) => ({
+        ...m,
+        [req.sessionId]: {
+          text: req.prompt,
+          images: req.images,
+          ...(req.attachments?.length ? { files: req.attachments } : {}),
+        },
+      }));
     }
     setOpen((o) => {
       const s = o[req.sessionId];
@@ -1617,7 +1784,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         name: `image-${idx + 1}.png`,
         data,
       }));
-      if (!nextPrompt && nextImages.length === 0) return false;
+      const nextAttachments = targetTurn.attachments ?? [];
+      if (!nextPrompt && nextImages.length === 0 && nextAttachments.length === 0) return false;
 
       const persistedBefore = existing.turns.slice(0, turnIndex).filter((t) => !t.local_only).length;
       const hasPersistedAtOrAfter = existing.turns.slice(turnIndex).some((t) => !t.local_only);
@@ -1647,6 +1815,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       return send(nextPrompt, nextImages, {
         sessionId,
         slot,
+        attachments: nextAttachments,
       });
     },
     [loadSessionIfNeeded, send],
@@ -1782,12 +1951,34 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [open],
   );
 
+  const compactSession = useCallback(async (sessionId: string): Promise<CompactSessionResult | null> => {
+    const scope = accountKeyRef.current;
+    if (!sessionId || queueCtl.current!.isRunning(sessionId, scope) || bindingWorkdirRef.current.has(sessionId)) {
+      return null;
+    }
+    bindingWorkdirRef.current.add(sessionId);
+    bump((n) => n + 1);
+    try {
+      const res = await agentApi.compactSession(sessionId);
+      if (accountKeyRef.current !== scope) return null;
+      openRef.current = { ...openRef.current, [sessionId]: res.session };
+      setOpen((o) => ({ ...o, [sessionId]: res.session }));
+      setSummaries((list) =>
+        list.map((x) => (x.id === sessionId ? { ...x, updated_at: res.session.updated_at } : x)),
+      );
+      return res;
+    } finally {
+      bindingWorkdirRef.current.delete(sessionId);
+      bump((n) => n + 1);
+    }
+  }, []);
+
   const hasActiveWork =
     queueCtl.current!.hasAnyActiveWork() ||
     pendingWorktrees.size > 0 ||
     pendingStepUp !== null ||
     Object.keys(open).some((id) => isAwaitingInput(id)) ||
-    Object.values(drafts).some((d) => d.text.trim() !== '' || d.images.length > 0);
+    Object.values(drafts).some((d) => d.text.trim() !== '' || d.images.length > 0 || (d.files?.length ?? 0) > 0);
 
   return {
     summaries,
@@ -1829,6 +2020,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     bindSessionWorkdir,
     clarify,
     setClarify,
+    permissionMode,
+    setPermissionMode,
+    skills,
+    reloadSkills,
     useWorktree,
     setUseWorktree,
     models,
@@ -1849,6 +2044,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     remove,
     retryTurn,
     forkSession,
+    compactSession,
     mergeWorktree,
     removeWorktree,
     pendingStepUp,
