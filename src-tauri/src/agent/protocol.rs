@@ -1035,9 +1035,11 @@ impl Wire {
                 "/v1/messages"
             }
         };
+        let origin = if prep.inference_origin.trim().is_empty() { prep.owner.origin.as_str() } else { prep.inference_origin.as_str() };
+        let url = super::join_api_url(origin, path);
         let mut req = prep
             .http
-            .post(format!("{}{path}", if prep.inference_origin.trim().is_empty() { prep.owner.origin.trim_end_matches('/') } else { prep.inference_origin.trim_end_matches('/') }))
+            .post(url)
             .timeout(Duration::from_secs(300))
             .header("accept", "text/event-stream")
             .json(&body);

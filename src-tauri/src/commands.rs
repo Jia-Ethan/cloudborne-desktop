@@ -49,8 +49,8 @@ fn preset_models(provider: &str) -> Vec<String> {
 
 async fn probe_custom_models(s: &Session, base_url: &str, wire: agent::CustomWireProtocol, key: &str) -> Vec<String> {
     let url = match wire {
-        agent::CustomWireProtocol::Gemini => format!("{}/v1beta/models", base_url.trim_end_matches('/')),
-        _ => format!("{}/v1/models", base_url.trim_end_matches('/')),
+        agent::CustomWireProtocol::Gemini => agent::join_api_url(base_url, "/v1beta/models"),
+        _ => agent::join_api_url(base_url, "/v1/models"),
     };
     let mut request = s.current().await.client.no_redirect_http().get(url).timeout(std::time::Duration::from_secs(6));
     request = match wire {

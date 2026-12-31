@@ -418,6 +418,38 @@ const PROVIDER: &str = "cloudborne";
 const KEY_ENV: &str = "CLOUDBORNE_AGENT_KEY";
 const PAT_ENV: &str = "CLOUDBORNE_AGENT_PAT";
 
+/// Return the API base used by OpenAI-compatible clients.  Provider presets
+/// frequently already include their version path, so appending `/v1` blindly
+/// creates unusable URLs such as `/v1/v1` and `/v4/v1`.
+pub(crate) fn api_v1_base(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") || base.ends_with("/v4") || base.ends_with("/v1beta") {
+        base.to_owned()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+/// Join an API endpoint while avoiding a duplicated version prefix.  A base
+/// ending in `/v1`, `/v4`, or `/v1beta` owns the version segment, therefore a
+/// path beginning with one of those segments contributes only its remainder.
+pub(crate) fn join_api_url(base: &str, endpoint: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let endpoint = format!("/{}", endpoint.trim_start_matches('/'));
+    let versioned_base = base.ends_with("/v1") || base.ends_with("/v4") || base.ends_with("/v1beta");
+    let endpoint = if versioned_base {
+        endpoint
+            .strip_prefix("/v1beta")
+            .or_else(|| endpoint.strip_prefix("/v1"))
+            .or_else(|| endpoint.strip_prefix("/v4"))
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(endpoint.as_str())
+    } else {
+        endpoint.as_str()
+    };
+    format!("{base}{endpoint}")
+}
+
 /// Our Codex home's config: the relay as the only provider, nothing that
 /// phones home or nags about updates. The model may ask the user questions
 /// in any turn, not only in plan mode. Memories stay off: on startup they run
@@ -427,7 +459,7 @@ const PAT_ENV: &str = "CLOUDBORNE_AGENT_PAT";
 /// over this file. Run in the home folder, that is the user's own Codex config
 /// (their MCP servers, memories, features), so `work` is marked untrusted.
 fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool) -> Result<()> {
-    let base = toml_string(&format!("{}/v1", origin.trim_end_matches('/')));
+    let base = toml_string(&api_v1_base(origin));
     let work = toml_string(&work.to_string_lossy());
     let mut text = format!(
         "model_provider = \"{PROVIDER}\"\n\
@@ -463,6 +495,45 @@ fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool
         text.push_str(&format!("\n[mcp_servers.cloudborne]\nurl = {endpoint}\nbearer_token_env_var = \"{PAT_ENV}\"\n"));
     }
     crate::fsx::write_atomic(&home.join("config.toml"), &text)
+}
+
+fn copy_if_present(source: &Path, destination: &Path) -> Result<bool> {
+    if !source.exists() {
+        return Ok(false);
+    }
+    let contents = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
+    crate::fsx::write_private(destination, &contents)?;
+    Ok(true)
+}
+
+fn write_local_codex_config(home: &Path, work: &Path) -> Result<()> {
+    let user_home = tools::home_dir();
+    let _ = copy_if_present(&tools::codex::auth_path(&user_home), &home.join("auth.json"))?;
+    let source = tools::codex::config_path(&user_home);
+    let raw = crate::fsx::read_or_empty(&source)?;
+    let stripped = crate::fsx::strip_block(&raw)?;
+    let mut doc: toml_edit::DocumentMut = if stripped.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        crate::fsx::parse_toml(&stripped, "~/.codex/config.toml")?
+    };
+    doc.remove("model_provider");
+    if let Some(providers) = doc.get_mut("model_providers").and_then(toml_edit::Item::as_table_like_mut) {
+        providers.remove("cloudborne");
+        if providers.is_empty() {
+            doc.remove("model_providers");
+        }
+    }
+    let work_key = work.to_string_lossy().to_string();
+    let projects = doc["projects"].or_insert(toml_edit::table());
+    let table = projects.as_table_like_mut().ok_or_else(|| Error::Config("Codex projects must be a table".into()))?;
+    if table.get(&work_key).is_none() {
+        table.insert(&work_key, toml_edit::table());
+    }
+    table.get_mut(&work_key).and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| Error::Config("Codex project must be a table".into()))?
+        .insert("trust_level", toml_edit::value("untrusted"));
+    crate::fsx::write_private(&home.join("config.toml"), &doc.to_string())
 }
 
 /// Writes data-URL screenshots to temp files for `--image`.
@@ -846,7 +917,14 @@ fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path, session:
             home = isolated;
         }
     }
-    write_config(&home, &prep.owner.origin, work, prep.agent_pat.is_some())?;
+    let local = prep.credential.kind == "local";
+    let api_key = prep.credential.kind == "api_key";
+    if local {
+        write_local_codex_config(&home, work)?;
+    } else {
+        let origin = if api_key && !prep.inference_origin.trim().is_empty() { &prep.inference_origin } else { &prep.owner.origin };
+        write_config(&home, origin, work, !api_key && prep.agent_pat.is_some())?;
+    }
     let mut cmd = tokio::process::Command::new(bin);
     // A GUI app's PATH is minimal; give the agent the user's usual tool dirs,
     // plus the ripgrep that ships with the runtime.
@@ -859,25 +937,39 @@ fn codex_command(root: &Path, bin: &Path, prep: &Prepared, work: &Path, session:
     }
     cmd.env_remove("OPENAI_API_KEY").env_remove("OPENAI_BASE_URL");
     cmd.env("CODEX_HOME", &home)
-        .env(KEY_ENV, &prep.api_key)
         .current_dir(work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Concurrent turns for this account can have different MCP availability.
-    let endpoint = toml_string(&crate::mcp::url(&prep.owner.origin));
-    let server = match &prep.agent_pat {
-        Some(pat) => {
-            cmd.env(PAT_ENV, pat);
-            format!("{{ url = {endpoint}, enabled = true, bearer_token_env_var = \"{PAT_ENV}\" }}")
-        }
-        None => {
-            cmd.env_remove(PAT_ENV);
-            format!("{{ url = {endpoint}, enabled = false }}")
-        }
-    };
-    cmd.arg("-c").arg(format!("mcp_servers.cloudborne={server}"));
+    if !local {
+        cmd.env(KEY_ENV, &prep.api_key);
+    } else {
+        cmd.env_remove(KEY_ENV).env_remove(PAT_ENV);
+    }
+    if !local && !api_key {
+        // Concurrent turns for this account can have different MCP availability.
+        let endpoint = toml_string(&crate::mcp::url(&prep.owner.origin));
+        let server = match &prep.agent_pat {
+            Some(pat) => {
+                cmd.env(PAT_ENV, pat);
+                format!("{{ url = {endpoint}, enabled = true, bearer_token_env_var = \"{PAT_ENV}\" }}")
+            }
+            None => {
+                cmd.env_remove(PAT_ENV);
+                format!("{{ url = {endpoint}, enabled = false }}")
+            }
+        };
+        cmd.arg("-c").arg(format!("mcp_servers.cloudborne={server}"));
+    }
+    if api_key {
+        let wire_api = if prep.wire_override == Some(CustomWireProtocol::OpenaiChat) { "chat" } else { "responses" };
+        let cfg = home.join("config.toml");
+        let mut doc: toml_edit::DocumentMut = crate::fsx::parse_toml(&crate::fsx::read_or_empty(&cfg)?, "config.toml")?;
+        doc["model_providers"][PROVIDER]["base_url"] = toml_edit::value(api_v1_base(&prep.inference_origin));
+        doc["model_providers"][PROVIDER]["wire_api"] = toml_edit::value(wire_api);
+        crate::fsx::write_private(&cfg, &doc.to_string())?;
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1624,6 +1716,50 @@ mod tests {
         assert_eq!(doc["features"]["memories"].as_bool(), Some(false));
         assert_eq!(doc["features"]["default_mode_request_user_input"].as_bool(), Some(true));
         assert!(doc.get("mcp_servers").is_none());
+    }
+
+    #[test]
+    fn api_urls_never_duplicate_version_segments() {
+        assert_eq!(api_v1_base("https://api.deepseek.com"), "https://api.deepseek.com/v1");
+        assert_eq!(api_v1_base("https://openrouter.ai/api/v1/"), "https://openrouter.ai/api/v1");
+        assert_eq!(api_v1_base("https://open.bigmodel.cn/api/paas/v4"), "https://open.bigmodel.cn/api/paas/v4");
+        assert_eq!(api_v1_base("https://generativelanguage.googleapis.com/v1beta"), "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(join_api_url("https://api.deepseek.com", "/v1/chat/completions"), "https://api.deepseek.com/v1/chat/completions");
+        assert_eq!(join_api_url("https://openrouter.ai/api/v1", "/v1/models"), "https://openrouter.ai/api/v1/models");
+        assert_eq!(join_api_url("https://open.bigmodel.cn/api/paas/v4", "/v1/chat/completions"), "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        assert_eq!(join_api_url("https://generativelanguage.googleapis.com/v1beta", "/v1beta/openai/chat/completions"), "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+        let conn = tools::Connection { origin: "https://openrouter.ai/api/v1".into(), api_key: "k".into(), models: vec![], platform: "openai".into() };
+        assert_eq!(conn.v1(), "https://openrouter.ai/api/v1");
+    }
+
+    #[test]
+    fn codex_local_and_byok_avoid_relay_owner_and_mcp_injection() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut prep = Prepared {
+            network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(),
+            api_key: "user-secret".into(), owner: store::Owner { account_id: 1, origin: "https://relay.invalid".into() },
+            agent_pat: Some("pat-secret".into()), gateway_session: None,
+            inference_origin: "https://third-party.example/v1".into(), wire_override: Some(CustomWireProtocol::OpenaiChat),
+            credential: CredentialSelection { kind: "api_key".into(), key_id: Some("key".into()) },
+        };
+        let cmd = codex_command(root.path(), Path::new("codex"), &prep, &work, None).unwrap();
+        let text = std::fs::read_to_string(codex_home(root.path(), &prep.owner).join("config.toml")).unwrap();
+        assert!(text.contains("https://third-party.example/v1"));
+        assert!(text.contains("wire_api = \"chat\""));
+        assert!(!text.contains("relay.invalid"));
+        assert!(!cmd.as_std().get_args().any(|a| a.to_string_lossy().contains("mcp_servers.cloudborne")));
+
+        prep.credential = CredentialSelection { kind: "local".into(), key_id: None };
+        prep.inference_origin = "https://third-party.example/v1".into();
+        let cmd = codex_command(root.path(), Path::new("codex"), &prep, &work, None).unwrap();
+        let home = codex_home(root.path(), &prep.owner);
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(!text.contains("third-party.example"));
+        assert!(!text.contains("relay.invalid"));
+        assert!(!cmd.as_std().get_args().any(|a| a.to_string_lossy().contains("mcp_servers.cloudborne")));
+        assert!(cmd.as_std().get_envs().any(|(k, v)| k == KEY_ENV && v.is_none()));
     }
 
     #[test]

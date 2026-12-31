@@ -264,6 +264,130 @@ fn decode_utf8_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
     carry.extend_from_slice(bytes); let valid = match std::str::from_utf8(carry) { Ok(_) => carry.len(), Err(e) => e.valid_up_to() }; let text = String::from_utf8_lossy(&carry[..valid]).to_string(); carry.drain(..valid); text
 }
 
+fn copy_file_if_present(source: &Path, destination: &Path) -> Result<bool> {
+    if !source.exists() { return Ok(false); }
+    if std::fs::metadata(source).map(|m| m.len() > MAX_LOCAL_CONFIG_BYTES).unwrap_or(true) { return Ok(false); }
+    let text = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
+    fsx::write_private(destination, &text)?;
+    Ok(true)
+}
+
+const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_LOCAL_CONFIG_DEPTH: usize = 2;
+
+fn skip_local_config_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_string_lossy().to_ascii_lowercase().as_str(),
+        "brain" | "sessions" | "logs" | "cache" | "history" | "tmp" | "worktrees" | "node_modules"
+    )
+}
+
+/// Copy only the small, shallow native configuration overlay.  CLI homes also
+/// contain multi-gigabyte transcripts and caches, so this intentionally never
+/// behaves like a general-purpose directory copy.
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    fn copy_level(source: &Path, destination: &Path, depth: usize) -> Result<()> {
+        if !source.exists() || depth > MAX_LOCAL_CONFIG_DEPTH { return Ok(()); }
+        for entry in std::fs::read_dir(source).map_err(|e| Error::io(source, e))? {
+            let entry = entry.map_err(|e| Error::io(source, e))?;
+            let from = entry.path();
+            let name = entry.file_name();
+            if from.is_dir() {
+                if skip_local_config_dir(&name) || depth == MAX_LOCAL_CONFIG_DEPTH { continue; }
+                copy_level(&from, &destination.join(name), depth + 1)?;
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&from) else { continue };
+            if metadata.len() > MAX_LOCAL_CONFIG_BYTES { continue; }
+            let Ok(text) = std::fs::read_to_string(&from) else { continue };
+            fsx::write_private(&destination.join(name), &text)?;
+        }
+        Ok(())
+    }
+    copy_level(source, destination, 0)
+}
+
+fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provider: bool) -> Result<()> {
+    if !source.exists() { return Ok(()); }
+    let raw = fsx::read_or_empty(source)?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    if remove_provider {
+        if let Some(provider) = value.get_mut("provider").and_then(|v| v.as_object_mut()) { provider.remove("cloudborne"); }
+        if let Some(env) = value.get_mut("env").and_then(|v| v.as_object_mut()) {
+            for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] { env.remove(key); }
+        }
+        fn scrub(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
+                serde_json::Value::Object(object) => {
+                    object.remove("cloudborne");
+                    let keys: Vec<String> = object.iter().filter_map(|(key, value)| {
+                        let lower = key.to_ascii_lowercase();
+                        let is_url = lower == "baseurl" || lower == "base_url";
+                        let relay = value.as_str().is_some_and(|s| {
+                            let lower = s.to_ascii_lowercase();
+                            lower.contains("cloudborne") || lower.contains("relay")
+                        });
+                        (is_url && relay).then(|| key.clone())
+                    }).collect();
+                    for key in keys { object.remove(&key); }
+                    object.values_mut().for_each(scrub);
+                }
+                _ => {}
+            }
+        }
+        scrub(&mut value);
+    }
+    fsx::write_private(destination, &fsx::render_json_like(&value, &raw))
+}
+
+fn copy_local_grok(user_home: &Path, home: &Path) -> Result<()> {
+    let source = tools::grok::config_path(user_home);
+    if source.exists() {
+        let raw = fsx::read_or_empty(&source)?;
+        let stripped = fsx::strip_block(&raw)?;
+        let mut doc = fsx::parse_toml(&stripped, "~/.grok/config.toml")?;
+        if doc.get("models").and_then(|v| v.get("default")).and_then(|v| v.as_str()).is_some_and(|v| v.starts_with("cloudborne/")) {
+            if let Some(models) = doc.get_mut("models").and_then(toml_edit::Item::as_table_like_mut) { models.remove("default"); }
+        }
+        fsx::write_private(&tools::grok::config_path(home), &doc.to_string())?;
+    }
+    let _ = copy_file_if_present(&user_home.join(".grok/auth.json"), &home.join(".grok/auth.json"))?;
+    Ok(())
+}
+
+fn copy_local_claude(user_home: &Path, home: &Path) -> Result<()> {
+    let _ = copy_file_if_present(&user_home.join(".claude/.credentials.json"), &home.join(".credentials.json"))?;
+    let raw = fsx::read_or_empty(&user_home.join(".claude.json"))?;
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    value["hasCompletedOnboarding"] = json!(true);
+    fsx::write_private(&home.join(".claude.json"), &fsx::render_json_like(&value, &raw))?;
+    copy_json_without_cloudborne(&tools::claude::settings_path(user_home), &home.join("settings.json"), true)
+}
+
+fn copy_local_codex(user_home: &Path, home: &Path, work: &Path) -> Result<()> {
+    let _ = copy_file_if_present(&tools::codex::auth_path(user_home), &home.join("auth.json"))?;
+    let source = tools::codex::config_path(user_home);
+    let raw = fsx::read_or_empty(&source)?;
+    let stripped = fsx::strip_block(&raw)?;
+    let mut doc = if stripped.trim().is_empty() { toml_edit::DocumentMut::new() } else { fsx::parse_toml(&stripped, "~/.codex/config.toml")? };
+    doc.remove("model_provider");
+    if let Some(providers) = doc.get_mut("model_providers").and_then(toml_edit::Item::as_table_like_mut) {
+        providers.remove("cloudborne");
+        if providers.is_empty() { doc.remove("model_providers"); }
+    }
+    let projects = doc["projects"].or_insert(toml_edit::table());
+    let projects = projects.as_table_like_mut().ok_or_else(|| Error::Config("Codex projects must be a table".into()))?;
+    let work_key = work.to_string_lossy().to_string();
+    if projects.get(&work_key).is_none() {
+        projects.insert(&work_key, toml_edit::table());
+    }
+    projects.get_mut(&work_key).and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| Error::Config("Codex project must be a table".into()))?
+        .insert("trust_level", toml_edit::value("untrusted"));
+    fsx::write_private(&home.join("config.toml"), &doc.to_string())
+}
+
 fn configure(
     root: &Path,
     tool: ToolId,
@@ -274,162 +398,187 @@ fn configure(
     prep: &Prepared,
     session: Option<&store::Session>,
 ) -> Result<Command> {
+    configure_with_input(root, tool, bin, home, work, opts, prep, session, &opts.prompt)
+}
+
+fn configure_with_input(
+    root: &Path,
+    tool: ToolId,
+    bin: &Path,
+    home: &Path,
+    work: &Path,
+    opts: &SendOptions,
+    prep: &Prepared,
+    session: Option<&store::Session>,
+    input: &str,
+) -> Result<Command> {
     std::fs::create_dir_all(home).map_err(|e| Error::io(home, e))?;
+    let input = super::protocol::scrub_with_key(input, &prep.api_key);
     let mut cmd = Command::new(bin);
-    cmd.current_dir(work)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    if let Ok(path) = std::env::join_paths(tools::detect::search_path(&tools::home_dir())) {
-        cmd.env("PATH", path);
-    }
-    for name in [
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GEMINI_BASE_URL",
-        "DEEPSEEK_API_KEY",
-        "CLOUDBORNE_AGENT_PAT",
-        "CLOUDBORNE_AGENT_KEY",
-    ] {
-        cmd.env_remove(name);
-    }
-    if prep.credential.kind == "local" {
-        cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_BASE_URL")
-            .env_remove("OPENAI_API_KEY").env_remove("OPENAI_BASE_URL")
-            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("GOOGLE_GEMINI_BASE_URL")
-            .env_remove("DEEPSEEK_API_KEY").env_remove("CLOUDBORNE_AGENT_KEY").env_remove("CLOUDBORNE_AGENT_PAT");
-    }
-    let origin = prep.inference_origin.trim_end_matches('/');
-    let conn = Connection {
-        origin: origin.into(),
-        api_key: super::KEY_ENV.into(),
-        models: vec![opts.model.clone()],
-        platform: prep.vendor.clone(),
-    };
-    if prep.credential.kind == "local" {
-        match tool {
-            ToolId::Claude => { cmd.env("CLAUDE_CONFIG_DIR", tools::home_dir().join(".claude")); cmd.args(["--print", "--permission-mode", opts.mode().claude(), "--model", &opts.model]); }
-            ToolId::Antigravity => { cmd.env("HOME", tools::home_dir()).env("USERPROFILE", tools::home_dir()).args(["--no-server", "--model", &opts.model, "--print"]); }
-            ToolId::Pi => { cmd.env("PI_CODING_AGENT_DIR", tools::home_dir().join(".pi")); cmd.args(["--print", "--no-session", "--model", &opts.model]); }
-            _ => { cmd.arg("--model").arg(&opts.model); }
+    cmd.current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)] cmd.process_group(0);
+    #[cfg(windows)] cmd.creation_flags(0x08000000);
+    if let Ok(path) = std::env::join_paths(tools::detect::search_path(&tools::home_dir())) { cmd.env("PATH", path); }
+    for name in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "DEEPSEEK_API_KEY", "CLOUDBORNE_AGENT_PAT", "CLOUDBORNE_AGENT_KEY"] { cmd.env_remove(name); }
+    let local = prep.credential.kind == "local";
+    let origin = if prep.inference_origin.trim().is_empty() { prep.owner.origin.as_str() } else { prep.inference_origin.as_str() };
+    let base = super::api_v1_base(origin);
+    let user_home = if cfg!(test) { root.to_path_buf() } else { tools::home_dir() };
+    let harness = opts.harness.as_deref().unwrap_or("");
+
+    if local {
+        match harness {
+            "claude" => {
+                copy_local_claude(&user_home, home)?;
+                cmd.env("CLAUDE_CONFIG_DIR", home).args(["--print", "--setting-sources", "user", "--permission-mode", opts.mode().claude(), "--model", &opts.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+                if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) { cmd.args(["--resume", thread]); }
+                if !opts.effort.trim().is_empty() { let effort = match opts.effort.trim() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"|"max"|"ultra"=>"max", _=>"medium" }; cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort); }
+                if let Ok(snapshot) = super::memory::Memory::new(root, &prep.owner, super::memory::project(root, Some(&work.to_string_lossy())).ok().flatten().as_deref(), &prep.api_key).snapshot() { let block = super::instructions::format_memory_block(&snapshot, 6 * 1024); if !block.is_empty() { cmd.args(["--append-system-prompt", &block]); } }
+            }
+            "codex" => {
+                copy_local_codex(&user_home, home, work)?;
+                cmd.env("CODEX_HOME", home);
+                cmd.arg("--model").arg(&opts.model);
+            }
+            "grok" => {
+                copy_local_grok(&user_home, home)?;
+                fsx::write_private(&home.join("prompt.txt"), &input)?;
+                cmd.env("HOME", home).env("USERPROFILE", home).args(["-m", &opts.model, "--cwd", work.to_string_lossy().as_ref(), "--prompt-file", home.join("prompt.txt").to_string_lossy().as_ref()]);
+                if opts.mode() == super::PermissionMode::Full { cmd.arg("--always-approve"); }
+            }
+            "qwen" => {
+                copy_tree(&user_home.join(".qwen"), home)?;
+                let settings = home.join("settings.json");
+                if settings.exists() { copy_json_without_cloudborne(&settings, &settings, true)?; }
+                cmd.env("QWEN_HOME", home).args(["-p", "", "-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]);
+            }
+            "zcode" => {
+                copy_tree(&user_home.join(".zcode"), &home.join(".zcode"))?;
+                let cfg = home.join(".zcode/cli/config.json");
+                if cfg.exists() { copy_json_without_cloudborne(&cfg, &cfg, true)?; }
+                cmd.env("HOME", home).env("USERPROFILE", home).args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--no-color", "-p", &input]);
+                if opts.model.contains('/') { cmd.args(["--model", &opts.model]); }
+            }
+            "opencode" => {
+                let cfg = home.to_path_buf();
+                copy_json_without_cloudborne(&user_home.join(".config/opencode/opencode.json"), &cfg.join("opencode.json"), true)?;
+                cmd.env("XDG_CONFIG_HOME", home).args(["run", "--dir", work.to_string_lossy().as_ref()]);
+                if opts.model.contains('/') { cmd.args(["-m", &opts.model]); }
+                if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
+                cmd.arg(input);
+            }
+            "kimi" => {
+                copy_tree(&user_home.join(".kimi"), home)?;
+                let cfg = home.join("config.toml");
+                if cfg.exists() {
+                    let raw = fsx::read_or_empty(&cfg)?;
+                    let mut doc = fsx::parse_toml(&raw, "~/.kimi/config.toml")?;
+                    if let Some(providers) = doc.get_mut("providers").and_then(toml_edit::Item::as_table_like_mut) { providers.remove("cloudborne"); }
+                    fsx::write_private(&cfg, &doc.to_string())?;
+                    let exists = doc.get("models").and_then(|m| m.get(&opts.model)).is_some();
+                    cmd.env("KIMI_HOME", home).args(["-p", "--stdin"]);
+                    if exists { cmd.args(["-m", &opts.model]); }
+                } else { cmd.env("KIMI_HOME", home).args(["-p", "--stdin"]); }
+                if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
+            }
+            "dsh" => {
+                copy_tree(&user_home.join(".dsh"), home)?;
+                for entry in walk_text_files(home)? { let raw = fsx::read_or_empty(&entry)?; if let Ok(stripped) = fsx::strip_block(&raw) { fsx::write_private(&entry, &stripped)?; } }
+                cmd.env("DSH_HOME", home).args(["--profile", "headless", "-"]);
+            }
+            "antigravity" => {
+                copy_tree(&user_home.join(".gemini"), &home.join(".gemini"))?;
+                let settings = tools::antigravity::settings_path(home);
+                if settings.exists() {
+                    let raw = fsx::read_or_empty(&settings)?;
+                    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+                    if value.get("modelProvider").and_then(|v| v.as_str()) == Some("cloudborne") { value.as_object_mut().map(|v| v.remove("modelProvider")); }
+                    fsx::write_private(&settings, &fsx::render_json_like(&value, &raw))?;
+                }
+                cmd.env("HOME", home).env("USERPROFILE", home).args(["--no-server", "--model", &opts.model, "--mode", opts.mode().antigravity(), "--print"]);
+                if opts.mode() == super::PermissionMode::Full { cmd.arg("--dangerously-skip-permissions"); }
+            }
+            "pi" => {
+                copy_tree(&user_home.join(".pi"), home)?;
+                cmd.env("PI_CODING_AGENT_DIR", home).args(["--print", "--no-session", "--model", &opts.model]);
+            }
+            _ => return Err(Error::Other("Unsupported CLI".into())),
         }
         return Ok(cmd)
     }
-    match opts.harness.as_deref() {
-        Some("kimi") => {
+
+    let conn = Connection { origin: origin.trim_end_matches('/').into(), api_key: super::KEY_ENV.into(), models: vec![opts.model.clone()], platform: prep.vendor.clone() };
+    match harness {
+        "kimi" => {
             cmd.env("KIMI_HOME", home).args(["-p", "--stdin", "-m", "cb_selected"]);
-            cmd.env("KIMI_API_KEY", &prep.api_key);
-            fsx::write_private(&home.join("config.toml"), &format!("default_model = \"cb_selected\"\n[providers.cloudborne]\ntype = \"openai_legacy\"\nbase_url = \"{}/v1\"\napi_key = \"{}\"\n[models.cb_selected]\nprovider = \"cloudborne\"\nmodel = \"{}\"\n", origin, prep.api_key, opts.model))?;
-            return Ok(cmd)
+            if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
+            fsx::write_private(&home.join("config.toml"), &format!("default_model = \"cb_selected\"\n[providers.cloudborne]\ntype = \"openai_legacy\"\nbase_url = \"{}\"\napi_key = \"{}\"\n[models.cb_selected]\nprovider = \"cloudborne\"\nmodel = \"{}\"\n", base, prep.api_key, opts.model))?;
         }
-        Some("qwen") => {
-            cmd.env("OPENAI_BASE_URL", format!("{}/v1", origin)).env("OPENAI_API_KEY", &prep.api_key).env("QWEN_HOME", home).args(["-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]);
-            return Ok(cmd)
+        "qwen" => { cmd.env("OPENAI_BASE_URL", &base).env("OPENAI_API_KEY", &prep.api_key).env("QWEN_HOME", home).args(["-p", "", "-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]); }
+        "zcode" => {
+            cmd.env("HOME", home).env("USERPROFILE", home).args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--no-color", "-p", &input, "--model", &format!("cloudborne/{}", opts.model)]);
+            fsx::write_private(&home.join(".zcode/cli/config.json"), &json!({"provider":{"cloudborne":{"kind":"openai-compatible","options":{"apiKey":prep.api_key,"baseURL":base,"apiKeyRequired":true},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
         }
-        Some("zcode") => {
-            cmd.args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--model", &format!("cloudborne/{}", opts.model), "--no-color"]);
-            fsx::write_private(&home.join("config.json"), &json!({"provider":{"cloudborne":{"kind":"openai-compatible","options":{"apiKey":prep.api_key,"baseURL":format!("{}/v1",origin),"apiKeyRequired":true},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
-            return Ok(cmd)
-        }
-        Some("opencode") => {
+        "opencode" => {
             cmd.env("XDG_CONFIG_HOME", home).env("CLOUDBORNE_AGENT_KEY", &prep.api_key).args(["run", "--dir", work.to_string_lossy().as_ref(), "-m", &format!("cloudborne/{}", opts.model)]);
-            fsx::write_private(&home.join("opencode.json"), &json!({"provider":{"cloudborne":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{}/v1",origin),"apiKey":"{env:CLOUDBORNE_AGENT_KEY}"},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
-            return Ok(cmd)
+            if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
+            cmd.arg(input);
+            fsx::write_private(&home.join("opencode.json"), &json!({"provider":{"cloudborne":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":base,"apiKey":"{env:CLOUDBORNE_AGENT_KEY}"},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
         }
-        _ => {}
-    }
-    match tool {
-        ToolId::Claude => {
-            cmd.env("CLAUDE_CONFIG_DIR", home)
-                .env("ANTHROPIC_BASE_URL", origin)
-                .env("ANTHROPIC_AUTH_TOKEN", &prep.api_key)
-                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-                .args([
-                    "--print",
-                    "--setting-sources",
-                    "user",
-                    "--permission-mode",
-                    opts.mode().claude(),
-                    "--model",
-                    &opts.model,
-                ]);
-            cmd.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-            if let Ok(snapshot) = super::memory::Memory::new(root, &prep.owner, super::memory::project(root, Some(&work.to_string_lossy())).ok().flatten().as_deref(), &prep.api_key).snapshot() {
-                let block = super::instructions::format_memory_block(&snapshot, 6 * 1024);
-                if !block.is_empty() { cmd.args(["--append-system-prompt", &block]); }
+        "grok" => {
+                fsx::write_private(&home.join("prompt.txt"), &input)?;
+            cmd.env("HOME", home).env("USERPROFILE", home).args(["-m", &format!("cloudborne/{}", opts.model), "--cwd", work.to_string_lossy().as_ref(), "--prompt-file", home.join("prompt.txt").to_string_lossy().as_ref()]);
+            if opts.mode() == super::PermissionMode::Full { cmd.arg("--always-approve"); }
+            let backend = if prep.wire_override == Some(super::CustomWireProtocol::OpenaiChat) { "chat" } else { "responses" };
+            fsx::write_private(&tools::grok::config_path(home), &format!("[model.\"cloudborne/{}\"]\nmodel = \"{}\"\nname = \"{}\"\nbase_url = \"{}\"\napi_key = \"{}\"\napi_backend = \"{}\"\n", opts.model, opts.model, opts.model, base, prep.api_key, backend))?;
+        }
+        _ => match tool {
+            ToolId::Claude => {
+                cmd.env("CLAUDE_CONFIG_DIR", home).env("ANTHROPIC_BASE_URL", origin.trim_end_matches('/')).env("ANTHROPIC_AUTH_TOKEN", &prep.api_key).args(["--print", "--setting-sources", "user", "--permission-mode", opts.mode().claude(), "--model", &opts.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+                if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) { cmd.args(["--resume", thread]); }
+                if !opts.effort.trim().is_empty() { let effort = match opts.effort.trim() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"|"max"|"ultra"=>"max", _=>"medium" }; cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort); }
+                fsx::write_private(&home.join(".claude.json"), r#"{"hasCompletedOnboarding":true}"#)?;
             }
-            if !opts.effort.trim().is_empty() {
-                let effort = match opts.effort.trim() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"|"max"|"ultra"=>"max", _=>"medium" };
-                cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
+            ToolId::Antigravity => {
+                cmd.env("HOME", home).env("USERPROFILE", home).env("GOOGLE_GEMINI_BASE_URL", origin.trim_end_matches('/')).env("GEMINI_API_KEY", &prep.api_key).args(["--no-server", "--model", &opts.model, "--mode", opts.mode().antigravity(), "--print"]);
+                if opts.mode() == super::PermissionMode::Full { cmd.arg("--dangerously-skip-permissions"); }
+                fsx::write_private(&tools::antigravity::settings_path(home), r#"{"modelProvider":"gemini"}"#)?;
             }
-            if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) {
-                cmd.args(["--resume", thread]);
+            ToolId::Dsh => {
+                let patch = home.join("headless.yml"); fsx::write_private(&patch, &tools::dsh::session_patch(&conn, &opts.model))?;
+                cmd.env("DSH_HOME", home).env(tools::dsh::KEY_ENV, &prep.api_key).args(["--profile", "headless", "--patch"]).arg(patch).arg("-");
             }
-            fsx::write_private(
-                &home.join(".claude.json"),
-                r#"{"hasCompletedOnboarding":true}"#,
-            )?;
-        }
-        ToolId::Antigravity => {
-            cmd.env("HOME", home)
-                .env("USERPROFILE", home)
-                .env("GOOGLE_GEMINI_BASE_URL", origin)
-                .env("GEMINI_API_KEY", &prep.api_key)
-                .args([
-                    "--no-server",
-                    "--settings",
-                    r#"{"modelProvider":"gemini"}"#,
-                    "--model",
-                    &opts.model,
-                    "--mode",
-                    opts.mode().antigravity(),
-                    "--print",
-                ]);
-            if opts.mode() == super::PermissionMode::Full {
-                cmd.arg("--dangerously-skip-permissions");
+            ToolId::Codex => {
+                super::write_config(home, origin, work, false)?;
+                cmd.env("CODEX_HOME", home).arg("--model").arg(&opts.model);
             }
-            fsx::write_private(
-                &tools::antigravity::settings_path(home),
-                r#"{"modelProvider":"gemini"}"#,
-            )?;
+            ToolId::Pi => {
+                cmd.env("PI_CODING_AGENT_DIR", home).env(super::KEY_ENV, &prep.api_key).args(["--print", "--no-session", "--provider", "cloudborne", "--model", &opts.model]);
+                fsx::write_private(&home.join("models.json"), &json!({"providers":{"cloudborne":tools::pi::provider(&conn)}}).to_string())?;
+            }
+            _ => return Err(Error::Other("Unsupported CLI".into())),
         }
-        ToolId::Dsh => {
-            let patch = home.join("headless.yml");
-            fsx::write_private(&patch, &tools::dsh::session_patch(&conn, &opts.model))?;
-            cmd.env("DSH_HOME", home)
-                .env(tools::dsh::KEY_ENV, &prep.api_key)
-                .args(["--profile", "headless", "--patch"])
-                .arg(patch)
-                .arg("-");
-        }
-        ToolId::Pi => {
-            cmd.env("PI_CODING_AGENT_DIR", home)
-                .env(super::KEY_ENV, &prep.api_key)
-                .args([
-                    "--print",
-                    "--no-session",
-                    "--provider",
-                    "cloudborne",
-                    "--model",
-                    &opts.model,
-                ]);
-            let config = json!({"providers":{"cloudborne":tools::pi::provider(&conn)}});
-            fsx::write_private(&home.join("models.json"), &config.to_string())?;
-        }
-        _ => return Err(Error::Other("Unsupported CLI".into())),
     }
     Ok(cmd)
+}
+
+fn walk_text_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
+    fn walk(root: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+        if !root.exists() || depth > MAX_LOCAL_CONFIG_DEPTH { return Ok(()); }
+        for entry in std::fs::read_dir(root).map_err(|e| Error::io(root, e))? {
+            let entry = entry.map_err(|e| Error::io(root, e))?;
+            let path = entry.path();
+            if path.is_dir() {
+                if !skip_local_config_dir(&entry.file_name()) && depth < MAX_LOCAL_CONFIG_DEPTH { walk(&path, depth + 1, out)?; }
+            } else if std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_LOCAL_CONFIG_BYTES) && std::fs::read_to_string(&path).is_ok() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out)?;
+    Ok(out)
 }
 
 fn prompt(session: &store::Session, opts: &SendOptions) -> String {
@@ -505,7 +654,6 @@ pub(super) async fn drive(
         .join(&opts.session)
         .join(opts.harness.as_ref().unwrap());
     let resume_claude = tool == ToolId::Claude && session.thread_id.is_some();
-    let mut cmd = configure(root, tool, &bin, &home, &work, opts, prep, Some(session))?;
     let mut input = prompt(session, opts);
     if resume_claude {
         input = opts.prompt.clone();
@@ -523,6 +671,7 @@ pub(super) async fn drive(
             input.push_str(&format!("\nAttached image: {}", path.display()));
         }
     }
+    let mut cmd = configure_with_input(root, tool, &bin, &home, &work, opts, prep, Some(session), &input)?;
     let mut claude_state = ClaudeStreamState::new();
     let mut utf8_carry = Vec::new();
     let run = async {
@@ -693,6 +842,55 @@ mod tests {
                     .contains(&prep.api_key));
             }
         }
+    }
+
+    #[test]
+    fn all_external_harnesses_build_without_raw_keys_in_argv_for_each_credential_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let harnesses = ["claude", "antigravity", "dsh", "pi", "grok", "kimi", "qwen", "zcode", "opencode", "codex"];
+        for kind in ["cloudborne", "api_key", "local"] {
+            for harness in harnesses {
+                let root = tmp.path().join(format!("{kind}-{harness}"));
+                let prep = Prepared {
+                    vendor: "openai".into(), network: Default::default(), http: reqwest::Client::new(),
+                    api_key: "secret-raw-key".into(), agent_pat: Some("secret-pat".into()), gateway_session: None,
+                    inference_origin: "https://provider.example/api/v1".into(), wire_override: Some(super::super::CustomWireProtocol::OpenaiResponses),
+                    credential: super::super::CredentialSelection { kind: kind.into(), key_id: (kind == "api_key").then(|| "id".into()) },
+                    owner: store::Owner { account_id: 1, origin: "https://owner-relay.example".into() },
+                };
+                let opts: SendOptions = serde_json::from_value(json!({"prompt":"hello secret-raw-key", "session":"test", "harness":harness, "model":"gpt-5.4", "permissionMode":"full"})).unwrap();
+                let tool = super::super::harness(harness).unwrap().unwrap_or(ToolId::Pi);
+                let cmd = configure(tmp.path(), tool, Path::new("test-cli"), &root, &work, &opts, &prep, None).unwrap();
+                assert!(cmd.as_std().get_args().all(|arg| !arg.to_string_lossy().contains("secret-raw-key")), "{kind} {harness}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_config_copy_is_bounded_and_skips_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let destination = tmp.path().join("destination");
+        std::fs::create_dir_all(source.join("brain")).unwrap();
+        std::fs::create_dir_all(source.join("nested/deeper/too-deep")).unwrap();
+        std::fs::create_dir_all(source.join("sessions")).unwrap();
+        std::fs::write(source.join("settings.json"), "{} ").unwrap();
+        std::fs::write(source.join("brain/large.json"), "{} ").unwrap();
+        std::fs::write(source.join("sessions/transcript.json"), "{} ").unwrap();
+        std::fs::write(source.join("nested/kept.json"), "{} ").unwrap();
+        std::fs::write(source.join("nested/deeper/kept-at-limit.json"), "{} ").unwrap();
+        std::fs::write(source.join("nested/deeper/too-deep/skipped.json"), "{} ").unwrap();
+        std::fs::write(source.join("large.log"), vec![b'x'; (MAX_LOCAL_CONFIG_BYTES + 1) as usize]).unwrap();
+        copy_tree(&source, &destination).unwrap();
+        assert!(destination.join("settings.json").exists());
+        assert!(destination.join("nested/kept.json").exists());
+        assert!(!destination.join("brain/large.json").exists());
+        assert!(!destination.join("sessions/transcript.json").exists());
+        assert!(destination.join("nested/deeper/kept-at-limit.json").exists());
+        assert!(!destination.join("nested/deeper/too-deep/skipped.json").exists());
+        assert!(!destination.join("large.log").exists());
     }
 
     #[test]
