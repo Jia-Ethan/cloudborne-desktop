@@ -264,51 +264,41 @@ fn decode_utf8_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
     carry.extend_from_slice(bytes); let valid = match std::str::from_utf8(carry) { Ok(_) => carry.len(), Err(e) => e.valid_up_to() }; let text = String::from_utf8_lossy(&carry[..valid]).to_string(); carry.drain(..valid); text
 }
 
+fn has_symlink_in_path(path: &Path, root: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if std::fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink()) { return true; }
+        if candidate == root { break; }
+        current = candidate.parent();
+    }
+    false
+}
+
+fn safe_local_file(path: &Path) -> bool {
+    !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_LOCAL_CONFIG_BYTES)
+}
+
 fn copy_file_if_present(source: &Path, destination: &Path) -> Result<bool> {
-    if !source.exists() { return Ok(false); }
-    if std::fs::metadata(source).map(|m| m.len() > MAX_LOCAL_CONFIG_BYTES).unwrap_or(true) { return Ok(false); }
+    if source.parent().is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())) || !safe_local_file(source) { return Ok(false); }
     let text = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
     fsx::write_private(destination, &text)?;
     Ok(true)
 }
 
-const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
-const MAX_LOCAL_CONFIG_DEPTH: usize = 2;
-
-fn skip_local_config_dir(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_string_lossy().to_ascii_lowercase().as_str(),
-        "brain" | "sessions" | "logs" | "cache" | "history" | "tmp" | "worktrees" | "node_modules"
-    )
-}
-
-/// Copy only the small, shallow native configuration overlay.  CLI homes also
-/// contain multi-gigabyte transcripts and caches, so this intentionally never
-/// behaves like a general-purpose directory copy.
-fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
-    fn copy_level(source: &Path, destination: &Path, depth: usize) -> Result<()> {
-        if !source.exists() || depth > MAX_LOCAL_CONFIG_DEPTH { return Ok(()); }
-        for entry in std::fs::read_dir(source).map_err(|e| Error::io(source, e))? {
-            let entry = entry.map_err(|e| Error::io(source, e))?;
-            let from = entry.path();
-            let name = entry.file_name();
-            if from.is_dir() {
-                if skip_local_config_dir(&name) || depth == MAX_LOCAL_CONFIG_DEPTH { continue; }
-                copy_level(&from, &destination.join(name), depth + 1)?;
-                continue;
-            }
-            let Ok(metadata) = std::fs::metadata(&from) else { continue };
-            if metadata.len() > MAX_LOCAL_CONFIG_BYTES { continue; }
-            let Ok(text) = std::fs::read_to_string(&from) else { continue };
-            fsx::write_private(&destination.join(name), &text)?;
-        }
-        Ok(())
+fn copy_whitelisted(source_root: &Path, destination_root: &Path, files: &[&str]) -> Result<()> {
+    for relative in files {
+        let source = source_root.join(relative);
+        let destination = destination_root.join(relative);
+        if has_symlink_in_path(&source, source_root) { continue; }
+        let _ = copy_file_if_present(&source, &destination)?;
     }
-    copy_level(source, destination, 0)
+    Ok(())
 }
 
-fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provider: bool) -> Result<()> {
-    if !source.exists() { return Ok(()); }
+const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
+fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provider: bool, origins: &[&str]) -> Result<()> {
+    if !safe_local_file(source) { return Ok(()); }
     let raw = fsx::read_or_empty(source)?;
     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
     if remove_provider {
@@ -316,34 +306,37 @@ fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provid
         if let Some(env) = value.get_mut("env").and_then(|v| v.as_object_mut()) {
             for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] { env.remove(key); }
         }
-        fn scrub(value: &mut serde_json::Value) {
+        fn scrub(value: &mut serde_json::Value, origins: &[&str]) {
             match value {
-                serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
+                serde_json::Value::Array(items) => items.iter_mut().for_each(|item| scrub(item, origins)),
                 serde_json::Value::Object(object) => {
-                    object.remove("cloudborne");
                     let keys: Vec<String> = object.iter().filter_map(|(key, value)| {
                         let lower = key.to_ascii_lowercase();
-                        let is_url = lower == "baseurl" || lower == "base_url";
-                        let relay = value.as_str().is_some_and(|s| {
-                            let lower = s.to_ascii_lowercase();
-                            lower.contains("cloudborne") || lower.contains("relay")
+                        let injected_env = lower.ends_with("_api_key") || lower.ends_with("_auth_token") || lower.ends_with("_base_url") || lower.starts_with("cloudborne_");
+                        let is_origin = value.as_str().is_some_and(|s| {
+                            let value = s.trim_end_matches('/');
+                            origins.iter().any(|origin| {
+                                let origin = origin.trim_end_matches('/');
+                                value == origin || value.strip_prefix(origin).is_some_and(|rest| rest.starts_with('/'))
+                            })
                         });
-                        (is_url && relay).then(|| key.clone())
+                        let cloudborne_env_ref = value.as_str().is_some_and(|s| s.to_ascii_uppercase().contains("{ENV:CLOUDBORNE_"));
+                        (key == "cloudborne" || injected_env || is_origin || cloudborne_env_ref || value.as_str().is_some_and(|s| s.contains("cb_dt_"))).then(|| key.clone())
                     }).collect();
                     for key in keys { object.remove(&key); }
-                    object.values_mut().for_each(scrub);
+                    object.values_mut().for_each(|item| scrub(item, origins));
                 }
                 _ => {}
             }
         }
-        scrub(&mut value);
+        scrub(&mut value, &origins);
     }
     fsx::write_private(destination, &fsx::render_json_like(&value, &raw))
 }
 
 fn copy_local_grok(user_home: &Path, home: &Path) -> Result<()> {
     let source = tools::grok::config_path(user_home);
-    if source.exists() {
+    if safe_local_file(&source) {
         let raw = fsx::read_or_empty(&source)?;
         let stripped = fsx::strip_block(&raw)?;
         let mut doc = fsx::parse_toml(&stripped, "~/.grok/config.toml")?;
@@ -356,13 +349,24 @@ fn copy_local_grok(user_home: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_local_claude(user_home: &Path, home: &Path) -> Result<()> {
+fn copy_local_whitelist(user_home: &Path, home: &Path, harness: &str) -> Result<()> {
+    let (source, destination, files): (&Path, &Path, &[&str]) = match harness {
+        "qwen" => (&user_home.join(".qwen"), home, &["settings.json", "oauth_creds.json", "credentials.json"]),
+        "kimi" => (&user_home.join(".kimi"), home, &["config.toml", "kimi.json", "credentials.json"]),
+        "zcode" => (&user_home.join(".zcode"), &home.join(".zcode"), &["cli/config.json", "v2/config.json", "auth.json"]),
+        "antigravity" => (&user_home.join(".gemini"), &home.join(".gemini"), &["google_accounts.json", "antigravity-cli/settings.json"]),
+        _ => return Ok(()),
+    };
+    copy_whitelisted(source, destination, files)
+}
+
+fn copy_local_claude(user_home: &Path, home: &Path, origins: &[&str]) -> Result<()> {
     let _ = copy_file_if_present(&user_home.join(".claude/.credentials.json"), &home.join(".credentials.json"))?;
     let raw = fsx::read_or_empty(&user_home.join(".claude.json"))?;
     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
     value["hasCompletedOnboarding"] = json!(true);
     fsx::write_private(&home.join(".claude.json"), &fsx::render_json_like(&value, &raw))?;
-    copy_json_without_cloudborne(&tools::claude::settings_path(user_home), &home.join("settings.json"), true)
+    copy_json_without_cloudborne(&tools::claude::settings_path(user_home), &home.join("settings.json"), true, origins)
 }
 
 fn copy_local_codex(user_home: &Path, home: &Path, work: &Path) -> Result<()> {
@@ -420,8 +424,14 @@ fn configure_with_input(
     #[cfg(windows)] cmd.creation_flags(0x08000000);
     if let Ok(path) = std::env::join_paths(tools::detect::search_path(&tools::home_dir())) { cmd.env("PATH", path); }
     for name in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "DEEPSEEK_API_KEY", "CLOUDBORNE_AGENT_PAT", "CLOUDBORNE_AGENT_KEY"] { cmd.env_remove(name); }
+    for (name, _) in std::env::vars() {
+        if name.ends_with("_API_KEY") || name.ends_with("_AUTH_TOKEN") || name.ends_with("_BASE_URL") || name.starts_with("CLOUDBORNE_") {
+            cmd.env_remove(name);
+        }
+    }
     let local = prep.credential.kind == "local";
     let origin = if prep.inference_origin.trim().is_empty() { prep.owner.origin.as_str() } else { prep.inference_origin.as_str() };
+    let origins = [prep.owner.origin.as_str(), crate::station::GLOBAL, crate::station::CN];
     let base = super::api_v1_base(origin);
     let user_home = if cfg!(test) { root.to_path_buf() } else { tools::home_dir() };
     let harness = opts.harness.as_deref().unwrap_or("");
@@ -429,7 +439,7 @@ fn configure_with_input(
     if local {
         match harness {
             "claude" => {
-                copy_local_claude(&user_home, home)?;
+                copy_local_claude(&user_home, home, &origins)?;
                 cmd.env("CLAUDE_CONFIG_DIR", home).args(["--print", "--setting-sources", "user", "--permission-mode", opts.mode().claude(), "--model", &opts.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
                 if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) { cmd.args(["--resume", thread]); }
                 if !opts.effort.trim().is_empty() { let effort = match opts.effort.trim() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"|"max"|"ultra"=>"max", _=>"medium" }; cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort); }
@@ -447,28 +457,29 @@ fn configure_with_input(
                 if opts.mode() == super::PermissionMode::Full { cmd.arg("--always-approve"); }
             }
             "qwen" => {
-                copy_tree(&user_home.join(".qwen"), home)?;
+                copy_local_whitelist(&user_home, home, "qwen")?;
                 let settings = home.join("settings.json");
-                if settings.exists() { copy_json_without_cloudborne(&settings, &settings, true)?; }
+                if settings.exists() { copy_json_without_cloudborne(&settings, &settings, true, &origins)?; }
                 cmd.env("QWEN_HOME", home).args(["-p", "", "-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]);
             }
             "zcode" => {
-                copy_tree(&user_home.join(".zcode"), &home.join(".zcode"))?;
+                copy_local_whitelist(&user_home, home, "zcode")?;
                 let cfg = home.join(".zcode/cli/config.json");
-                if cfg.exists() { copy_json_without_cloudborne(&cfg, &cfg, true)?; }
+                if cfg.exists() { copy_json_without_cloudborne(&cfg, &cfg, true, &origins)?; }
                 cmd.env("HOME", home).env("USERPROFILE", home).args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--no-color", "-p", &input]);
                 if opts.model.contains('/') { cmd.args(["--model", &opts.model]); }
             }
             "opencode" => {
                 let cfg = home.to_path_buf();
-                copy_json_without_cloudborne(&user_home.join(".config/opencode/opencode.json"), &cfg.join("opencode.json"), true)?;
-                cmd.env("XDG_CONFIG_HOME", home).args(["run", "--dir", work.to_string_lossy().as_ref()]);
+                copy_json_without_cloudborne(&user_home.join(".config/opencode/opencode.json"), &cfg.join("opencode.json"), true, &origins)?;
+                let _ = copy_file_if_present(&user_home.join(".local/share/opencode/auth.json"), &home.join("auth.json"))?;
+                cmd.env("XDG_CONFIG_HOME", home).env("XDG_DATA_HOME", home).args(["run", "--dir", work.to_string_lossy().as_ref()]);
                 if opts.model.contains('/') { cmd.args(["-m", &opts.model]); }
                 if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
                 cmd.arg(input);
             }
             "kimi" => {
-                copy_tree(&user_home.join(".kimi"), home)?;
+                copy_local_whitelist(&user_home, home, "kimi")?;
                 let cfg = home.join("config.toml");
                 if cfg.exists() {
                     let raw = fsx::read_or_empty(&cfg)?;
@@ -481,13 +492,9 @@ fn configure_with_input(
                 } else { cmd.env("KIMI_HOME", home).args(["-p", "--stdin"]); }
                 if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
             }
-            "dsh" => {
-                copy_tree(&user_home.join(".dsh"), home)?;
-                for entry in walk_text_files(home)? { let raw = fsx::read_or_empty(&entry)?; if let Ok(stripped) = fsx::strip_block(&raw) { fsx::write_private(&entry, &stripped)?; } }
-                cmd.env("DSH_HOME", home).args(["--profile", "headless", "-"]);
-            }
+            "dsh" => return Err(Error::Config("DSH does not support local accounts".into())),
             "antigravity" => {
-                copy_tree(&user_home.join(".gemini"), &home.join(".gemini"))?;
+                copy_local_whitelist(&user_home, home, "antigravity")?;
                 let settings = tools::antigravity::settings_path(home);
                 if settings.exists() {
                     let raw = fsx::read_or_empty(&settings)?;
@@ -498,10 +505,7 @@ fn configure_with_input(
                 cmd.env("HOME", home).env("USERPROFILE", home).args(["--no-server", "--model", &opts.model, "--mode", opts.mode().antigravity(), "--print"]);
                 if opts.mode() == super::PermissionMode::Full { cmd.arg("--dangerously-skip-permissions"); }
             }
-            "pi" => {
-                copy_tree(&user_home.join(".pi"), home)?;
-                cmd.env("PI_CODING_AGENT_DIR", home).args(["--print", "--no-session", "--model", &opts.model]);
-            }
+            "pi" => return Err(Error::Config("Pi does not support local accounts".into())),
             _ => return Err(Error::Other("Unsupported CLI".into())),
         }
         return Ok(cmd)
@@ -560,25 +564,6 @@ fn configure_with_input(
         }
     }
     Ok(cmd)
-}
-
-fn walk_text_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
-    fn walk(root: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
-        if !root.exists() || depth > MAX_LOCAL_CONFIG_DEPTH { return Ok(()); }
-        for entry in std::fs::read_dir(root).map_err(|e| Error::io(root, e))? {
-            let entry = entry.map_err(|e| Error::io(root, e))?;
-            let path = entry.path();
-            if path.is_dir() {
-                if !skip_local_config_dir(&entry.file_name()) && depth < MAX_LOCAL_CONFIG_DEPTH { walk(&path, depth + 1, out)?; }
-            } else if std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_LOCAL_CONFIG_BYTES) && std::fs::read_to_string(&path).is_ok() {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(root, 0, &mut out)?;
-    Ok(out)
 }
 
 fn prompt(session: &store::Session, opts: &SendOptions) -> String {
@@ -849,7 +834,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let harnesses = ["claude", "antigravity", "dsh", "pi", "grok", "kimi", "qwen", "zcode", "opencode", "codex"];
+        let harnesses = ["claude", "antigravity", "grok", "kimi", "qwen", "zcode", "opencode", "codex"];
         for kind in ["cloudborne", "api_key", "local"] {
             for harness in harnesses {
                 let root = tmp.path().join(format!("{kind}-{harness}"));
@@ -869,28 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn native_config_copy_is_bounded_and_skips_history() {
+    fn whitelisted_config_copy_is_bounded_and_skips_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
         let destination = tmp.path().join("destination");
-        std::fs::create_dir_all(source.join("brain")).unwrap();
-        std::fs::create_dir_all(source.join("nested/deeper/too-deep")).unwrap();
-        std::fs::create_dir_all(source.join("sessions")).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("settings.json"), "{} ").unwrap();
-        std::fs::write(source.join("brain/large.json"), "{} ").unwrap();
-        std::fs::write(source.join("sessions/transcript.json"), "{} ").unwrap();
-        std::fs::write(source.join("nested/kept.json"), "{} ").unwrap();
-        std::fs::write(source.join("nested/deeper/kept-at-limit.json"), "{} ").unwrap();
-        std::fs::write(source.join("nested/deeper/too-deep/skipped.json"), "{} ").unwrap();
-        std::fs::write(source.join("large.log"), vec![b'x'; (MAX_LOCAL_CONFIG_BYTES + 1) as usize]).unwrap();
-        copy_tree(&source, &destination).unwrap();
+        std::fs::write(source.join("credentials.json"), "{} ").unwrap();
+        std::fs::write(source.join("large.json"), vec![b'x'; (MAX_LOCAL_CONFIG_BYTES + 1) as usize]).unwrap();
+        #[cfg(unix)] std::os::unix::fs::symlink(source.join("settings.json"), source.join("linked.json")).unwrap();
+        copy_whitelisted(&source, &destination, &["settings.json", "credentials.json", "large.json", "linked.json"]).unwrap();
         assert!(destination.join("settings.json").exists());
-        assert!(destination.join("nested/kept.json").exists());
-        assert!(!destination.join("brain/large.json").exists());
-        assert!(!destination.join("sessions/transcript.json").exists());
-        assert!(destination.join("nested/deeper/kept-at-limit.json").exists());
-        assert!(!destination.join("nested/deeper/too-deep/skipped.json").exists());
-        assert!(!destination.join("large.log").exists());
+        assert!(destination.join("credentials.json").exists());
+        assert!(!destination.join("large.json").exists());
+        #[cfg(unix)] assert!(!destination.join("linked.json").exists());
     }
 
     #[test]

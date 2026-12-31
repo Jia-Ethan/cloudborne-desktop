@@ -1587,6 +1587,9 @@ pub async fn agent_models(s: State<'_, Session>, harness: Option<String>, creden
     let s = &*current;
     let harness = harness.as_deref().unwrap_or("builtin");
     if credential.as_ref().is_some_and(|c| c.kind == "local") {
+        if !agent::supports_local_account(harness) {
+            return Err(Error::Config(format!("Harness {harness} does not support local accounts")));
+        }
         return Ok(agent::catalog::local_catalog(harness).models);
     }
     if credential.as_ref().is_some_and(|c| c.kind == "api_key") {
@@ -1856,6 +1859,9 @@ async fn prepare_agent_turn(
         options.model = saved.as_ref().and_then(|s| s.model.clone()).unwrap_or_default();
     }
     let selection = options.credential.clone().or_else(|| saved.as_ref().and_then(|s| s.credential_kind.clone().map(|kind| agent::CredentialSelection { kind, key_id: s.credential_key_id.clone() }))).unwrap_or_default();
+    if selection.kind == "local" && !agent::supports_local_account(&harness) {
+        return Err(Error::Config(format!("Harness {harness} does not support local accounts")));
+    }
     options.credential = Some(selection.clone());
     let (key, vendor, wire_override, inference_origin) = if selection.kind == "local" {
         let model = if options.model.trim().is_empty() { agent::catalog::local_catalog(&harness).models.default.unwrap_or_else(|| "auto".into()) } else { options.model.clone() };

@@ -498,9 +498,13 @@ fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool
 }
 
 fn copy_if_present(source: &Path, destination: &Path) -> Result<bool> {
-    if !source.exists() {
-        return Ok(false);
+    let mut current = Some(source);
+    while let Some(path) = current {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { return Ok(false); }
+        current = path.parent();
     }
+    let Ok(metadata) = std::fs::symlink_metadata(source) else { return Ok(false) };
+    if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 { return Ok(false); }
     let contents = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
     crate::fsx::write_private(destination, &contents)?;
     Ok(true)
@@ -510,6 +514,11 @@ fn write_local_codex_config(home: &Path, work: &Path) -> Result<()> {
     let user_home = tools::home_dir();
     let _ = copy_if_present(&tools::codex::auth_path(&user_home), &home.join("auth.json"))?;
     let source = tools::codex::config_path(&user_home);
+    let mut current = Some(source.as_path());
+    while let Some(path) = current {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { return Ok(()); }
+        current = path.parent();
+    }
     let raw = crate::fsx::read_or_empty(&source)?;
     let stripped = crate::fsx::strip_block(&raw)?;
     let mut doc: toml_edit::DocumentMut = if stripped.trim().is_empty() {
@@ -1253,6 +1262,12 @@ pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
     }
 }
 
+/// Whether this harness can use the user's native OAuth/local account.
+/// Keep this list in sync with the frontend capability matrix.
+pub fn supports_local_account(harness: &str) -> bool {
+    matches!(harness, "claude" | "codex" | "antigravity" | "grok" | "kimi" | "qwen" | "zcode" | "opencode")
+}
+
 pub fn harnesses() -> Vec<HarnessInfo> {
     [("builtin","Cloudborne Code","Cloudborne native coding agent"),("claude","Claude Code","Anthropic CLI"),
         ("codex","Codex","Codex app-server"),("antigravity","Antigravity","Google agy CLI"),
@@ -1266,12 +1281,14 @@ pub fn harnesses() -> Vec<HarnessInfo> {
             let location = if builtin { None } else { tools::detect::find_binary(&tools::home_dir(), match id { "antigravity" => "agy", _ => id }) }
                 .or_else(|| if id=="codex" { runtime::installed(&root()) } else { None })
                 .map(|p| p.display().to_string());
-            let local = if builtin { None } else { local_account(id) };
-            HarnessInfo { id, name, installed: builtin || location.is_some(), location, builtin, description, supports_local_account: !builtin, local_account: local }
+            let supports_local = supports_local_account(id);
+            let local = supports_local.then(|| local_account(id)).flatten();
+            HarnessInfo { id, name, installed: builtin || location.is_some(), location, builtin, description, supports_local_account: supports_local, local_account: local }
         }).collect()
 }
 
 fn local_account(id: &str) -> Option<LocalAccountStatus> {
+    if !supports_local_account(id) { return None; }
     let home = tools::home_dir();
     let paths: Vec<std::path::PathBuf> = match id {
         "claude" => vec![home.join(".claude.json")],
@@ -1300,6 +1317,17 @@ pub fn not_available() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_account_capability_matrix_is_explicit() {
+        for harness in ["claude", "codex", "antigravity", "grok", "kimi", "qwen", "zcode", "opencode"] {
+            assert!(supports_local_account(harness));
+            let catalog = crate::agent::catalog::local_catalog(harness);
+            assert!(!catalog.models.models.is_empty());
+            assert!(catalog.models.default.is_some());
+        }
+        for harness in ["builtin", "dsh", "pi"] { assert!(!supports_local_account(harness)); }
+    }
 
     #[test]
     fn workdir_change_excludes_reserve_and_releases_on_error_per_owner_and_task() {

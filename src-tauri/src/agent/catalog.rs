@@ -329,7 +329,7 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
 }
 
 pub fn local_catalog(harness: &str) -> Catalog {
-    let ids: Vec<&str> = match harness {
+    let mut ids: Vec<String> = match harness {
         "claude" => vec!["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
         "codex" => vec!["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"],
         "antigravity" => vec!["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6", "claude-opus-4-6"],
@@ -337,11 +337,33 @@ pub fn local_catalog(harness: &str) -> Catalog {
         "kimi" => vec!["kimi-k2.5", "kimi-for-coding"],
         "qwen" => vec!["qwen3-coder-plus", "qwen3-max"],
         "zcode" => vec!["glm-5", "glm-4.7"],
-        _ => vec![],
-    };
+        "opencode" => vec!["claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4", "gemini-2.5-pro", "deepseek-chat"],
+        _ => Vec::new(),
+    }.into_iter().map(String::from).collect();
+    if harness == "opencode" {
+        let path = crate::tools::home_dir().join(".config/opencode/opencode.json");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(providers) = value.get("provider").and_then(|v| v.as_object()) {
+                    for provider in providers.values() {
+                        if let Some(models) = provider.get("models").and_then(|v| v.as_object()) {
+                            ids.extend(models.keys().filter(|id| !id.trim().is_empty()).cloned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if harness == "antigravity" {
+        return catalog_from_models(harness, ids);
+    }
     let mut c = Catalog::default();
-    c.add(harness, None, "", ids.into_iter().map(String::from).collect());
-    c.finish()
+    c.add(harness, None, "", ids);
+    let c = c.finish();
+    if c.models.models.is_empty() && super::supports_local_account(harness) {
+        return catalog_from_models(harness, vec!["claude-sonnet-4-6".into()]);
+    }
+    c
 }
 
 pub fn catalog_from_models(harness: &str, ids: Vec<String>) -> Catalog {
@@ -352,7 +374,15 @@ pub fn catalog_from_models(harness: &str, ids: Vec<String>) -> Catalog {
             accepted.push(id);
         }
     }
-    c.add(harness, None, "", accepted.clone());
+    if harness == "antigravity" {
+        for id in &accepted {
+            if !c.all_items.iter().any(|item| item.id == *id) {
+                c.all_items.push(AgentModelItem { id: id.clone(), vendor: tools::vendor(id).into(), group_id: None, is_omni: false, is_flagship: false });
+            }
+        }
+    } else {
+        c.add(harness, None, "", accepted.clone());
+    }
     for id in accepted {
         if !c.all_items.iter().any(|item| item.id == id) {
             c.all_items.push(AgentModelItem { id, vendor: "custom".into(), group_id: None, is_omni: false, is_flagship: false });
