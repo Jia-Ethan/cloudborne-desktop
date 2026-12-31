@@ -419,6 +419,10 @@ fn read_all(root: &Path) -> Vec<Session> {
 }
 
 /// Newest first.
+pub fn owner_sessions(root: &Path, owner: &Owner) -> Vec<Session> {
+    read_all(root).into_iter().filter(|s| owner.owns(s)).collect()
+}
+
 pub fn list(root: &Path, owner: &Owner) -> Vec<Summary> {
     let mut out: Vec<Summary> = read_all(root).iter().filter(|s| owner.can_read(s)).map(|s| Summary::of(root, s)).collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));

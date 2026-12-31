@@ -8,6 +8,7 @@ pub(super) struct Guardrails {
     seen: HashMap<[u8; 32], usize>,
     failed: usize,
     nudged: bool,
+    extended_checks: usize,
 }
 
 fn changes(items: &[Value]) -> impl Iterator<Item = &str> {
@@ -127,6 +128,14 @@ impl Guardrails {
         self.nudged = true;
         Some(format!("Code changed since the last command. Verify now with an appropriate check ({}) unless the user prohibited execution. Report the result or why verification is unavailable.",commands.join(", ")))
     }
+    pub fn verify_for_effort(&mut self, round: usize, mode: PermissionMode, commands: &[String], items: &[Value], effort: &str) -> Option<String> {
+        if effort != "ultra" { return self.verify(round, mode, commands, items); }
+        if self.extended_checks >= 2 || round >= 140 || mode == PermissionMode::Ask || commands.is_empty() { return None; }
+        let start = items.iter().rposition(|i| i["type"] == "command_execution").map_or(0, |n| n + 1);
+        if !changes(&items[start..]).any(code) { return None; }
+        self.extended_checks += 1;
+        Some(format!("Persistence Mode verification {} of 2. Code changed since the last command. Run an appropriate check ({}) and report the result.", self.extended_checks, commands.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +190,21 @@ mod tests {
             .unwrap()
             .contains("cargo test"));
         assert!(g.verify(3, Full, &commands, &items).is_none());
+    }
+
+    #[test]
+    fn ultra_persistence_allows_two_verification_reminders_up_to_round_140() {
+        use PermissionMode::*;
+        let mut g = Guardrails::default();
+        let commands = ["cargo test".to_owned()];
+        let items = vec![json!({"type":"file_change","status":"completed","changes":[{"path":"lib.rs"}]})];
+        assert!(g.verify_for_effort(60, Workspace, &commands, &items, "medium").is_none());
+        let first = g.verify_for_effort(60, Workspace, &commands, &items, "ultra").unwrap();
+        assert!(first.contains("1 of 2"));
+        let second = g.verify_for_effort(139, Workspace, &commands, &items, "ultra").unwrap();
+        assert!(second.contains("2 of 2"));
+        assert!(g.verify_for_effort(139, Workspace, &commands, &items, "ultra").is_none());
+        let mut g2 = Guardrails::default();
+        assert!(g2.verify_for_effort(140, Workspace, &commands, &items, "ultra").is_none());
     }
 }

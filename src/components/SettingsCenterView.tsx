@@ -15,6 +15,7 @@ import { LANGS, useI18n, type Lang } from '../i18n';
 import { CANONICAL_TIERS, getTierDisplayName, normalizeTierCode, resolveDisplayMembership, tierRank, type TierCode } from '../membership';
 import { useTheme, useTierTheme, type ThemeMode, type TierThemePref } from '../theme';
 import type { Updater } from '../update';
+import type { DreamController } from '../useDreamMode';
 import { Icon, type IconName } from './Icon';
 import { Mark } from './Mark';
 import { StationSwitcher } from './StationSwitcher';
@@ -46,6 +47,7 @@ export function SettingsCenterView({
   publicSettings,
   switchingStation,
   updater,
+  dream,
   initialSection = 'member',
   onSwitchStation,
   onRefreshUser,
@@ -62,6 +64,7 @@ export function SettingsCenterView({
   publicSettings: PublicSettings | null;
   switchingStation?: boolean;
   updater: Updater;
+  dream?: DreamController;
   initialSection?: SettingsSection;
   onSwitchStation: (target: 'global' | 'cn') => void;
   onRefreshUser: () => Promise<void> | void;
@@ -92,6 +95,7 @@ export function SettingsCenterView({
   const [netMode, setNetMode] = useState<NetworkConfig['mode']>('system');
   const [proxyUrl, setProxyUrl] = useState('');
   const [netSaving, setNetSaving] = useState(false);
+  const [dreamSaving, setDreamSaving] = useState(false);
 
   useEffect(() => {
     setSection(initialSection);
@@ -378,6 +382,56 @@ export function SettingsCenterView({
                     </button>
                   </div>
                 </div>
+
+                {dream && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[14px] font-medium">
+                        <Icon name="moon" className="size-3.5 text-ink-2" />
+                        <span>{t('settings.dreamModeLabel')}</span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-ink-2">{t('settings.dreamModeDesc')}</p>
+                    </div>
+                    <div className="seg seg-sm shrink-0" role="radiogroup" aria-label={t('settings.dreamModeLabel')}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={dream.dreamEnabled}
+                        disabled={dreamSaving}
+                        className={dream.dreamEnabled ? 'on' : ''}
+                        onClick={() => {
+                          if (dream.dreamEnabled || dreamSaving) return;
+                          setDreamSaving(true);
+                          dream
+                            .setDreamEnabled(true)
+                            .then(() => onToast(t('memory.dreamSavedOn')))
+                            .catch((e) => onToast(errorText(e, t('common.genericError'))))
+                            .finally(() => setDreamSaving(false));
+                        }}
+                      >
+                        {t('settings.autoUpdateOn')}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={!dream.dreamEnabled}
+                        disabled={dreamSaving}
+                        className={!dream.dreamEnabled ? 'on' : ''}
+                        onClick={() => {
+                          if (!dream.dreamEnabled || dreamSaving) return;
+                          setDreamSaving(true);
+                          dream
+                            .setDreamEnabled(false)
+                            .then(() => onToast(t('memory.dreamSavedOff')))
+                            .catch((e) => onToast(errorText(e, t('common.genericError'))))
+                            .finally(() => setDreamSaving(false));
+                        }}
+                      >
+                        {t('settings.autoUpdateOff')}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Local Tool Config Backups */}

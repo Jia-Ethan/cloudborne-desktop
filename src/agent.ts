@@ -18,11 +18,87 @@ export interface SkillInfo {
   path: string;
 }
 
+export interface MemorySettings {
+  dream_enabled: boolean;
+}
+
+export interface MemoryDiaryEntry {
+  id: string;
+  kind: 'bootstrap' | 'manual' | 'dream' | 'rollback' | 'manual_edit' | string;
+  timestamp: number;
+  scopes: ('global' | 'project' | string)[];
+  summary: string;
+  project_name?: string | null;
+  revision_id?: string | null;
+}
+
 export interface MemorySnapshot {
   global: string;
   project: string;
   project_name?: string | null;
   has_project: boolean;
+  settings?: MemorySettings;
+  last_bootstrap_at?: number | null;
+  last_updated_at?: number | null;
+  last_dream_at?: number | null;
+  pending_sessions?: number;
+  dream_due?: boolean;
+  diary?: MemoryDiaryEntry[];
+}
+
+export type MemoryJobStage =
+  | 'scanning_local'
+  | 'analyzing_profile'
+  | 'drafting_questions'
+  | 'writing_memory'
+  | 'scanning_sessions'
+  | 'consolidating'
+  | 'pruning';
+
+export type MemoryJobEvent = {
+  type: 'stage';
+  stage: MemoryJobStage;
+  detail?: string | null;
+};
+
+export interface MemoryBootstrapProbeOptions {
+  workdir?: string | null;
+  model?: string | null;
+  lang: string;
+}
+
+export interface MemoryBootstrapProbeResult {
+  probe_id: string;
+  profile_tags: string[];
+  impression: string;
+  questions: Question[];
+  has_project: boolean;
+  project_name?: string | null;
+}
+
+export interface MemoryBootstrapCommitOptions {
+  probe_id: string;
+  answers: Record<string, string[]>;
+  skipped?: boolean;
+  workdir?: string | null;
+  model?: string | null;
+  lang: string;
+}
+
+export interface MemoryRefreshOptions {
+  kind: 'manual' | 'dream';
+  scope: 'all' | 'global' | 'project';
+  workdir?: string | null;
+  model?: string | null;
+  lang: string;
+}
+
+export interface MemoryJobResult {
+  snapshot: MemorySnapshot;
+  changed_scopes: ('global' | 'project' | string)[];
+  summary: string;
+  revision_id?: string | null;
+  no_changes: boolean;
 }
 
 export interface CompactSessionResult {
@@ -177,8 +253,23 @@ export function confirmsTurnPersistence(event: AgentEvent): boolean {
   return event.type === 'session' || event.type === 'item' || event.type === 'delta';
 }
 
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh';
-export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh'];
+export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export const EFFORTS: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+export function normalizeEffort(raw: string | null | undefined): Effort {
+  if (
+    raw === 'minimal' ||
+    raw === 'low' ||
+    raw === 'medium' ||
+    raw === 'high' ||
+    raw === 'xhigh' ||
+    raw === 'max' ||
+    raw === 'ultra'
+  ) {
+    return raw;
+  }
+  return 'medium';
+}
 
 export interface Turn {
   prompt: string;
@@ -320,6 +411,34 @@ export const agentApi = {
     invoke<MemorySnapshot>('agent_memory_get', { workdir: workdir ?? null }),
   memorySave: (scope: 'global' | 'project', workdir: string | null, content: string) =>
     invoke<MemorySnapshot>('agent_memory_save', { scope, workdir, content }),
+  memorySettingsSet: (dreamEnabled: boolean, workdir?: string | null) =>
+    invoke<MemorySnapshot>('agent_memory_settings_set', { dreamEnabled, workdir: workdir ?? null }),
+  memoryRollback: (revisionId: string, workdir?: string | null) =>
+    invoke<MemorySnapshot>('agent_memory_rollback', { revisionId, workdir: workdir ?? null }),
+  memoryBootstrapProbe: (
+    options: MemoryBootstrapProbeOptions,
+    onEvent?: (e: MemoryJobEvent) => void,
+  ) => {
+    const channel = new Channel<MemoryJobEvent>();
+    if (onEvent) channel.onmessage = onEvent;
+    return invoke<MemoryBootstrapProbeResult>('agent_memory_bootstrap_probe', { options, channel });
+  },
+  memoryBootstrapCommit: (
+    options: MemoryBootstrapCommitOptions,
+    onEvent?: (e: MemoryJobEvent) => void,
+  ) => {
+    const channel = new Channel<MemoryJobEvent>();
+    if (onEvent) channel.onmessage = onEvent;
+    return invoke<MemoryJobResult>('agent_memory_bootstrap_commit', { options, channel });
+  },
+  memoryRefresh: (
+    options: MemoryRefreshOptions,
+    onEvent?: (e: MemoryJobEvent) => void,
+  ) => {
+    const channel = new Channel<MemoryJobEvent>();
+    if (onEvent) channel.onmessage = onEvent;
+    return invoke<MemoryJobResult>('agent_memory_refresh', { options, channel });
+  },
   compactSession: (session: string) =>
     invoke<CompactSessionResult>('agent_compact_session', { session }),
   /** Starts a turn; returns the session id (new when `session` is null). */

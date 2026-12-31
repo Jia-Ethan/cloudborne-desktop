@@ -27,6 +27,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(session)
         .manage(agent::SharedRuns::default())
+        .manage(agent::memory_jobs::SharedMemoryJobs::default())
         .manage(update::SharedUpdater::default())
         .manage(desktop_auth::SharedDesktopAuth::default())
         .setup(|app| {
@@ -177,6 +178,11 @@ pub fn run() {
             commands::agent_list_skills,
             commands::agent_memory_get,
             commands::agent_memory_save,
+            commands::agent_memory_settings_set,
+            commands::agent_memory_rollback,
+            commands::agent_memory_bootstrap_probe,
+            commands::agent_memory_bootstrap_commit,
+            commands::agent_memory_refresh,
             commands::agent_compact_session,
             commands::agent_set_workdir,
             commands::agent_truncate_turns,

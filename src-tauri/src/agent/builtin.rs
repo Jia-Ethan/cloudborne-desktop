@@ -796,10 +796,11 @@ impl Turn<'_> {
 
     async fn system_prompt(&self) -> Result<instructions::Digest> {
         let (lang, work, clarify, mode) = (self.opts.lang.clone(), self.project().map(Path::to_owned), self.opts.clarify, self.opts.mode());
+        let effort = self.opts.effort.clone();
         let memory = self.memory().snapshot().ok();
         let mut context = tokio::task::spawn_blocking(move || {
             let skills = super::skills::list(work.as_deref());
-            instructions::builtin_context(&lang,work.as_deref(),clarify,mode,memory,skills)
+            instructions::builtin_context(&lang,work.as_deref(),clarify,mode,memory,skills,&effort)
         }).await.map_err(|e| Error::Other(e.to_string()))?;
         context.text = protocol::scrub_with_key(&context.text,&self.api_key);
         Ok(context)
@@ -862,8 +863,12 @@ impl Turn<'_> {
         let mut history = wire.history(self.session, opts)?;
         self.maybe_compact_history(wire, &mut history);
         let mut tool_rounds = 0;
+        let (round_limit, reminder_round) = match opts.effort.as_str() {
+            "minimal" => (24, 20), "low" => (40, 34), "medium" | "high" => (64, 56),
+            "xhigh" => (80, 72), "max" => (96, 86), "ultra" => (160, 144), _ => (64, 56),
+        };
         let mut guard = super::guardrails::Guardrails::default();
-        while tool_rounds < 64 {
+        while tool_rounds < round_limit {
             let prep = if let Some(station) = &prep.gateway_session {
                 let mut refreshed = prep.clone();
                 refreshed.api_key = station
@@ -966,7 +971,7 @@ impl Turn<'_> {
                 }
             }
             if reply.calls.is_empty() {
-                if let Some(check) = guard.verify(tool_rounds,opts.mode(),&system.verify,&self.session.turns.last().unwrap().items) {
+                if let Some(check) = guard.verify_for_effort(tool_rounds,opts.mode(),&system.verify,&self.session.turns.last().unwrap().items,&opts.effort) {
                     wire.remind(&mut history,Some(&reply.text),&check);
                     continue;
                 }
@@ -1036,7 +1041,7 @@ impl Turn<'_> {
                     .unwrap_or_else(|e| format!("Tool error: {e}"));
                 results.push(bounded(protocol::scrub_with_key(&output, &self.api_key)));
             }
-            if tool_rounds == 56 {
+            if tool_rounds == reminder_round {
                 if let Some(last) = results.last_mut() {
                     *last = with_reminder(last);
                 }
@@ -1054,6 +1059,9 @@ impl Turn<'_> {
             }
             if tool_rounds >= 6 {
                 wire.compact_turn(&mut history);
+            }
+            if opts.effort == "ultra" && tool_rounds > 0 && tool_rounds % 12 == 0 {
+                self.maybe_compact_history(wire, &mut history);
             }
             let mut steers = std::mem::take(&mut self.interrupted);
             steers.extend(self.reservation.drain(Drain::AfterTools));

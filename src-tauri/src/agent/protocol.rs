@@ -161,7 +161,16 @@ fn s(v: &Value) -> &str {
 }
 
 fn effort(opts: &SendOptions) -> &'static str {
-    match opts.effort.as_str() { "low" => "low", "high" => "high", "xhigh" => "xhigh", _ => "medium" }
+    match opts.effort.as_str() { "minimal"=>"minimal", "low" => "low", "high" => "high", "xhigh" => "xhigh", "max"=>"max", "ultra"=>"ultra", _ => "medium" }
+}
+
+fn vendor_effort(vendor: &str, level: &str) -> &'static str {
+    match (vendor, level) {
+        ("openai", "minimal") | ("anthropic", "minimal") | ("gemini", "minimal") | ("antigravity", "minimal") | ("deepseek", "minimal") => "low",
+        ("openai", "max") | ("openai", "ultra") | ("gemini", "xhigh") | ("gemini", "max") | ("gemini", "ultra") | ("antigravity", "xhigh") | ("antigravity", "max") | ("antigravity", "ultra") => "high",
+        ("anthropic", "max") | ("anthropic", "ultra") | ("deepseek", "max") | ("deepseek", "ultra") => "max",
+        (_, "low") => "low", (_, "medium") => "medium", (_, "high") => "high", (_, "xhigh") => "xhigh", _ => "medium",
+    }
 }
 
 fn claude_version(model: &str) -> Option<(u32, u32)> {
@@ -925,14 +934,23 @@ impl Wire {
                 body["messages"] = Value::Array(messages);
                 if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen" | "mimo" | "hunyuan") {
                     let level = effort(opts);
-                    if matches!(level, "medium" | "high" | "xhigh") {
-                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && level == "xhigh" { "max" } else { level });
-                    }
-                    if prep.vendor == "qwen" && matches!(level, "medium" | "high" | "xhigh") {
+                    let reasoning = match level {
+                        "minimal" => None,
+                        "low" => Some("low"),
+                        "medium" => Some("medium"),
+                        "high" => Some("high"),
+                        "xhigh" if prep.vendor == "deepseek" => Some("max"),
+                        "xhigh" => Some("xhigh"),
+                        "max" | "ultra" if prep.vendor == "deepseek" => Some("max"),
+                        "max" | "ultra" => Some("high"),
+                        _ => Some("medium"),
+                    };
+                    if let Some(reasoning) = reasoning { body["reasoning_effort"] = reasoning.into(); }
+                    if prep.vendor == "qwen" && matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
                         body["enable_thinking"] = true.into();
                     }
                     if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "mimo" | "hunyuan")
-                        && matches!(level, "medium" | "high" | "xhigh") {
+                        && matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
@@ -945,10 +963,20 @@ impl Wire {
                 if prep.vendor == "openai" {
                     body["include"] = json!(["reasoning.encrypted_content"]);
                     body["reasoning"] = json!({"summary":"auto"});
-                    body["reasoning"]["effort"] = effort(opts).into();
+                    let level = effort(opts);
+                    let model = opts.model.to_ascii_lowercase();
+                    body["reasoning"]["effort"] = match level {
+                        "minimal" | "low" => "low",
+                        "medium" => "medium",
+                        "high" => "high",
+                        "xhigh" => "xhigh",
+                        "max" | "ultra" if model.contains("gpt-6") || model.contains("astra") => "max",
+                        "max" | "ultra" => "xhigh",
+                        _ => "medium",
+                    }.into();
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 } else if prep.vendor == "grok" {
-                    let level = effort(opts);
+                    let level = vendor_effort(&prep.vendor, effort(opts));
                     body["reasoning"] = json!({"effort": if level == "xhigh" { "high" } else { level }, "summary":"auto"});
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 }
@@ -976,21 +1004,18 @@ impl Wire {
                     let level = effort(opts);
                     if adaptive_claude(&model) {
                         let xhigh = if model.contains("mythos-preview") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
-                        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-                        body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
-                    } else if matches!(level, "medium" | "high" | "xhigh") {
-                        body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, _ => 16384 }});
+                        body["output_config"] = json!({"effort": match level { "minimal" | "low" => "low", "medium" => "medium", "high" => "high", "xhigh" => xhigh, "max" | "ultra" => "max", _ => "medium" }});
+                        if level != "minimal" { body["thinking"] = json!({"type":"adaptive","display":"summarized"}); }
+                    } else if matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
+                        body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, "xhigh" => 16384, _ => 24576 }});
                     }
                 } else if matches!(prep.vendor.as_str(), "gemini" | "antigravity") {
                     let level = effort(opts);
-                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":level});
-                    body["reasoning_effort"] = level.into();
-                    body["thinking"] = json!({"type":"enabled","budget_tokens":match level {
-                        "low" => 1024,
-                        "medium" => 4096,
-                        "high" => 12288,
-                        _ => 24576,
-                    }});
+                    let thinking_level = match level { "minimal" | "low" => "low", "medium" => "medium", _ => "high" };
+                    let budget = match level { "minimal" => 256, "low" => 1024, "medium" => 4096, "high" => 12288, "xhigh" => 24576, "max" | "ultra" => 32768, _ => 4096 };
+                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":thinking_level});
+                    body["reasoning_effort"] = match level { "xhigh" | "max" | "ultra" => "xhigh", _ => thinking_level }.into();
+                    body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
                 }
                 "/v1/messages"
             }
@@ -2546,5 +2571,88 @@ mod tests {
         let deepseek = b(&reqs[3]);
         assert_eq!(deepseek["thinking"], json!({"type":"enabled"}));
         assert_eq!(deepseek["reasoning_effort"], "max");
+    }
+
+    #[tokio::test]
+    async fn seven_tier_effort_maps_safely_for_minimal_max_and_ultra_across_vendors() {
+        use crate::api::test_relay::serve;
+        let sse_messages = (
+            "200 OK",
+            [
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"message_stop"}),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
+        );
+        let sse_responses = (
+            "200 OK",
+            [
+                json!({"type":"response.output_text.delta","delta":"ok"}),
+                json!({"type":"response.completed","response":{"id":"r1"}}),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
+        );
+        let sse_chat = (
+            "200 OK",
+            format!("data: {}\r\n\r\n", json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})),
+        );
+        let (origin, seen) = serve(vec![
+            sse_responses.clone(),
+            sse_responses.clone(),
+            sse_responses,
+            sse_messages.clone(),
+            sse_messages.clone(),
+            sse_messages,
+            sse_chat.clone(),
+            sse_chat,
+        ]).await;
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let hist = vec![json!({"role":"user","content":"hi"})];
+
+        for (vendor, model, effort_val) in [
+            ("openai", "gpt-6.3-astra", "minimal"),
+            ("openai", "gpt-6.3-astra", "ultra"),
+            ("openai", "gpt-5.4", "ultra"),
+            ("anthropic", "claude-opus-5-6", "minimal"),
+            ("anthropic", "claude-opus-5-6", "ultra"),
+            ("gemini", "gemini-helium", "ultra"),
+            ("deepseek", "deepseek-v4.1-flash", "minimal"),
+            ("deepseek", "deepseek-v4.1-flash", "ultra"),
+        ] {
+            let wire = Wire::for_vendor(vendor);
+            let prep = Prepared {
+                owner: store::Owner { account_id: 1, origin: origin.clone() },
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
+                network: Default::default(), http: reqwest::Client::new(),
+            };
+            let opts: SendOptions = serde_json::from_value(json!({
+                "session":"s1","prompt":"hi","model":model,"effort":effort_val
+            })).unwrap();
+            wire.stream(&prep, &opts, &hist, "sys", &mut activity, |_, _| {}).await.unwrap();
+        }
+        let reqs = seen.await.unwrap();
+        let b = |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+
+        assert_eq!(b(&reqs[0])["reasoning"]["effort"], "low");
+        assert_eq!(b(&reqs[1])["reasoning"]["effort"], "max");
+        assert_eq!(b(&reqs[2])["reasoning"]["effort"], "xhigh");
+
+        let claude_min = b(&reqs[3]);
+        assert!(claude_min.get("thinking").is_none());
+        assert_eq!(claude_min["output_config"]["effort"], "low");
+        let claude_ultra = b(&reqs[4]);
+        assert_eq!(claude_ultra["output_config"]["effort"], "max");
+        assert_eq!(claude_ultra["thinking"], json!({"type":"adaptive","display":"summarized"}));
+
+        let gemini_ultra = b(&reqs[5]);
+        assert_eq!(gemini_ultra["thinking"]["budget_tokens"], 32768);
+        assert_eq!(gemini_ultra["thinking_config"]["thinking_level"], "high");
+        assert_eq!(gemini_ultra["reasoning_effort"], "xhigh");
+
+        let ds_min = b(&reqs[6]);
+        assert!(ds_min.get("thinking").is_none());
+        assert!(ds_min.get("reasoning_effort").is_none());
+        let ds_ultra = b(&reqs[7]);
+        assert_eq!(ds_ultra["thinking"], json!({"type":"enabled"}));
+        assert_eq!(ds_ultra["reasoning_effort"], "max");
     }
 }

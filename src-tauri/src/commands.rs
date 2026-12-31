@@ -43,10 +43,13 @@ pub async fn station_get(s: State<'_, Session>) -> Result<crate::station::Statio
 
 #[tauri::command]
 pub async fn station_switch(
-    s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>,
+    s: State<'_, Session>,
+    auth: State<'_, SharedDesktopAuth>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
     station: String,
 ) -> Result<StationSwitchResult> {
     agent::catalog::invalidate();
+    jobs.cancel_all();
     let result = s.switch_station(&station, &auth).await;
     if result.is_ok() { agent::catalog::invalidate(); }
     result
@@ -476,10 +479,18 @@ pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
 /// account that took over, or null when none is signed in (the UI shows the
 /// login page).
 #[tauri::command]
-pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -> Result<Option<User>> {
+pub async fn logout(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+) -> Result<Option<User>> {
     agent::catalog::invalidate();
     let s = &*s.current().await;
-    s.logout(|id| runs.clear_owner(&owner_for(s, id))).await?;
+    s.logout(|id| {
+        let owner = owner_for(s, id);
+        runs.clear_owner(&owner);
+        jobs.cancel_owner(&owner);
+    }).await?;
     let result = current_user(s).await;
     if result.is_ok() { agent::catalog::invalidate(); }
     result
@@ -513,8 +524,14 @@ pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
 /// code next (`{ kind: "two_factor" }`). Otherwise `{ kind: "signed_out",
 /// email }`: it needs its password typed again.
 #[tauri::command]
-pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, user_id: i64) -> Result<SwitchOutcome> {
+pub async fn account_switch(
+    s: State<'_, Session>,
+    auth: State<'_, SharedDesktopAuth>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    user_id: i64,
+) -> Result<SwitchOutcome> {
     agent::catalog::invalidate();
+    jobs.cancel_all();
     let s = &*s.current().await;
     auth.cancel();
     let out = s.switch(user_id).await?;
@@ -547,11 +564,18 @@ pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesk
 /// password. Returns the active account afterwards, null when none is signed in.
 #[tauri::command]
 pub async fn account_remove(
-    s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, user_id: i64,
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    user_id: i64,
 ) -> Result<Option<User>> {
     agent::catalog::invalidate();
     let s = &*s.current().await;
-    s.remove(user_id, |id| runs.clear_owner(&owner_for(s, id))).await?;
+    s.remove(user_id, |id| {
+        let owner = owner_for(s, id);
+        runs.clear_owner(&owner);
+        jobs.cancel_owner(&owner);
+    }).await?;
     current_user(s).await
 }
 
@@ -1576,6 +1600,54 @@ pub async fn agent_memory_save(s: State<'_, Session>, scope: String, workdir: Op
     agent::memory::Memory::new(&root,&owner,work.as_deref(),"").save(&scope,&content)
 }
 
+#[tauri::command]
+pub async fn agent_memory_settings_set(s: State<'_, Session>, dream_enabled: bool, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?; let root=agent::root(); let work=agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").set_settings(agent::memory::MemorySettings{dream_enabled})
+}
+#[tauri::command]
+pub async fn agent_memory_rollback(s: State<'_, Session>, revision_id: String, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?; let root=agent::root(); let work=agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").rollback(&revision_id)
+}
+#[tauri::command]
+pub async fn agent_memory_bootstrap_probe(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapProbeOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryBootstrapProbeResult> {
+    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::probe(&agent::root(),&owner,&prep,&model,options,&jobs,&channel).await
+}
+#[tauri::command]
+pub async fn agent_memory_bootstrap_commit(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapCommitOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::commit(&agent::root(),&owner,&prep,&model,options,&jobs,&channel).await
+}
+#[tauri::command]
+pub async fn agent_memory_refresh(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    options: agent::memory_jobs::MemoryRefreshOptions,
+    channel: Channel<agent::memory_jobs::MemoryJobEvent>,
+) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let current = s.current().await;
+    let owner = agent_owner(&current).await?;
+    let root = agent::root();
+    if options.kind == "dream" {
+        let work = agent::memory::project(&root, options.workdir.as_deref())?;
+        let snapshot = agent::memory::Memory::new(&root, &owner, work.as_deref(), "").snapshot()?;
+        if runs.has_active() || !snapshot.dream_due {
+            return Ok(agent::memory_jobs::MemoryJobResult {
+                snapshot,
+                changed_scopes: vec![],
+                summary: if runs.has_active() { "Skipped while coding" } else { "Dream is not due" }.into(),
+                revision_id: None,
+                no_changes: true,
+            });
+        }
+    }
+    let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::refresh(&root, &owner, &prep, &model, options, &jobs, runs.has_active(), &channel).await
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct CompactSessionResult {
     pub summary: String,
@@ -1706,6 +1778,24 @@ async fn prepare_agent_turn(
         vendor: selected.vendor,
         gateway_session: Some(s.clone()),
     })
+}
+
+async fn prepare_memory_job(s: &std::sync::Arc<StationSession>, owner: agent::store::Owner, requested: Option<String>) -> Result<(agent::Prepared, String)> {
+    let uid = owner.account_id;
+    let catalog = agent::catalog::load(s, uid, "builtin").await?;
+    let selected_result = if let Some(value) = requested.as_deref().filter(|value| !value.trim().is_empty()) {
+        catalog.select(s, uid, value).await
+    } else {
+        catalog.select(s, uid, "").await
+    };
+    let (token, selected) = match selected_result {
+        Ok(value) => value,
+        Err(_) => catalog.select(s, uid, "").await?,
+    };
+    if s.active().await != Some(uid) {
+        return Err(Error::Unauthorized);
+    }
+    Ok((agent::Prepared { network: s.client.network.clone(), http: s.client.no_redirect_http(), vendor: selected.vendor, api_key: token, owner, agent_pat: None, gateway_session: Some(s.clone()) }, selected.id))
 }
 
 #[tauri::command]

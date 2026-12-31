@@ -14,6 +14,7 @@ pub mod catalog;
 mod instructions;
 pub mod skills;
 pub mod memory;
+pub mod memory_jobs;
 mod runtime;
 pub mod store;
 
@@ -97,6 +98,14 @@ pub struct SendOptions {
 }
 
 type RunKey = (store::Owner, String);
+
+pub(crate) fn codex_effort(model: &str, effort: &str) -> &'static str {
+    match effort {
+        "minimal" | "low" => "low", "medium" => "medium", "high" => "high", "xhigh" => "xhigh",
+        "max" | "ultra" if model.to_ascii_lowercase().contains("gpt-6") || model.to_ascii_lowercase().contains("astra") => "max",
+        "max" | "ultra" => "xhigh", _ => "medium",
+    }
+}
 
 struct RunningTurn {
     // Deletion waits for the worker to release the checkout, including a
@@ -850,7 +859,7 @@ async fn drive_exec(
         .arg("--model")
         .arg(&opts.model)
         .arg("-c")
-        .arg(format!("model_reasoning_effort={:?}", opts.effort))
+        .arg(format!("model_reasoning_effort={:?}", codex_effort(&opts.model, &opts.effort)))
         // Codex's catalog asks for no thinking summary unless told to.
         .arg("-c")
         .arg("model_reasoning_summary=\"auto\"")
