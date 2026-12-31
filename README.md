@@ -1,12 +1,17 @@
 # Cloudborne Desktop
 
-Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：直接在本机启动内置编程 Agent（默认大陆站直连 + DeepSeek）或并行编排 Claude Code、Codex、反重力（Antigravity `agy`）、DSH、Pi 等智能体，支持 Git Worktree 自动隔离、双栏并行、行级 Diff 批注回传、文件快编与内嵌终端；支持一键创建全模型通用 Key（Omni Key，按会员等级开放）并将 CLI 与桌面端（Claude、Codex、反重力、ZCode、Grok Build、Pi、DSH）一键连通并实时校验中转站网关。支持 macOS 和 Windows。
+Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：直接在本机启动内置编程 Agent（默认大陆站直连 + 免配 Key 自动最优通道）或并行编排 Claude Code、Codex、反重力（Antigravity `agy`）、DSH、Grok Build、Kimi Code、Pi、Qwen Code、ZCode、OpenCode 等 11 项智能体，支持「平台额度 / 本机账号 / 自有 API key」三路凭据切换、Git Worktree 自动隔离、双栏并行、行级 Diff 批注回传、文件快编与内嵌终端；支持一键创建全模型通用 Key（Omni Key，按会员等级开放）并将 CLI 与桌面端（Claude、Codex、反重力、ZCode、Grok Build、Pi、DSH）一键连通并实时校验中转站网关。支持 macOS 和 Windows。
 
 产品形态参照 TeamoRouter 桌面端（首页是客户端卡片列表，每张卡片一个「连接」按钮）。只参照交互，不复用对方的代码、素材或图形。
 
 ## 状态
 
-v2.1.1 为当前公开 Latest 版本（2026-12-31；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+v2.2.0 为当前公开 Latest 版本（2027-01-01；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+
+- Mira 对齐的双栏「智能体 + 模型」选择器、三路额度来源与 11 智能体驱动升级（v2.2.0）：
+  - **统一双栏选择器、11 智能体矩阵与独立推理深度按键**：底栏合并为「智能体 · 模型」单胶囊触发器 + `592px` 双栏浮层（`src/components/AgentModelPicker.tsx`），左栏完整列出 `Cloudborne Code`、`Claude Code`、`Codex`、`Antigravity`、`DSH`、`Grok Build`、`Kimi Code`、`Pi`、`Qwen Code`、`ZCode`、`OpenCode` 全部 11 项智能体及实时额度/未安装置灰状态，右栏提供额度切换、按厂商分组且主力旗舰置顶的全量模型目录（`groupAllVendorModels`）、即时搜索与手动刷新；7 档推理深度独立为紧邻胶囊按键（`src/components/ModelMenu.tsx`）。
+  - **免配 Key 自动最优调度与三路凭据安全隔离**：平台额度免手动配 Key，直走 `cb_dt_` 最高可用通道并放宽全量可用模型选择；新增「本机账号」（覆盖 8 款支持原生登录态的 CLI，经白名单文件复制、全路径 `symlink_metadata` 软链防护及站点 Origin 感知清理自动剥离全局一键接入配置）与「自有 API key」（设备级安全存储、IPC 仅返掩码、内置主流服务商预设与 `/v1`·`/v4`·`/v1beta` 版本路径自适应拼接，支持直接输入自定义模型 ID）；凭据切换自动重置会话 `thread_id`。
+  - **工作台沉底输入框与现代无衬线 Display 问候排版**：新建空态与会话态共用底部 `.composer-dock` 容器，消除首条消息发送时的位移跳变并留出充裕上弹菜单空间；空态问候标题升级为现代无衬线 Display 字体栈。
 
 - 7 档内置标签推理深度条、漂浮记忆云层与每日动态问候（v2.1.1）：
   - **7 档内置标签一体化推理深度条**：模型菜单推理深度升级为 `36px` 粗胶囊进度条（菜单宽度 `340px`），移除「推理深度」标题、节点圆点与底部外置刻度行，将「即答 · 轻析 · 从容 · 细勘 · 深研 · Max · Persistence ∞」全部按精确列宽内置于条内（英文紧凑为 `Min / Low / Med / High / XH / Max / Persistence ∞`），支持直接点选、平滑拖拽与键盘调节；`Max` 与 `Persistence ∞` 采用 2 倍周期对称色带 + 纯 GPU 合成 `translate3d(-50%, 0, 0)` 无缝循环。
@@ -297,6 +302,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.1.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.1.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.2.0`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.2.0)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
