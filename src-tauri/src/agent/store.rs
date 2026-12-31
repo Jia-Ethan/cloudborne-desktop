@@ -68,6 +68,10 @@ pub struct Session {
     pub account_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_key_id: Option<String>,
     /// Codex's thread id, once the first turn has started one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -136,6 +140,10 @@ pub struct Summary {
     pub updated_at: i64,
     pub pinned: bool,
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_key_id: Option<String>,
     #[serde(default)]
     pub workdir: Option<String>,
     #[serde(default)]
@@ -152,7 +160,7 @@ pub struct Summary {
 
 impl Summary {
     fn of(root: &Path, s: &Session) -> Self {
-        Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), workdir_is_scratch: is_scratch_workdir(root, s.workdir.as_deref()), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
+        Summary { workdir: s.workdir.clone(), base_workdir: s.base_workdir.clone(), worktree_branch: s.worktree_branch.clone(), harness: s.harness.clone(), model: s.model.clone(), credential_kind: s.credential_kind.clone(), credential_key_id: s.credential_key_id.clone(), workdir_is_scratch: is_scratch_workdir(root, s.workdir.as_deref()), id: s.id.clone(), title: s.title.clone(), updated_at: s.updated_at, pinned: s.pinned, archived: s.archived }
     }
 }
 
@@ -246,6 +254,8 @@ pub fn begin_turn(root: &Path, id: &str, title: String, owner: &Owner, turn: Tur
             updated_at: now,
             account_id: Some(owner.account_id),
             origin: Some(owner.origin.clone()),
+            credential_kind: None,
+            credential_key_id: None,
             thread_id: None,
             turns: vec![],
             pinned: false,
@@ -505,7 +515,7 @@ mod tests {
 
     fn session(id: &str, at: i64) -> Session {
         let owner = owner();
-        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None }
+        Session { id: id.into(), title: "t".into(), updated_at: at, account_id: Some(owner.account_id), origin: Some(owner.origin), credential_kind: None, credential_key_id: None, thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None }
     }
 
     #[test]

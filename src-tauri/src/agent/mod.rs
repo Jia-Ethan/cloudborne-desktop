@@ -35,6 +35,56 @@ use crate::error::{Error, Result};
 use crate::lang::tr;
 use crate::tools;
 
+fn default_credential_kind() -> String { "cloudborne".into() }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomWireProtocol {
+    OpenaiChat,
+    OpenaiResponses,
+    AnthropicMessages,
+    Gemini,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSelection {
+    #[serde(default = "default_credential_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+impl Default for CredentialSelection {
+    fn default() -> Self { Self { kind: default_credential_kind(), key_id: None } }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomApiKeyProfile {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub wire: CustomWireProtocol,
+    pub masked_key: String,
+    pub models: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveCustomApiKeyInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub wire: CustomWireProtocol,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
 pub use store::{Session as StoredSession, Summary};
 
 pub use protocol::Event;
@@ -95,6 +145,8 @@ pub struct SendOptions {
     pub clarify: Option<bool>,
     #[serde(default, alias = "permissionMode")]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub credential: Option<CredentialSelection>,
 }
 
 type RunKey = (store::Owner, String);
@@ -521,12 +573,12 @@ pub async fn compact_session(
         ),
         images: vec![], attachments: vec![], model: resolved_model,
         harness: Some("builtin".into()), workdir: session.workdir.clone(), use_worktree: None,
-        effort: "low".into(), lang: "en".into(), clarify: Some(false), permission_mode: Some("workspace".into()),
+        effort: "low".into(), lang: "en".into(), clarify: Some(false), permission_mode: Some("workspace".into()), credential: None,
     };
     let summary = if opts.model.is_empty() {
         fallback
     } else {
-        let wire = protocol::Wire::for_vendor(&prep.vendor);
+        let wire = protocol::Wire::for_prepared(prep);
         let channel = Channel::new(|_| Ok(()));
         let mut activity = protocol::Activity::new(&channel);
         let history = vec![serde_json::json!({"role":"user","content":opts.prompt})];
@@ -559,6 +611,9 @@ pub struct Prepared {
     pub owner: store::Owner,
     pub agent_pat: Option<String>,
     pub gateway_session: Option<Arc<crate::session::StationSession>>,
+    pub inference_origin: String,
+    pub wire_override: Option<CustomWireProtocol>,
+    pub credential: CredentialSelection,
 }
 
 pub(crate) fn scrub_failure(message: impl AsRef<str>, api_key: &str) -> String {
@@ -584,6 +639,17 @@ async fn prepare_work(root: &Path, opts: &mut SendOptions, session: &mut store::
     if opts.harness.is_none() {
         opts.harness = session.saved_harness().map(str::to_owned);
     }
+    let requested_credential = opts.credential.clone().unwrap_or_else(|| CredentialSelection {
+        kind: session.credential_kind.clone().unwrap_or_else(default_credential_kind),
+        key_id: session.credential_key_id.clone(),
+    });
+    let previous_credential = (session.credential_kind.clone().unwrap_or_else(default_credential_kind), session.credential_key_id.clone());
+    if previous_credential != (requested_credential.kind.clone(), requested_credential.key_id.clone()) {
+        session.thread_id = None;
+    }
+    session.credential_kind = Some(requested_credential.kind);
+    session.credential_key_id = requested_credential.key_id;
+    opts.credential = Some(CredentialSelection { kind: session.credential_kind.clone().unwrap_or_else(default_credential_kind), key_id: session.credential_key_id.clone() });
     let requested = opts.workdir.as_deref().filter(|s| !s.trim().is_empty());
     let legacy = session.thread_id.is_some() && requested.is_none()
         && session.workdir.is_none() && opts.harness.as_deref() == Some("codex");
@@ -1071,7 +1137,16 @@ pub async fn answer(runs: &Runs, owner: store::Owner, session: String, request: 
 
 #[derive(Serialize)]
 pub struct HarnessInfo {
-    id: &'static str, name: &'static str, installed: bool, location: Option<String>, builtin: bool, description: &'static str,
+    pub id: &'static str, pub name: &'static str, pub installed: bool, pub location: Option<String>, pub builtin: bool, pub description: &'static str,
+    pub supports_local_account: bool,
+    pub local_account: Option<LocalAccountStatus>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct LocalAccountStatus {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
@@ -1079,6 +1154,9 @@ pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
     match id {
         "builtin" => Ok(None), "codex" => Ok(Some(Codex)), "claude" => Ok(Some(Claude)),
         "antigravity" => Ok(Some(Antigravity)), "dsh" => Ok(Some(Dsh)), "pi" => Ok(Some(Pi)),
+        "grok" | "kimi" => Ok(Some(Grok)),
+        "qwen" | "opencode" => Ok(Some(Pi)),
+        "zcode" => Ok(Some(Zcode)),
         _ => Err(Error::Other("Unknown harness".into())),
     }
 }
@@ -1086,15 +1164,41 @@ pub fn harness(id: &str) -> Result<Option<tools::ToolId>> {
 pub fn harnesses() -> Vec<HarnessInfo> {
     [("builtin","Cloudborne Code","Cloudborne native coding agent"),("claude","Claude Code","Anthropic CLI"),
         ("codex","Codex","Codex app-server"),("antigravity","Antigravity","Google agy CLI"),
-        ("dsh","DSH","DeepSeek Harness"),("pi","Pi","Pi coding agent")].into_iter()
+        ("dsh","DSH","DeepSeek Harness"),("grok","Grok Build","Grok coding agent"),
+        ("kimi","Kimi Code","Kimi coding agent"),("pi","Pi","Pi coding agent"),
+        ("qwen","Qwen Code","Qwen coding agent"),("zcode","ZCode","Zhipu coding agent"),
+        ("opencode","OpenCode","OpenCode coding agent")].into_iter()
         .map(|(id,name,description)| {
             let tool = harness(id).expect("known harness");
             let builtin = tool.is_none();
-            let location = tool.and_then(|t| tools::detect::locate_cli(t,&tools::home_dir()))
+            let location = if builtin { None } else { tools::detect::find_binary(&tools::home_dir(), match id { "antigravity" => "agy", _ => id }) }
                 .or_else(|| if id=="codex" { runtime::installed(&root()) } else { None })
                 .map(|p| p.display().to_string());
-            HarnessInfo { id, name, installed: builtin || location.is_some(), location, builtin, description }
+            let local = if builtin { None } else { local_account(id) };
+            HarnessInfo { id, name, installed: builtin || location.is_some(), location, builtin, description, supports_local_account: !builtin, local_account: local }
         }).collect()
+}
+
+fn local_account(id: &str) -> Option<LocalAccountStatus> {
+    let home = tools::home_dir();
+    let paths: Vec<std::path::PathBuf> = match id {
+        "claude" => vec![home.join(".claude.json")],
+        "codex" => vec![home.join(".codex/auth.json")],
+        "antigravity" => vec![home.join(".gemini/google_accounts.json")],
+        "grok" => vec![home.join(".grok/auth.json")],
+        "kimi" => vec![home.join(".kimi/kimi.json")],
+        "zcode" => vec![home.join(".zcode")],
+        "opencode" => vec![home.join(".local/share/opencode/auth.json")],
+        "qwen" => vec![home.join(".qwen")],
+        "dsh" | "pi" => vec![home.join(format!(".{id}"))],
+        _ => vec![],
+    };
+    let path = paths.into_iter().find(|p| p.exists())?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let email = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.' && c != '_' && c != '-')
+        .find(|s| s.contains('@') && s.contains('.'))
+        .map(|s| { let mut chars=s.chars(); format!("{}•••{}", chars.next().unwrap_or('•'), s.rsplit_once('@').map(|(_,d)| format!("@{d}")).unwrap_or_default()) });
+    Some(LocalAccountStatus { available: true, label: email.or_else(|| Some("OAuth".into())) })
 }
 
 pub fn not_available() -> Error {
@@ -1207,7 +1311,7 @@ mod tests {
         let prep = Prepared {
             owner: owner.clone(), network: Default::default(), http: reqwest::Client::new(),
             vendor: String::new(), api_key: String::new(), agent_pat: None,
-            gateway_session: None,
+            gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ch = Channel::new(move |body| {
@@ -1438,7 +1542,7 @@ mod tests {
         assert_eq!(serde_json::to_value(Event::session(&first)).unwrap(), json!({
             "type":"session", "workdir":first.workdir,
             "workdir_is_scratch":false, "base_workdir":first.base_workdir,
-            "worktree_branch":first.worktree_branch, "harness":"codex", "model":"gpt-5.4"
+            "worktree_branch":first.worktree_branch, "harness":"codex", "model":"gpt-5.4", "credential_kind":"cloudborne"
         }));
         first.thread_id = Some("saved-thread".into());
         store::save_if_present(root, &first).unwrap();
@@ -1544,7 +1648,7 @@ mod tests {
             api_key: "dummy-key".into(),
             owner: store::Owner { account_id: 3, origin: "https://relay.example/".into() },
             agent_pat: Some("dummy-pat".into()),
-            gateway_session: None,
+            gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         let cfg = codex_home(root, &prep.owner).join("config.toml");
         let cmd = codex_command(root, Path::new("codex"), &prep, &work, None).unwrap();
@@ -1596,7 +1700,7 @@ mod tests {
         session.turns.push(turn("second"));
         session.turns.push(turn("current"));
         store::save_if_present(root.path(), &session).unwrap();
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-secret".into(), owner: owner.clone(), agent_pat: None, gateway_session: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-secret".into(), owner: owner.clone(), agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default() };
         let runs = Runs::default();
         assert!(compact_session(root.path(), &runs, &other, &id, &prep, None).await.is_err());
         let active = reserve(Arc::new(runs), &owner, &id).unwrap();

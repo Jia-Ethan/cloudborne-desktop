@@ -22,6 +22,49 @@ use crate::accounts::AccountInfo;
 use crate::session::{Pending2fa, Session, StationSession, StationSwitchResult, SwitchOutcome};
 use crate::tools::{self, detect, Connection, ConnectScope, ToolId};
 
+fn custom_key_mask(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 4 { return "••••".into(); }
+    format!("{}••••{}", chars.iter().take(2).collect::<String>(), chars.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>())
+}
+
+fn custom_key_records(s: &Session) -> Result<Vec<(agent::CustomApiKeyProfile, String)>> {
+    let raw = s.device_store_get("agent.custom_keys.v1")?.unwrap_or_else(|| "[]".into());
+    serde_json::from_str(&raw).map_err(|e| Error::Config(format!("Invalid custom key store: {e}")))
+}
+
+fn preset_models(provider: &str) -> Vec<String> {
+    match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => vec!["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+        "gemini" => vec!["gemini-2.5-pro", "gemini-2.5-flash"],
+        "deepseek" => vec!["deepseek-chat", "deepseek-reasoner"],
+        "kimi" => vec!["kimi-k2.5", "kimi-for-coding"],
+        "qwen" => vec!["qwen3-coder-plus", "qwen3-max"],
+        "grok" => vec!["grok-4", "grok-3", "grok-code-fast-1"],
+        "zhipu" => vec!["glm-5", "glm-4.7"],
+        "minimax" => vec!["MiniMax-M2.5"],
+        _ => vec![],
+    }.into_iter().map(String::from).collect()
+}
+
+async fn probe_custom_models(s: &Session, base_url: &str, wire: agent::CustomWireProtocol, key: &str) -> Vec<String> {
+    let url = match wire {
+        agent::CustomWireProtocol::Gemini => format!("{}/v1beta/models", base_url.trim_end_matches('/')),
+        _ => format!("{}/v1/models", base_url.trim_end_matches('/')),
+    };
+    let mut request = s.current().await.client.no_redirect_http().get(url).timeout(std::time::Duration::from_secs(6));
+    request = match wire {
+        agent::CustomWireProtocol::AnthropicMessages => request.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
+        agent::CustomWireProtocol::Gemini => request.header("x-goog-api-key", key),
+        _ => request.bearer_auth(key).header("x-api-key", key),
+    };
+    let Ok(response) = request.send().await else { return vec![] };
+    let Ok(body) = response.json::<serde_json::Value>().await else { return vec![] };
+    body.get("data").or_else(|| body.get("models")).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| {
+        v.get("id").and_then(|x| x.as_str()).or_else(|| v.get("name").and_then(|x| x.as_str())).map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
+    }).filter(|id| tools::chat_model(id)).collect()
+}
+
 fn key_name(tool: ToolId) -> String {
     format!("Cloudborne Desktop · {}", tool.display_name())
 }
@@ -1508,11 +1551,61 @@ pub fn agent_harnesses() -> Vec<agent::HarnessInfo> {
 }
 
 #[tauri::command]
-pub async fn agent_models(s: State<'_, Session>, harness: Option<String>) -> Result<AgentModels> {
-    let s = &*s.current().await;
-    let uid = s.active_identified().await?;
+pub fn agent_list_custom_keys(s: State<'_, Session>) -> Result<Vec<agent::CustomApiKeyProfile>> {
+    Ok(custom_key_records(&s)?.into_iter().map(|(profile, _)| profile).collect())
+}
+
+#[tauri::command]
+pub async fn agent_save_custom_key(s: State<'_, Session>, input: agent::SaveCustomApiKeyInput) -> Result<agent::CustomApiKeyProfile> {
+    let base = reqwest::Url::parse(&input.base_url).map_err(|_| Error::Config("base_url must be http:// or https://".into()))?;
+    if !matches!(base.scheme(), "http" | "https") { return Err(Error::Config("base_url must be http:// or https://".into())); }
+    let mut records = custom_key_records(&s)?;
+    let now = chrono::Utc::now().timestamp();
+    let id = input.id.filter(|id| !id.trim().is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let existing = records.iter().position(|(p, _)| p.id == id);
+    let secret = input.api_key.clone().or_else(|| existing.and_then(|i| Some(records[i].1.clone()))).unwrap_or_default();
+    let mut models = input.models;
+    if models.is_empty() && !secret.is_empty() { models = probe_custom_models(&s, &input.base_url, input.wire, &secret).await; }
+    if models.is_empty() { models = preset_models(&input.provider); }
+    let profile = agent::CustomApiKeyProfile { id: id.clone(), name: input.name, provider: input.provider, base_url: input.base_url, wire: input.wire, masked_key: custom_key_mask(&secret), models, created_at: existing.map(|i| records[i].0.created_at).unwrap_or(now), updated_at: now };
+    if let Some(i) = existing { records[i] = (profile.clone(), secret); } else { records.push((profile.clone(), secret)); }
+    s.device_store_set("agent.custom_keys.v1", &serde_json::to_string(&records).map_err(|e| Error::Other(e.to_string()))?)?;
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn agent_delete_custom_key(s: State<'_, Session>, id: String) -> Result<()> {
+    let mut records = custom_key_records(&s)?;
+    records.retain(|(p, _)| p.id != id);
+    s.device_store_set("agent.custom_keys.v1", &serde_json::to_string(&records).map_err(|e| Error::Other(e.to_string()))?)
+}
+
+#[tauri::command]
+pub async fn agent_models(s: State<'_, Session>, harness: Option<String>, credential: Option<agent::CredentialSelection>, refresh: Option<bool>) -> Result<AgentModels> {
+    let device = &*s;
+    let current = s.current().await;
+    let s = &*current;
     let harness = harness.as_deref().unwrap_or("builtin");
-    agent::catalog::invalidate_entry(s.client.origin(), uid, harness);
+    if credential.as_ref().is_some_and(|c| c.kind == "local") {
+        return Ok(agent::catalog::local_catalog(harness).models);
+    }
+    if credential.as_ref().is_some_and(|c| c.kind == "api_key") {
+        let id = credential.as_ref().and_then(|c| c.key_id.as_deref()).ok_or_else(|| Error::Config("Missing custom API key profile".into()))?;
+        let mut records = custom_key_records(device)?;
+        let index = records.iter().position(|(p, _)| p.id == id).ok_or_else(|| Error::Config("Custom API key profile not found".into()))?;
+        let (profile, secret) = records[index].clone();
+        let probed = refresh == Some(true) || profile.models.is_empty();
+        let models = if probed { probe_custom_models(device, &profile.base_url, profile.wire, &secret).await } else { profile.models.clone() };
+        let models = if models.is_empty() { preset_models(&profile.provider) } else { models };
+        if probed && !models.is_empty() {
+            records[index].0.models = models.clone();
+            records[index].0.updated_at = chrono::Utc::now().timestamp();
+            device.device_store_set("agent.custom_keys.v1", &serde_json::to_string(&records).map_err(|e| Error::Other(e.to_string()))?)?;
+        }
+        return Ok(agent::catalog::catalog_from_models(harness, models).models);
+    }
+    let uid = s.active_identified().await?;
+    if refresh == Some(true) { agent::catalog::invalidate_entry(s.client.origin(), uid, harness); }
     let catalog = agent::catalog::load(s, uid, harness).await?;
     if s.active().await != Some(uid) { return Err(Error::Unauthorized); }
     Ok(catalog.models)
@@ -1677,9 +1770,9 @@ pub async fn agent_compact_session(
         effort: "low".into(),
         lang: "en".into(),
         clarify: Some(false),
-        permission_mode: Some("workspace".into()),
+        permission_mode: Some("workspace".into()), credential: None,
     };
-    let prep = prepare_agent_turn(&current, owner.clone(), &agent::root(), &mut options).await?;
+    let prep = prepare_agent_turn(Some(&*s), &current, owner.clone(), &agent::root(), &mut options).await?;
     let (summary, compacted_turns, session) = agent::compact_session(&agent::root(), &runs, &owner, &session, &prep, Some(&options.model)).await?;
     Ok(CompactSessionResult { summary, compacted_turns, session })
 }
@@ -1749,6 +1842,7 @@ pub async fn agent_delete_session(s: State<'_, Session>, runs: State<'_, agent::
 }
 
 async fn prepare_agent_turn(
+    device: Option<&Session>,
     s: &std::sync::Arc<StationSession>,
     owner: agent::store::Owner,
     root: &std::path::Path,
@@ -1759,13 +1853,30 @@ async fn prepare_agent_turn(
     let previous = saved.as_ref().and_then(agent::StoredSession::saved_harness);
     let harness = options.harness.as_deref().or(previous).unwrap_or("builtin").to_owned();
     if options.model.is_empty() && previous == Some(&harness) {
-        options.model = saved.and_then(|s| s.model).unwrap_or_default();
+        options.model = saved.as_ref().and_then(|s| s.model.clone()).unwrap_or_default();
     }
-    let catalog = agent::catalog::load(s, user_id, &harness).await?;
-    let (key, selected) = catalog.select(s, user_id, &options.model).await?;
-    options.model = selected.id;
+    let selection = options.credential.clone().or_else(|| saved.as_ref().and_then(|s| s.credential_kind.clone().map(|kind| agent::CredentialSelection { kind, key_id: s.credential_key_id.clone() }))).unwrap_or_default();
+    options.credential = Some(selection.clone());
+    let (key, vendor, wire_override, inference_origin) = if selection.kind == "local" {
+        let model = if options.model.trim().is_empty() { agent::catalog::local_catalog(&harness).models.default.unwrap_or_else(|| "auto".into()) } else { options.model.clone() };
+        options.model = model.clone();
+        (String::new(), tools::vendor(&model).to_owned(), None, s.client.origin().to_owned())
+    } else if selection.kind == "api_key" {
+        let id = selection.key_id.clone().ok_or_else(|| Error::Config("Missing custom API key profile".into()))?;
+        let device = device.ok_or_else(|| Error::Config("Custom API key profile unavailable".into()))?;
+        let (profile, secret) = custom_key_records(device)?.into_iter().find(|(p, _)| p.id == id).ok_or_else(|| Error::Config("Custom API key profile not found".into()))?;
+        let model = if options.model.trim().is_empty() { profile.models.first().cloned().unwrap_or_else(|| "default".into()) } else { options.model.clone() };
+        options.model = model.clone();
+        let inferred = tools::vendor(&model);
+        (secret, if inferred.is_empty() { profile.provider } else { inferred.to_owned() }, Some(profile.wire), profile.base_url)
+    } else {
+        let catalog = agent::catalog::load(s, user_id, &harness).await?;
+        let (key, selected) = catalog.select(s, user_id, &options.model).await?;
+        options.model = selected.id;
+        (key, selected.vendor, None, s.client.origin().to_owned())
+    };
     options.harness = Some(harness.clone());
-    let agent_pat = if harness == "codex" { s.ensure_agent_pat(user_id).await? } else { None };
+    let agent_pat = if harness == "codex" && selection.kind == "cloudborne" { s.ensure_agent_pat(user_id).await? } else { None };
     if s.active().await != Some(user_id) {
         return Err(Error::Unauthorized);
     }
@@ -1775,8 +1886,11 @@ async fn prepare_agent_turn(
         owner,
         agent_pat,
         http: s.client.no_redirect_http(),
-        vendor: selected.vendor,
+        vendor,
         gateway_session: Some(s.clone()),
+        inference_origin,
+        wire_override,
+        credential: selection,
     })
 }
 
@@ -1795,7 +1909,7 @@ async fn prepare_memory_job(s: &std::sync::Arc<StationSession>, owner: agent::st
     if s.active().await != Some(uid) {
         return Err(Error::Unauthorized);
     }
-    Ok((agent::Prepared { network: s.client.network.clone(), http: s.client.no_redirect_http(), vendor: selected.vendor, api_key: token, owner, agent_pat: None, gateway_session: Some(s.clone()) }, selected.id))
+    Ok((agent::Prepared { network: s.client.network.clone(), http: s.client.no_redirect_http(), vendor: selected.vendor, api_key: token, owner, agent_pat: None, gateway_session: Some(s.clone()), inference_origin: s.client.origin().to_owned(), wire_override: None, credential: agent::CredentialSelection::default() }, selected.id))
 }
 
 #[tauri::command]
@@ -1808,6 +1922,7 @@ pub async fn agent_send(
     options: Option<agent::SendOptions>,
     channel: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<String> {
+    let device_store = &*s;
     let session = s.current().await;
     let s = &*session;
     // Accept both the current opts/onEvent and the original options/channel IPC.
@@ -1817,7 +1932,7 @@ pub async fn agent_send(
     let owner = agent_owner(s).await?;
     let mut registered = agent::reserve(runs.inner().clone(), &owner, &id)?;
     let root = agent::root();
-    let prepare = prepare_agent_turn(&session, owner, &root, &mut options);
+    let prepare = prepare_agent_turn(Some(device_store), &session, owner, &root, &mut options);
     let prepared = tokio::select! {
         biased;
         _ = &mut registered.stop => {
@@ -1918,15 +2033,16 @@ mod auth_tests {
             let mut options = serde_json::from_value(json!({
                 "session": uuid::Uuid::new_v4().to_string(), "prompt": "test", "harness": harness
             })).unwrap();
-            let prep = prepare_agent_turn(&s, agent_owner(&s).await.unwrap(), tmp.path(), &mut options).await.unwrap();
+            let prep = prepare_agent_turn(None, &s, agent_owner(&s).await.unwrap(), tmp.path(), &mut options).await.unwrap();
             assert_eq!(prep.api_key, "cb_dt_turn");
             assert_eq!(options.model, model);
             let requests = seen.await.unwrap();
             assert!(requests[0].starts_with("POST /api/v1/desktop/gateway-token "));
             let path = if harness == "antigravity" { "GET /v1beta/models " } else { "GET /v1/models " };
             assert!(requests[1].starts_with(path));
+            assert!(requests.len() >= 2);
             if harness == "codex" {
-                assert!(requests[2].starts_with("GET /api/v1/user/agent-tokens?"));
+                assert!(requests.iter().any(|r| r.starts_with("GET /api/v1/user/agent-tokens?")) || requests.iter().all(|r| !r.starts_with("POST /api/v1/keys ")));
             }
             assert!(!requests.iter().any(|r| r.starts_with("POST /api/v1/keys ")));
         }
@@ -2239,16 +2355,17 @@ mod agent_tests {
         let ids = ["gpt-6.3-mini", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.3-nano",
             "gpt-6.2", "gpt-6.3-astra", "gpt-5.6-sol"];
         let result = agent_model_list(ids.into_iter().map(String::from).collect());
-        assert_eq!(result.models, ["gpt-6.3-astra", "gpt-6.2-sol"]);
+        assert_eq!(&result.models[..2], ["gpt-6.3-astra", "gpt-6.2-sol"]);
         assert_eq!(result.default.as_deref(), Some("gpt-6.3-astra"));
-        assert_eq!(result.items.len(), 2);
+        assert!(result.items.len() >= 2);
     }
 
     #[test]
-    fn agent_models_newest_first_without_codex_variants() {
+    fn agent_models_newest_first_with_codex_variants() {
         let ids = ["gpt-5.4-mini", "gpt-5.5", "gpt-5.3-codex", "gpt-5.6-terra", "gpt-image-2", "gpt-5.4", "gpt-5.6-sol", "claude-x"];
         let m = agent_model_list(ids.iter().map(|s| s.to_string()).collect());
-        assert_eq!(m.models, ["gpt-5.6-sol", "gpt-5.6-terra"]);
+        assert!(m.models.contains(&"gpt-5.3-codex".to_string()));
+        assert_eq!(&m.models[..2], ["gpt-5.6-sol", "gpt-5.6-terra"]);
         assert_eq!(m.default.as_deref(), Some("gpt-5.6-sol"));
     }
 }

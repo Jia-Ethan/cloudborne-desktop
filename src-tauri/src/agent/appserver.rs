@@ -996,9 +996,9 @@ mod tests {
         let bin = PathBuf::from(std::env::var("CLOUDBORNE_TEST_CODEX").expect("CLOUDBORNE_TEST_CODEX"));
         let origin = std::env::var("CLOUDBORNE_TEST_UPSTREAM").expect("CLOUDBORNE_TEST_UPSTREAM");
         let root = tempfile::tempdir().unwrap();
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None, gateway_session: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: "sk-mock".into(), owner: store::Owner { account_id: 3, origin }, agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default() };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None };
+        let mut session = store::Session { id: id.clone(), title: "t".into(), updated_at: 0, account_id: Some(prep.owner.account_id), origin: Some(prep.owner.origin.clone()), credential_kind: None, credential_key_id: None, thread_id: None, turns: vec![], pinned: false, archived: false, workdir: None, base_workdir: None, worktree_branch: None, harness: None, model: None, workdir_is_scratch: false, compacted_summary: None, compacted_through_turn: None };
         store::save(root.path(), &session).unwrap();
         let opts = |prompt: &str| SendOptions {
             session: id.clone(),
@@ -1007,7 +1007,7 @@ mod tests {
             model: "gpt-5.6-sol".into(),
             effort: "low".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None, credential: None,
         };
         let push = |s: &mut store::Session, prompt: &str| {
             s.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None })
@@ -1089,7 +1089,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
         let bin = PathBuf::from(env("CLOUDBORNE_TEST_CODEX"));
-        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None, gateway_session: None };
+        let prep = Prepared { network: Default::default(), http: reqwest::Client::new(), vendor: "openai".into(), api_key: env("CLOUDBORNE_TEST_KEY"), owner: store::Owner { account_id: 3, origin: env("CLOUDBORNE_TEST_UPSTREAM") }, agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default() };
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         // Built from JSON so the test does not depend on every field Session has.
@@ -1105,7 +1105,7 @@ mod tests {
             model: env("CLOUDBORNE_TEST_MODEL"),
             effort: "medium".into(),
             lang: "zh-CN".into(),
-            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None,
+            harness: None, workdir: None, use_worktree: None, clarify: None, permission_mode: None, credential: None,
         };
         session.turns.push(store::Turn { prompt: prompt.into(), images: vec![], attachments: vec![], model: None, workspace_changed: Some(false), items: vec![], status: "running".into(), failure: None, usage: None });
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();

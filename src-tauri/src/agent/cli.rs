@@ -304,13 +304,51 @@ fn configure(
     ] {
         cmd.env_remove(name);
     }
-    let origin = prep.owner.origin.trim_end_matches('/');
+    if prep.credential.kind == "local" {
+        cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("OPENAI_API_KEY").env_remove("OPENAI_BASE_URL")
+            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("GOOGLE_GEMINI_BASE_URL")
+            .env_remove("DEEPSEEK_API_KEY").env_remove("CLOUDBORNE_AGENT_KEY").env_remove("CLOUDBORNE_AGENT_PAT");
+    }
+    let origin = prep.inference_origin.trim_end_matches('/');
     let conn = Connection {
         origin: origin.into(),
         api_key: super::KEY_ENV.into(),
         models: vec![opts.model.clone()],
         platform: prep.vendor.clone(),
     };
+    if prep.credential.kind == "local" {
+        match tool {
+            ToolId::Claude => { cmd.env("CLAUDE_CONFIG_DIR", tools::home_dir().join(".claude")); cmd.args(["--print", "--permission-mode", opts.mode().claude(), "--model", &opts.model]); }
+            ToolId::Antigravity => { cmd.env("HOME", tools::home_dir()).env("USERPROFILE", tools::home_dir()).args(["--no-server", "--model", &opts.model, "--print"]); }
+            ToolId::Pi => { cmd.env("PI_CODING_AGENT_DIR", tools::home_dir().join(".pi")); cmd.args(["--print", "--no-session", "--model", &opts.model]); }
+            _ => { cmd.arg("--model").arg(&opts.model); }
+        }
+        return Ok(cmd)
+    }
+    match opts.harness.as_deref() {
+        Some("kimi") => {
+            cmd.env("KIMI_HOME", home).args(["-p", "--stdin", "-m", "cb_selected"]);
+            cmd.env("KIMI_API_KEY", &prep.api_key);
+            fsx::write_private(&home.join("config.toml"), &format!("default_model = \"cb_selected\"\n[providers.cloudborne]\ntype = \"openai_legacy\"\nbase_url = \"{}/v1\"\napi_key = \"{}\"\n[models.cb_selected]\nprovider = \"cloudborne\"\nmodel = \"{}\"\n", origin, prep.api_key, opts.model))?;
+            return Ok(cmd)
+        }
+        Some("qwen") => {
+            cmd.env("OPENAI_BASE_URL", format!("{}/v1", origin)).env("OPENAI_API_KEY", &prep.api_key).env("QWEN_HOME", home).args(["-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]);
+            return Ok(cmd)
+        }
+        Some("zcode") => {
+            cmd.args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--model", &format!("cloudborne/{}", opts.model), "--no-color"]);
+            fsx::write_private(&home.join("config.json"), &json!({"provider":{"cloudborne":{"kind":"openai-compatible","options":{"apiKey":prep.api_key,"baseURL":format!("{}/v1",origin),"apiKeyRequired":true},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
+            return Ok(cmd)
+        }
+        Some("opencode") => {
+            cmd.env("XDG_CONFIG_HOME", home).env("CLOUDBORNE_AGENT_KEY", &prep.api_key).args(["run", "--dir", work.to_string_lossy().as_ref(), "-m", &format!("cloudborne/{}", opts.model)]);
+            fsx::write_private(&home.join("opencode.json"), &json!({"provider":{"cloudborne":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":format!("{}/v1",origin),"apiKey":"{env:CLOUDBORNE_AGENT_KEY}"},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
+            return Ok(cmd)
+        }
+        _ => {}
+    }
     match tool {
         ToolId::Claude => {
             cmd.env("CLAUDE_CONFIG_DIR", home)
@@ -458,7 +496,8 @@ pub(super) async fn drive(
 ) -> Result<Outcome> {
     let tool = super::harness(opts.harness.as_deref().unwrap_or(""))?
         .ok_or_else(|| Error::Other("Missing CLI".into()))?;
-    let bin = tools::detect::locate_cli(tool, &tools::home_dir())
+    let bin_name = match opts.harness.as_deref().unwrap_or("") { "kimi" => "kimi", "qwen" => "qwen", "opencode" => "opencode", "grok" => "grok", _ => "" };
+    let bin = if bin_name.is_empty() { tools::detect::locate_cli(tool, &tools::home_dir()) } else { tools::detect::find_binary(&tools::home_dir(), bin_name) }
         .ok_or_else(|| Error::Other(format!("{} CLI not installed", tool.display_name())))?;
     let work = workbench::directory(opts.workdir.as_deref().unwrap_or(""))?;
     let home = super::codex_home(root, &prep.owner)
@@ -612,7 +651,7 @@ mod tests {
             vendor: "deepseek".into(),
             network: Default::default(), http: reqwest::Client::new(),
             api_key: "cb_dt_test-cli".into(),
-            agent_pat: None, gateway_session: None,
+            agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
             owner: store::Owner {
                 account_id: 1,
                 origin: "https://test.invalid".into(),
@@ -661,7 +700,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let owner = store::Owner { account_id: 1, origin: "https://relay.invalid".into() };
-        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images: vec![], attachments: vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false, compacted_summary:None, compacted_through_turn:None };
+        let mut session = store::Session { id:id.clone(), title:"t".into(), updated_at:0, account_id:Some(1), origin:Some(owner.origin.clone()), credential_kind:None, credential_key_id:None, thread_id:None, turns:vec![store::Turn { prompt:"p".into(), images: vec![], attachments: vec![], model:None, workspace_changed:Some(false), items:vec![], status:"running".into(), failure:None, usage:None }], pinned:false, archived:false, workdir:None, base_workdir:None, worktree_branch:None, harness:Some("claude".into()), model:None, workdir_is_scratch:false, compacted_summary:None, compacted_through_turn:None };
         store::save(root.path(), &session).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ch = Channel::new(move |body| { if let tauri::ipc::InvokeResponseBody::Json(raw) = body { let _ = tx.send(raw); } Ok(()) });
