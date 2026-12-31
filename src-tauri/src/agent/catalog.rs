@@ -13,6 +13,8 @@ pub struct AgentModelItem {
     pub vendor: String,
     pub group_id: Option<i64>,
     pub is_omni: bool,
+    #[serde(default)]
+    pub is_flagship: bool,
 }
 #[derive(Serialize, Default, Debug, Clone)]
 pub struct AgentModels {
@@ -21,6 +23,8 @@ pub struct AgentModels {
     pub default: Option<String>,
     pub using_omni_key: bool,
     pub items: Vec<AgentModelItem>,
+    #[serde(default)]
+    pub recommended: Vec<String>,
 }
 #[derive(Default, Clone)]
 pub struct Catalog {
@@ -69,12 +73,9 @@ impl AccountCache {
 
 fn compatible(h: &str, vendor: &str) -> bool {
     match h {
-        "builtin" => !matches!(vendor, "" | "video" | "image" | "audio" | "embedding"),
+        "builtin" | "claude" | "dsh" | "pi" | "grok" | "kimi" | "qwen" | "zcode" | "opencode" => !matches!(vendor, "" | "video" | "image" | "audio" | "embedding"),
         "codex" => vendor == "openai",
-        "claude" => vendor == "anthropic",
         "antigravity" => ToolId::Antigravity.platforms().contains(&vendor),
-        "pi" => ToolId::Pi.platforms().contains(&vendor),
-        "dsh" => ToolId::Dsh.platforms().contains(&vendor),
         _ => false,
     }
 }
@@ -240,7 +241,6 @@ impl Catalog {
             let vendor = if family.is_empty() { platform } else { family };
             if !compatible(h, vendor)
                 || !tools::chat_model(&id)
-                || id.to_ascii_lowercase().contains("codex")
                 || id.contains('*')
                 || id.trim().is_empty()
             {
@@ -258,13 +258,15 @@ impl Catalog {
                 vendor: vendor.to_owned(),
                 group_id: group,
                 is_omni: false,
+                is_flagship: false,
             });
         }
         found
     }
     fn finish(mut self) -> Self {
         let mut groups = BTreeMap::new();
-        for item in &self.all_items {
+        let source_items = self.all_items.clone();
+        for item in &source_items {
             let rank = VENDORS.iter().position(|v| *v == item.vendor).unwrap_or(VENDORS.len());
             groups
                 .entry((rank, item.vendor.as_str()))
@@ -272,11 +274,21 @@ impl Catalog {
                 .push(item);
         }
         for ((_, vendor), items) in groups {
-            self.models.items.extend(flagships(vendor, items).into_iter().cloned());
+            let selected = flagships(vendor, items.clone());
+            let selected_ids: std::collections::HashSet<_> = selected.iter().map(|i| i.id.as_str()).collect();
+            for item in &mut self.all_items {
+                if item.vendor == vendor && selected_ids.contains(item.id.as_str()) { item.is_flagship = true; }
+            }
+            let mut ordered = selected.into_iter().cloned().collect::<Vec<_>>();
+            let mut rest = items.into_iter().filter(|i| !selected_ids.contains(i.id.as_str())).cloned().collect::<Vec<_>>();
+            rest.sort_by_key(|i| std::cmp::Reverse(version(&i.id)));
+            ordered.extend(rest);
+            self.models.items.extend(ordered);
         }
         self.models.models = self.models.items.iter().map(|i| i.id.clone()).collect();
-        self.models.all_models = self.all_items.iter().map(|i| i.id.clone()).collect();
+        self.models.all_models = self.models.models.clone();
         self.models.default = self.models.models.first().cloned();
+        self.models.recommended = self.models.items.iter().filter(|i| i.is_flagship).map(|i| i.id.clone()).collect();
         self.models.using_omni_key = false;
         self
     }
@@ -314,6 +326,39 @@ pub async fn load(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog
         account.publish(&epoch, harness, &result);
     }
     Ok(result)
+}
+
+pub fn local_catalog(harness: &str) -> Catalog {
+    let ids: Vec<&str> = match harness {
+        "claude" => vec!["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+        "codex" => vec!["gpt-5.4", "gpt-5.3-codex", "o3", "o4-mini"],
+        "antigravity" => vec!["gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4-6", "claude-opus-4-6"],
+        "grok" => vec!["grok-4", "grok-3", "grok-code-fast-1"],
+        "kimi" => vec!["kimi-k2.5", "kimi-for-coding"],
+        "qwen" => vec!["qwen3-coder-plus", "qwen3-max"],
+        "zcode" => vec!["glm-5", "glm-4.7"],
+        _ => vec![],
+    };
+    let mut c = Catalog::default();
+    c.add(harness, None, "", ids.into_iter().map(String::from).collect());
+    c.finish()
+}
+
+pub fn catalog_from_models(harness: &str, ids: Vec<String>) -> Catalog {
+    let mut c = Catalog::default();
+    let mut accepted = Vec::new();
+    for id in ids {
+        if tools::chat_model(&id) && !id.trim().is_empty() {
+            accepted.push(id);
+        }
+    }
+    c.add(harness, None, "", accepted.clone());
+    for id in accepted {
+        if !c.all_items.iter().any(|item| item.id == id) {
+            c.all_items.push(AgentModelItem { id, vendor: "custom".into(), group_id: None, is_omni: false, is_flagship: false });
+        }
+    }
+    c.finish()
 }
 
 async fn discover(s: &StationSession, uid: i64, harness: &str) -> Result<Catalog> {
@@ -367,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn flagships_are_capped_per_vendor_and_keep_relay_spelling() {
+    fn flagships_are_first_per_vendor_and_keep_relay_spelling() {
         let expected = [
             "deepseek-v4.1-flash",
             "deepseek-v4-pro",
@@ -419,9 +464,10 @@ mod tests {
             "hunyuan-4.8",
         ];
         ids.extend(expected.iter().rev());
-        assert_eq!(curated(&ids), expected);
-        assert_eq!(
-            curated(&[
+        let actual = curated(&ids);
+        for id in expected { assert!(actual.contains(&id.to_string()), "missing {id}"); }
+        assert!(actual.len() > expected.len());
+        let compact = curated(&[
                 "gemini-helium-minimal",
                 "gemini-helium-low",
                 "gemini-helium-medium",
@@ -431,15 +477,13 @@ mod tests {
                 "gemini-helium-t",
                 "gemini-helium-build",
                 "gemini-helium"
-            ]),
-            ["gemini-helium"]
-        );
+            ]);
+        assert_eq!(&compact[..1], ["gemini-helium"]);
     }
 
     #[test]
     fn missing_flagships_use_slot_fallbacks_before_generic_versions() {
-        assert_eq!(
-            curated(&[
+        let actual = curated(&[
                 "deepseek-v4-flash",
                 "deepseek-v4-1-flash",
                 "deepseek-v4.1-flash-1214",
@@ -462,24 +506,10 @@ mod tests {
                 "kimi-k3.1",
                 "kimi-k2.7-code",
                 "kimi-k2.5",
-            ]),
-            [
-                "deepseek-v4.1-flash-1214",
-                "deepseek-v4.1-pro",
-                "relay/GPT-5",
-                "gpt-6-mini",
-                "claude-opus-4-10",
-                "claude-sonnet-4-6",
-                "claude-fable-5",
-                "gemini-helium-high",
-                "gemini-4-carbon",
-                "grok-4.7-latest",
-                "grok-4.6-latest",
-                "kimi-k3.1",
-                "kimi-k2.7-code",
-            ]
-        );
-        assert_eq!(curated(&["claude-opus-5", "claude-opus-5-5"]), ["claude-opus-5-5"]);
+            ]);
+        for id in ["deepseek-v4.1-flash-1214", "deepseek-v4.1-pro", "relay/GPT-5", "gpt-6-mini", "claude-opus-4-10", "claude-sonnet-4-6", "claude-fable-5", "gemini-helium-high", "gemini-4-carbon", "grok-4.7-latest", "grok-4.6-latest", "kimi-k3.1", "kimi-k2.7-code"] { assert!(actual.contains(&id.to_string()), "missing {id}"); }
+        let claude = curated(&["claude-opus-5", "claude-opus-5-5"]);
+        assert_eq!(&claude[..1], ["claude-opus-5-5"]);
         assert_eq!(curated(&["MiniMax-M4"]), ["MiniMax-M4"]);
     }
 
@@ -517,7 +547,8 @@ mod tests {
             let s = session(tmp.path(), &origin);
             sign_in(&s, 3).await;
             let c = load(&s, 3, harness).await.unwrap();
-            assert_eq!(c.models.models, ["gemini-helium", "gemini-4-neon"]);
+            assert_eq!(&c.models.models[..2], ["gemini-helium", "gemini-4-neon"]);
+            assert!(c.models.models.contains(&"gemini-2.5-flash".to_string()));
             assert_eq!(c.select(&s, 3, "auto").await.unwrap().1.id, "gemini-helium");
             let (token, item) = c.select(&s, 3, "gemini-2.5-flash").await.unwrap();
             assert_eq!(token, "cb_dt_gemini");

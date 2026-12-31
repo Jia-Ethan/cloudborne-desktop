@@ -128,7 +128,12 @@ pub struct Connection {
 
 impl Connection {
     pub fn v1(&self) -> String {
-        format!("{}/v1", self.origin.trim_end_matches('/'))
+        let origin = self.origin.trim_end_matches('/');
+        if origin.ends_with("/v1") || origin.ends_with("/v4") || origin.ends_with("/v1beta") {
+            origin.to_owned()
+        } else {
+            format!("{origin}/v1")
+        }
     }
 }
 

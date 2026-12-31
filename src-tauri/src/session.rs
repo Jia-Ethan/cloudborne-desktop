@@ -297,6 +297,10 @@ impl Session {
         self.current.read().await
     }
 
+    pub fn device_store_get(&self, name: &str) -> Result<Option<String>> { self.store.get(name) }
+    pub fn device_store_set(&self, name: &str, value: &str) -> Result<()> { self.store.set(name, value) }
+    pub fn device_store_delete(&self, name: &str) -> Result<()> { self.store.delete(name) }
+
     pub async fn set_network(&self, config: NetworkConfig) -> Result<NetworkConfig> {
         let mut current = self.current.write().await;
         // Passkey login can outlive the read guard. Keep its session and pending auth intact.

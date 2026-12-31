@@ -18,6 +18,10 @@ pub enum Event {
         worktree_branch: Option<String>,
         harness: Option<String>,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_key_id: Option<String>,
     },
     /// The Codex runtime is being downloaded; `percent` is None before the size is known.
     Runtime { percent: Option<u8> },
@@ -54,6 +58,8 @@ impl Event {
             worktree_branch: s.worktree_branch.clone(),
             harness: s.harness.clone(),
             model: s.model.clone(),
+            credential_kind: s.credential_kind.clone(),
+            credential_key_id: s.credential_key_id.clone(),
         }
     }
 }
@@ -738,6 +744,15 @@ fn trim_history_part(text: &mut String, limit: usize) {
 }
 
 impl Wire {
+    pub fn for_prepared(prep: &Prepared) -> Self {
+        match prep.wire_override {
+            Some(super::CustomWireProtocol::OpenaiChat) => Self::Chat,
+            Some(super::CustomWireProtocol::OpenaiResponses) => Self::Responses,
+            Some(super::CustomWireProtocol::AnthropicMessages) => Self::Messages,
+            Some(super::CustomWireProtocol::Gemini) => Self::Chat,
+            None => Self::for_vendor(&prep.vendor),
+        }
+    }
     pub fn for_vendor(vendor: &str) -> Self {
         match vendor {
             "openai" | "grok" => Self::Responses,
@@ -954,7 +969,7 @@ impl Wire {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
-                "/v1/chat/completions"
+                if prep.wire_override == Some(super::CustomWireProtocol::Gemini) { "/v1beta/openai/chat/completions" } else { "/v1/chat/completions" }
             }
             Self::Responses => {
                 body["input"] = json!(history);
@@ -1020,13 +1035,17 @@ impl Wire {
                 "/v1/messages"
             }
         };
+        let origin = if prep.inference_origin.trim().is_empty() { prep.owner.origin.as_str() } else { prep.inference_origin.as_str() };
+        let url = super::join_api_url(origin, path);
         let mut req = prep
             .http
-            .post(format!("{}{path}", prep.owner.origin.trim_end_matches('/')))
+            .post(url)
             .timeout(Duration::from_secs(300))
             .header("accept", "text/event-stream")
             .json(&body);
-        if self == Self::Messages {
+        if prep.wire_override == Some(super::CustomWireProtocol::Gemini) {
+            req = req.header("x-goog-api-key", &prep.api_key);
+        } else if self == Self::Messages {
             req = req
                 .header("anthropic-version", "2023-06-01")
                 .header("x-api-key", &prep.api_key);
@@ -2230,7 +2249,7 @@ mod tests {
         ]).await;
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         for (wire, status, reason) in [
             (Wire::Chat, "429", "quota exceeded"),
@@ -2363,7 +2382,7 @@ mod tests {
         });
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2390,7 +2409,7 @@ mod tests {
         ]).await;
         let prep = Prepared {
             network: Default::default(), http: reqwest::Client::new(), vendor: "deepseek".into(),
-            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None,
+            owner: store::Owner { account_id: 1, origin }, api_key: "placeholder".into(), agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         let opts = serde_json::from_value(json!({"session":"s","prompt":"hello"})).unwrap();
         let ch = Channel::new(|_| Ok(()));
@@ -2545,7 +2564,7 @@ mod tests {
             let wire = Wire::for_vendor(vendor);
             let prep = Prepared {
                 owner: store::Owner { account_id: 1, origin: origin.clone() },
-                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, inference_origin: origin.clone(), wire_override: None, credential: crate::agent::CredentialSelection::default(), vendor: vendor.into(),
                 network: Default::default(), http: reqwest::Client::new(),
             };
             let opts: SendOptions = serde_json::from_value(json!({
@@ -2621,7 +2640,7 @@ mod tests {
             let wire = Wire::for_vendor(vendor);
             let prep = Prepared {
                 owner: store::Owner { account_id: 1, origin: origin.clone() },
-                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, inference_origin: origin.clone(), wire_override: None, credential: crate::agent::CredentialSelection::default(), vendor: vendor.into(),
                 network: Default::default(), http: reqwest::Client::new(),
             };
             let opts: SendOptions = serde_json::from_value(json!({

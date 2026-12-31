@@ -149,7 +149,7 @@ mod tests {
         let prep = Prepared {
             owner: store::Owner { account_id: 1, origin: "https://relay.example".into() },
             network: Default::default(), http: reqwest::Client::new(), vendor: String::new(),
-            api_key: String::new(), agent_pat: None, gateway_session: None,
+            api_key: String::new(), agent_pat: None, gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         };
         let opts: SendOptions = serde_json::from_value(json!({
             "session":"test", "workdir":work, "prompt":"go", "clarify":false

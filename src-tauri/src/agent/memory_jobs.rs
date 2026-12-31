@@ -370,7 +370,7 @@ fn send_options(model: &str, lang: &str) -> SendOptions {
         effort: "medium".into(),
         lang: lang.into(),
         clarify: Some(false),
-        permission_mode: Some("workspace".into()),
+        permission_mode: Some("workspace".into()), credential: None,
     }
 }
 
@@ -397,7 +397,7 @@ async fn hidden_llm(
     let history = vec![json!({ "role": "user", "content": prompt })];
     let channel = Channel::new(|_| Ok(()));
     let mut activity = Activity::new(&channel);
-    let stream_fut = Wire::for_vendor(&prep.vendor).stream_scoped(
+    let stream_fut = Wire::for_prepared(prep).stream_scoped(
         prep,
         &opts,
         &history,
@@ -942,7 +942,7 @@ mod tests {
             api_key: "cb_dt_test_secret".into(),
             owner,
             agent_pat: None,
-            gateway_session: None,
+            gateway_session: None, inference_origin: String::new(), wire_override: None, credential: crate::agent::CredentialSelection::default(),
         }
     }
 
