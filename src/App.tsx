@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
+  displayName,
   errorText,
   type ApiKey,
   type LotteryStatus,
@@ -937,6 +938,7 @@ export function App() {
               <WorkbenchView
                 key={agent.currentId ?? 'new'}
                 agent={agent}
+                userName={displayName(user)}
                 updater={updater}
                 dream={dream}
                 isCnStation={isCnStation}

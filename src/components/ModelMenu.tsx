@@ -1,4 +1,12 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+} from 'react';
 import type { AgentModels, Effort } from '../agent';
 import { EFFORTS } from '../agent';
 import { vendorOf } from '../brands';
@@ -14,13 +22,30 @@ export function modelName(id: string): string {
   return canonicalModelLabel(id);
 }
 
-const ANCHOR_STOPS: readonly { effort: Effort; idx: number }[] = [
-  { effort: 'minimal', idx: 0 },
-  { effort: 'medium', idx: 2 },
-  { effort: 'high', idx: 3 },
-  { effort: 'max', idx: 5 },
-  { effort: 'ultra', idx: 6 },
-];
+/**
+ * Relative column weights for the 7 effort tiers inside the pill bar.
+ * Kept strictly in sync with `.cb-effort-bar-stops` grid-template-columns so
+ * the fill edge always lands cleanly between labels and pointer hit-testing
+ * matches each visible label 1:1.
+ */
+export const EFFORT_BAR_WEIGHTS: readonly number[] = [1.12, 1, 1, 1, 1, 1, 2.58];
+const EFFORT_BAR_TOTAL_WEIGHT = EFFORT_BAR_WEIGHTS.reduce((sum, w) => sum + w, 0);
+
+/** Cumulative right-edge percentages (0–100) for the 7 effort tiers. */
+export const EFFORT_FILL_PCT: readonly number[] = EFFORT_BAR_WEIGHTS.reduce<number[]>((acc, w, i) => {
+  const prev = i > 0 ? acc[i - 1]! : 0;
+  acc.push(i === EFFORT_BAR_WEIGHTS.length - 1 ? 100 : prev + (w / EFFORT_BAR_TOTAL_WEIGHT) * 100);
+  return acc;
+}, []);
+
+/** Maps a normalized horizontal position [0, 1] across the effort bar to its matching Effort tier. */
+export function effortFromBarRatio(ratio: number): Effort {
+  const pct = Math.max(0, Math.min(1, ratio)) * 100;
+  for (let i = 0; i < EFFORT_FILL_PCT.length; i += 1) {
+    if (pct <= EFFORT_FILL_PCT[i]!) return EFFORTS[i]!;
+  }
+  return EFFORTS[EFFORTS.length - 1]!;
+}
 
 export function ModelMenu({
   agent,
@@ -35,6 +60,9 @@ export function ModelMenu({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const draggingRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const models = modelsOverride !== undefined ? modelsOverride : agent.models;
@@ -44,8 +72,67 @@ export function ModelMenu({
   const activeVendor = vendorOf(model);
 
   const effortIdx = Math.max(0, EFFORTS.indexOf(effort));
-  const effortPct = (effortIdx / Math.max(1, EFFORTS.length - 1)) * 100;
+  const effortFillPct = EFFORT_FILL_PCT[effortIdx] ?? EFFORT_FILL_PCT[2]!;
   const isHighCompute = effort === 'max' || effort === 'ultra';
+
+  const effortAtPointer = (clientX: number, el: HTMLElement): Effort => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return effort;
+    return effortFromBarRatio((clientX - rect.left) / rect.width);
+  };
+
+  const handleBarPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic / unsupported pointer capture */
+    }
+    draggingRef.current = true;
+    setDragging(true);
+    const next = effortAtPointer(e.clientX, e.currentTarget);
+    setHoverIdx(EFFORTS.indexOf(next));
+    if (next !== effort) agent.setEffort(next);
+  };
+
+  const handleBarPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const next = effortAtPointer(e.clientX, e.currentTarget);
+    const idx = EFFORTS.indexOf(next);
+    setHoverIdx(idx >= 0 ? idx : null);
+    if (draggingRef.current && next !== effort) {
+      agent.setEffort(next);
+    }
+  };
+
+  const endBarDrag = () => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragging(false);
+  };
+
+  const handleBarPointerLeave = () => {
+    if (!draggingRef.current) setHoverIdx(null);
+  };
+
+  const handleBarKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    let nextIdx = effortIdx;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      nextIdx = Math.max(0, effortIdx - 1);
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      nextIdx = Math.min(EFFORTS.length - 1, effortIdx + 1);
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = EFFORTS.length - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const next = EFFORTS[nextIdx];
+    if (next && next !== effort) agent.setEffort(next);
+  };
 
   const vendorGroups = useMemo(
     () => groupCuratedModels(models?.models ?? []),
@@ -54,7 +141,12 @@ export function ModelMenu({
   const multiVendor = vendorGroups.length > 1;
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) {
+      draggingRef.current = false;
+      setDragging(false);
+      setHoverIdx(null);
+      return;
+    }
     const selectedEl = listRef.current?.querySelector<HTMLElement>('.cb-model-option.is-selected');
     selectedEl?.scrollIntoView({ block: 'nearest' });
   }, [open, model]);
@@ -94,73 +186,64 @@ export function ModelMenu({
         preferredPlacement="top-start"
         topSafe={56}
         maxHeight={468}
-        defaultWidth={316}
+        defaultWidth={340}
         className="model-menu cb-curated-model-menu"
         ariaLabel={t('agent.modelMenu')}
       >
         <div className="cb-model-menu-head">
           <div className="cb-effort-slider-card" data-effort={effort}>
-            <div className="cb-effort-head-row">
-              <span className="cb-effort-heading">{t('effort.heading')}</span>
-              <div className="flex items-center gap-1.5">
-                {effort === 'ultra' && (
-                  <span className="cb-effort-exclusive-chip">{t('effort.badge.ultra')}</span>
-                )}
-                <span className="cb-effort-value-badge" data-effort={effort}>
-                  {t(`effort.${effort}` as MessageKey)}
-                </span>
-              </div>
-            </div>
-
             <div
               className="cb-effort-slider-wrap"
               data-effort={effort}
-              style={{ '--effort-pct': `${effortPct}%` } as CSSProperties}
+              data-dragging={dragging ? 'true' : undefined}
+              role="slider"
+              tabIndex={0}
+              aria-label={t('effort.heading')}
+              aria-valuemin={0}
+              aria-valuemax={EFFORTS.length - 1}
+              aria-valuenow={effortIdx}
+              aria-valuetext={t(`effort.${effort}` as MessageKey)}
+              style={{ '--effort-fill': `${effortFillPct.toFixed(4)}%` } as CSSProperties}
+              onPointerDown={handleBarPointerDown}
+              onPointerMove={handleBarPointerMove}
+              onPointerUp={endBarDrag}
+              onPointerCancel={endBarDrag}
+              onLostPointerCapture={endBarDrag}
+              onPointerLeave={handleBarPointerLeave}
+              onKeyDown={handleBarKeyDown}
             >
               <div className="cb-effort-track" aria-hidden>
-                <div className="cb-effort-track-fill" />
-              </div>
-              <div className="cb-effort-stops" aria-hidden>
-                {EFFORTS.map((level, i) => (
-                  <span
-                    key={level}
-                    className={`cb-effort-stop-dot ${i <= effortIdx ? 'is-passed' : ''} ${i === effortIdx ? 'is-current' : ''}`}
-                    style={{ left: `${(i / (EFFORTS.length - 1)) * 100}%` }}
-                  />
-                ))}
-              </div>
-              <span className="cb-effort-thumb" aria-hidden />
-              <input
-                type="range"
-                className="cb-effort-range-input"
-                min={0}
-                max={EFFORTS.length - 1}
-                step={1}
-                value={effortIdx}
-                aria-label={t('effort.heading')}
-                aria-valuetext={t(`effort.${effort}` as MessageKey)}
-                onChange={(e) => {
-                  const next = EFFORTS[Number(e.target.value)];
-                  if (next) agent.setEffort(next);
-                }}
-              />
-            </div>
+                <div className="cb-effort-track-fill">
+                  {(effort === 'max' || effort === 'ultra') && (
+                    <span className="cb-effort-track-ribbon" />
+                  )}
+                  {effort === 'ultra' && <span className="cb-effort-track-sheen" />}
+                </div>
 
-            <div className="cb-effort-anchors">
-              {ANCHOR_STOPS.map((stop) => {
-                const active = stop.effort === effort;
-                return (
-                  <button
-                    key={stop.effort}
-                    type="button"
-                    className={`cb-effort-anchor-btn ${active ? 'is-active' : ''}`}
-                    data-effort={stop.effort}
-                    onClick={() => agent.setEffort(stop.effort)}
-                  >
-                    {t(`effort.${stop.effort}` as MessageKey)}
-                  </button>
-                );
-              })}
+                {/* Dual-layer tier labels inside the bar: muted ink on track + crisp white clipped to fill */}
+                <div className="cb-effort-bar-stops cb-effort-bar-stops--base">
+                  {EFFORTS.map((tier, i) => (
+                    <span
+                      key={tier}
+                      className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
+                      data-effort={tier}
+                    >
+                      {t(`effort.bar.${tier}` as MessageKey)}
+                    </span>
+                  ))}
+                </div>
+                <div className="cb-effort-bar-stops cb-effort-bar-stops--fill">
+                  {EFFORTS.map((tier, i) => (
+                    <span
+                      key={tier}
+                      className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${i < effortIdx ? 'is-passed' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
+                      data-effort={tier}
+                    >
+                      {t(`effort.bar.${tier}` as MessageKey)}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <p className="cb-effort-desc">{t(`effort.desc.${effort}` as MessageKey)}</p>

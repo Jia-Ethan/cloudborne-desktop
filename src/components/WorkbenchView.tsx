@@ -28,6 +28,7 @@ function basenameOf(p: string | null | undefined): string {
 
 export function WorkbenchView({
   agent,
+  userName,
   updater,
   dream,
   onMemoryOpenChange,
@@ -35,6 +36,7 @@ export function WorkbenchView({
   onToast,
 }: {
   agent: Agent;
+  userName?: string | null;
   updater?: Updater;
   dream?: DreamController;
   isCnStation?: boolean;
@@ -483,7 +485,11 @@ export function WorkbenchView({
           {!session || session.turns.length === 0 ? (
             <div className="task-empty">
               <div className="task-empty-column">
-                <CloudborneCodeHero style={{ '--i': 0 } as CSSProperties} />
+                <CloudborneCodeHero
+                  userName={userName}
+                  projectName={realWorkdir ? basenameOf(realWorkdir) : null}
+                  style={{ '--i': 0 } as CSSProperties}
+                />
 
                 <div className="rise mt-6 min-w-0" style={{ '--i': 1 } as CSSProperties}>
                   {agent.modelsError || agent.models?.models.length === 0 ? (

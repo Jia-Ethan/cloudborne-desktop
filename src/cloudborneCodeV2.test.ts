@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { applyEvent, EFFORTS, normalizeEffort, type AgentModels, type Session, type SkillInfo, type Turn } from './agent';
 import { latestStepsOf } from './components/LiveStepsBar';
+import { EFFORT_BAR_WEIGHTS, EFFORT_FILL_PCT, effortFromBarRatio } from './components/ModelMenu';
+import { daySlotOf, getDailyWorkbenchGreeting } from './greetings';
 import { v2En, v2Zh } from './locales/v2';
+import { appendQuickMemoryNote, extractMemoryCloud } from './memoryKeywords';
 import { buildSlashOptions, expandSlashPrompt, findSlashAtCaret } from './slashCommands';
 import { findTranscriptMatches } from './transcriptSearch';
 import { normalizePermissionMode, resolveCatalogModel } from './useAgent';
@@ -207,6 +210,8 @@ describe('7-tier fine-grained reasoning effort ladder', () => {
     expect(EFFORTS).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     for (const tier of EFFORTS) {
       expect(normalizeEffort(tier)).toBe(tier);
+      expect(v2Zh[`effort.bar.${tier}`]).toBeTruthy();
+      expect(v2En[`effort.bar.${tier}`]).toBeTruthy();
       expect(v2Zh[`effort.desc.${tier}`]).toBeTruthy();
       expect(v2En[`effort.desc.${tier}`]).toBeTruthy();
     }
@@ -214,6 +219,30 @@ describe('7-tier fine-grained reasoning effort ladder', () => {
     expect(normalizeEffort(null)).toBe('medium');
     expect(normalizeEffort('')).toBe('medium');
     expect(normalizeEffort('bogus')).toBe('medium');
+  });
+
+  it('maps in-bar pointer ratios cleanly across all 7 effort columns without gaps', () => {
+    expect(EFFORT_BAR_WEIGHTS).toHaveLength(EFFORTS.length);
+    expect(EFFORT_FILL_PCT).toHaveLength(EFFORTS.length);
+    expect(EFFORT_FILL_PCT[EFFORT_FILL_PCT.length - 1]).toBe(100);
+    for (let i = 1; i < EFFORT_FILL_PCT.length; i += 1) {
+      expect(EFFORT_FILL_PCT[i]!).toBeGreaterThan(EFFORT_FILL_PCT[i - 1]!);
+    }
+
+    // Center of each weighted slot maps back to its exact Effort tier
+    let prev = 0;
+    for (let i = 0; i < EFFORTS.length; i += 1) {
+      const end = EFFORT_FILL_PCT[i]!;
+      const midRatio = ((prev + end) / 2) / 100;
+      expect(effortFromBarRatio(midRatio)).toBe(EFFORTS[i]);
+      prev = end;
+    }
+
+    // Out-of-range drag positions clamp cleanly to ends
+    expect(effortFromBarRatio(-0.25)).toBe('minimal');
+    expect(effortFromBarRatio(0)).toBe('minimal');
+    expect(effortFromBarRatio(1)).toBe('ultra');
+    expect(effortFromBarRatio(1.5)).toBe('ultra');
   });
 });
 
@@ -244,5 +273,109 @@ describe('dream mode idle trigger gate', () => {
     const zhKeys = Object.keys(v2Zh).sort();
     const enKeys = Object.keys(v2En).sort();
     expect(enKeys).toEqual(zhKeys);
+  });
+});
+
+describe('floating cloud memory keyword extraction', () => {
+  it('distills real Chinese Markdown memory into concise categorized keywords without dumping prose', () => {
+    const raw = [
+      '## 沟通风格',
+      '- 默认简体中文。先给一句核心结论与推荐做法，再按需展开细节。',
+      '- 用户用日常口语简短提问时，内部推理自动拉满深度，只精简表达，不精简推演。',
+      '- 复盘死结与架构设计时，用大白话把真正病根和取舍讲透；常规任务做到可核对就停，不加空洞免责套话。',
+      '',
+      '## 工作方式',
+      '- 给出诊断、方案或动手改代码前，先在内部完成闭环：',
+      '  1. 全链路核实：亲自顺着真实代码、上下游数据契约与实际产物从头到尾，不盲信旧结论或二手摘要。',
+      '  2. 多路径与自我反证：至少对比 2 种思路，主动挑刺初步想法，避免头痛医头。',
+      '  3. 跨环节副作用检查：确认改动不会让上下游失配。',
+    ].join('\n');
+
+    const cloud = extractMemoryCloud(raw, 'zh-CN');
+    expect(cloud.categories.map((c) => c.label)).toEqual(['沟通风格', '工作方式']);
+    const labels = cloud.items.map((i) => i.label);
+    expect(labels).toContain('默认简体中文');
+    expect(labels).toContain('全链路核实');
+    expect(labels).toContain('多路径与自我反证');
+    expect(labels).toContain('跨环节副作用检查');
+    // Every displayed keyword pill must remain concise rather than dumping whole rule paragraphs.
+    for (const item of cloud.items) {
+      expect(item.label.length).toBeLessThanOrEqual(16);
+      expect(item.label).not.toContain('亲自顺着真实代码');
+    }
+  });
+
+  it('extracts canonical English/tech keywords and appends quick notes cleanly', () => {
+    const raw = [
+      '# Personal Preferences',
+      '## Environment',
+      '- OS / Arch: macos / aarch64',
+      '- Shell: /bin/zsh',
+      '- Tech Stack: Rust, TypeScript, React',
+      '## Habits',
+      '- **Concise replies**: lead with the conclusion',
+      '- Always run `vitest` before pushing',
+    ].join('\n');
+
+    const cloud = extractMemoryCloud(raw, 'en');
+    const labels = cloud.items.map((i) => i.label);
+    expect(labels).toEqual(
+      expect.arrayContaining(['macOS', 'Apple Silicon', 'zsh', 'Rust', 'TypeScript', 'React', 'Concise replies', 'Vitest']),
+    );
+    expect(labels).not.toContain('bin');
+
+    const appended = appendQuickMemoryNote(raw, 'Prefer pnpm over npm', 'en');
+    expect(appended).toContain('## Quick Notes');
+    expect(appended).toContain('- Prefer pnpm over npm');
+    const appendedAgain = appendQuickMemoryNote(appended, 'Dark mode by default', 'en');
+    expect(appendedAgain.match(/## Quick Notes/g)).toHaveLength(1);
+    expect(appendedAgain).toContain('- Dark mode by default');
+  });
+
+  it('returns an empty cloud model for blank memory', () => {
+    expect(extractMemoryCloud('   \n  ', 'zh-CN')).toEqual({
+      categories: [],
+      items: [],
+      totalSignals: 0,
+    });
+  });
+});
+
+describe('Claude Desktop–style daily workbench greetings', () => {
+  it('maps hours to day slots and rotates personalized greetings cleanly across days', () => {
+    expect(daySlotOf(6)).toBe('dawn');
+    expect(daySlotOf(10)).toBe('morning');
+    expect(daySlotOf(12)).toBe('noon');
+    expect(daySlotOf(15)).toBe('afternoon');
+    expect(daySlotOf(20)).toBe('evening');
+    expect(daySlotOf(2)).toBe('night');
+
+    const seenZh = new Set<string>();
+    const seenEn = new Set<string>();
+    for (let day = 1; day <= 14; day++) {
+      const d = new Date(2026, 9, day, 15, 30);
+      const zh = getDailyWorkbenchGreeting({ name: 'Ethan', lang: 'zh-CN', now: d });
+      const en = getDailyWorkbenchGreeting({ name: 'Ethan', lang: 'en', now: d });
+      expect(zh.headline).toContain('Ethan');
+      expect(en.headline).toContain('Ethan');
+      expect(zh.headline).not.toContain('{');
+      expect(en.headline).not.toContain('{');
+      seenZh.add(zh.headline);
+      seenEn.add(en.headline);
+    }
+    expect(seenZh.size).toBeGreaterThanOrEqual(3);
+    expect(seenEn.size).toBeGreaterThanOrEqual(3);
+  });
+
+  it('handles unnamed users and project-bound subtitles without dangling punctuation', () => {
+    const g = getDailyWorkbenchGreeting({
+      name: '',
+      lang: 'zh-CN',
+      now: new Date(2026, 11, 31, 15, 0),
+      projectName: 'cloudborne-desktop',
+    });
+    expect(g.headline).not.toMatch(/[，,]\s*$/);
+    expect(g.headline).not.toContain('{name}');
+    expect(g.subtitle).toContain('cloudborne-desktop');
   });
 });
