@@ -380,11 +380,22 @@ export interface CredentialSelection {
 
 export const DEFAULT_CREDENTIAL: CredentialSelection = { kind: 'cloudborne' };
 
+const LOCAL_ACCOUNT_HARNESSES = new Set([
+  'claude',
+  'codex',
+  'antigravity',
+  'grok',
+  'kimi',
+  'qwen',
+  'zcode',
+  'opencode',
+]);
+
 export function harnessSupportsLocalAccount(
   harnessId: string,
   info?: Pick<HarnessInfo, 'supports_local_account'> | null,
 ): boolean {
-  if (harnessId === 'builtin' || harnessId === 'dsh' || harnessId === 'pi') return false;
+  if (!LOCAL_ACCOUNT_HARNESSES.has(harnessId)) return false;
   return info?.supports_local_account !== false;
 }
 

@@ -274,31 +274,30 @@ fn has_symlink_in_path(path: &Path, root: &Path) -> bool {
     false
 }
 
-fn safe_local_file(path: &Path) -> bool {
-    !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+fn safe_local_file_under(path: &Path, root: &Path) -> bool {
+    !has_symlink_in_path(path, root)
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_LOCAL_CONFIG_BYTES)
 }
 
-fn copy_file_if_present(source: &Path, destination: &Path) -> Result<bool> {
-    if source.parent().is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())) || !safe_local_file(source) { return Ok(false); }
+fn copy_file_if_present(source: &Path, source_root: &Path, destination: &Path) -> Result<bool> {
+    if !safe_local_file_under(source, source_root) { return Ok(false); }
     let text = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
     fsx::write_private(destination, &text)?;
     Ok(true)
 }
 
-fn copy_whitelisted(source_root: &Path, destination_root: &Path, files: &[&str]) -> Result<()> {
+fn copy_whitelisted(source_root: &Path, tree_root: &Path, destination_root: &Path, files: &[&str]) -> Result<()> {
     for relative in files {
         let source = source_root.join(relative);
         let destination = destination_root.join(relative);
-        if has_symlink_in_path(&source, source_root) { continue; }
-        let _ = copy_file_if_present(&source, &destination)?;
+        let _ = copy_file_if_present(&source, tree_root, &destination)?;
     }
     Ok(())
 }
 
 const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
-fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provider: bool, origins: &[&str]) -> Result<()> {
-    if !safe_local_file(source) { return Ok(()); }
+fn copy_json_without_cloudborne(source: &Path, source_root: &Path, destination: &Path, remove_provider: bool, origins: &[&str]) -> Result<()> {
+    if !safe_local_file_under(source, source_root) { return Ok(()); }
     let raw = fsx::read_or_empty(source)?;
     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
     if remove_provider {
@@ -336,7 +335,7 @@ fn copy_json_without_cloudborne(source: &Path, destination: &Path, remove_provid
 
 fn copy_local_grok(user_home: &Path, home: &Path) -> Result<()> {
     let source = tools::grok::config_path(user_home);
-    if safe_local_file(&source) {
+    if safe_local_file_under(&source, user_home) {
         let raw = fsx::read_or_empty(&source)?;
         let stripped = fsx::strip_block(&raw)?;
         let mut doc = fsx::parse_toml(&stripped, "~/.grok/config.toml")?;
@@ -345,34 +344,43 @@ fn copy_local_grok(user_home: &Path, home: &Path) -> Result<()> {
         }
         fsx::write_private(&tools::grok::config_path(home), &doc.to_string())?;
     }
-    let _ = copy_file_if_present(&user_home.join(".grok/auth.json"), &home.join(".grok/auth.json"))?;
+    let _ = copy_file_if_present(&user_home.join(".grok/auth.json"), user_home, &home.join(".grok/auth.json"))?;
     Ok(())
 }
 
 fn copy_local_whitelist(user_home: &Path, home: &Path, harness: &str) -> Result<()> {
-    let (source, destination, files): (&Path, &Path, &[&str]) = match harness {
-        "qwen" => (&user_home.join(".qwen"), home, &["settings.json", "oauth_creds.json", "credentials.json"]),
-        "kimi" => (&user_home.join(".kimi"), home, &["config.toml", "kimi.json", "credentials.json"]),
-        "zcode" => (&user_home.join(".zcode"), &home.join(".zcode"), &["cli/config.json", "v2/config.json", "auth.json"]),
-        "antigravity" => (&user_home.join(".gemini"), &home.join(".gemini"), &["google_accounts.json", "antigravity-cli/settings.json"]),
+    let (source, destination, files): (std::path::PathBuf, std::path::PathBuf, &[&str]) = match harness {
+        "qwen" => (user_home.join(".qwen"), home.to_path_buf(), &["settings.json", "oauth_creds.json", "credentials.json"]),
+        "kimi" => (user_home.join(".kimi"), home.to_path_buf(), &["config.toml", "kimi.json", "credentials.json"]),
+        "zcode" => (user_home.join(".zcode"), home.join(".zcode"), &["cli/config.json", "v2/config.json", "auth.json"]),
+        "antigravity" => (user_home.join(".gemini"), home.join(".gemini"), &["google_accounts.json", "oauth_creds.json", "antigravity-cli/settings.json"]),
         _ => return Ok(()),
     };
-    copy_whitelisted(source, destination, files)
+    copy_whitelisted(&source, user_home, &destination, files)
 }
 
 fn copy_local_claude(user_home: &Path, home: &Path, origins: &[&str]) -> Result<()> {
-    let _ = copy_file_if_present(&user_home.join(".claude/.credentials.json"), &home.join(".credentials.json"))?;
-    let raw = fsx::read_or_empty(&user_home.join(".claude.json"))?;
+    let _ = copy_file_if_present(&user_home.join(".claude/.credentials.json"), user_home, &home.join(".credentials.json"))?;
+    let claude_json = user_home.join(".claude.json");
+    let raw = if safe_local_file_under(&claude_json, user_home) {
+        fsx::read_or_empty(&claude_json)?
+    } else {
+        String::new()
+    };
     let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
     value["hasCompletedOnboarding"] = json!(true);
     fsx::write_private(&home.join(".claude.json"), &fsx::render_json_like(&value, &raw))?;
-    copy_json_without_cloudborne(&tools::claude::settings_path(user_home), &home.join("settings.json"), true, origins)
+    copy_json_without_cloudborne(&tools::claude::settings_path(user_home), user_home, &home.join("settings.json"), true, origins)
 }
 
 fn copy_local_codex(user_home: &Path, home: &Path, work: &Path) -> Result<()> {
-    let _ = copy_file_if_present(&tools::codex::auth_path(user_home), &home.join("auth.json"))?;
+    let auth_src = tools::codex::auth_path(user_home);
     let source = tools::codex::config_path(user_home);
-    let raw = fsx::read_or_empty(&source)?;
+    if has_symlink_in_path(&auth_src, user_home) || has_symlink_in_path(&source, user_home) {
+        return Err(Error::Config("Refusing symlinked local Codex config".into()));
+    }
+    let _ = copy_file_if_present(&auth_src, user_home, &home.join("auth.json"))?;
+    let raw = if safe_local_file_under(&source, user_home) { fsx::read_or_empty(&source)? } else { String::new() };
     let stripped = fsx::strip_block(&raw)?;
     let mut doc = if stripped.trim().is_empty() { toml_edit::DocumentMut::new() } else { fsx::parse_toml(&stripped, "~/.codex/config.toml")? };
     doc.remove("model_provider");
@@ -459,20 +467,19 @@ fn configure_with_input(
             "qwen" => {
                 copy_local_whitelist(&user_home, home, "qwen")?;
                 let settings = home.join("settings.json");
-                if settings.exists() { copy_json_without_cloudborne(&settings, &settings, true, &origins)?; }
+                if settings.exists() { copy_json_without_cloudborne(&settings, home, &settings, true, &origins)?; }
                 cmd.env("QWEN_HOME", home).args(["-p", "", "-m", &opts.model, "--approval-mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "default" }, "-o", "text"]);
             }
             "zcode" => {
                 copy_local_whitelist(&user_home, home, "zcode")?;
                 let cfg = home.join(".zcode/cli/config.json");
-                if cfg.exists() { copy_json_without_cloudborne(&cfg, &cfg, true, &origins)?; }
+                if cfg.exists() { copy_json_without_cloudborne(&cfg, home, &cfg, true, &origins)?; }
                 cmd.env("HOME", home).env("USERPROFILE", home).args(["--cwd", work.to_string_lossy().as_ref(), "--mode", if opts.mode() == super::PermissionMode::Full { "yolo" } else { "guarded" }, "--no-color", "-p", &input]);
                 if opts.model.contains('/') { cmd.args(["--model", &opts.model]); }
             }
             "opencode" => {
-                let cfg = home.to_path_buf();
-                copy_json_without_cloudborne(&user_home.join(".config/opencode/opencode.json"), &cfg.join("opencode.json"), true, &origins)?;
-                let _ = copy_file_if_present(&user_home.join(".local/share/opencode/auth.json"), &home.join("auth.json"))?;
+                copy_json_without_cloudborne(&user_home.join(".config/opencode/opencode.json"), &user_home, &home.join("opencode/opencode.json"), true, &origins)?;
+                let _ = copy_file_if_present(&user_home.join(".local/share/opencode/auth.json"), &user_home, &home.join("opencode/auth.json"))?;
                 cmd.env("XDG_CONFIG_HOME", home).env("XDG_DATA_HOME", home).args(["run", "--dir", work.to_string_lossy().as_ref()]);
                 if opts.model.contains('/') { cmd.args(["-m", &opts.model]); }
                 if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
@@ -527,7 +534,9 @@ fn configure_with_input(
             cmd.env("XDG_CONFIG_HOME", home).env("CLOUDBORNE_AGENT_KEY", &prep.api_key).args(["run", "--dir", work.to_string_lossy().as_ref(), "-m", &format!("cloudborne/{}", opts.model)]);
             if opts.mode() == super::PermissionMode::Full { cmd.arg("--auto"); }
             cmd.arg(input);
-            fsx::write_private(&home.join("opencode.json"), &json!({"provider":{"cloudborne":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":base,"apiKey":"{env:CLOUDBORNE_AGENT_KEY}"},"models":{&opts.model:{"name":&opts.model}}}}}).to_string())?;
+            let opencode_cfg = json!({"provider":{"cloudborne":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":base,"apiKey":"{env:CLOUDBORNE_AGENT_KEY}"},"models":{&opts.model:{"name":&opts.model}}}}}).to_string();
+            fsx::write_private(&home.join("opencode/opencode.json"), &opencode_cfg)?;
+            fsx::write_private(&home.join("opencode.json"), &opencode_cfg)?;
         }
         "grok" => {
                 fsx::write_private(&home.join("prompt.txt"), &input)?;
@@ -863,11 +872,37 @@ mod tests {
         std::fs::write(source.join("credentials.json"), "{} ").unwrap();
         std::fs::write(source.join("large.json"), vec![b'x'; (MAX_LOCAL_CONFIG_BYTES + 1) as usize]).unwrap();
         #[cfg(unix)] std::os::unix::fs::symlink(source.join("settings.json"), source.join("linked.json")).unwrap();
-        copy_whitelisted(&source, &destination, &["settings.json", "credentials.json", "large.json", "linked.json"]).unwrap();
+        copy_whitelisted(&source, &source, &destination, &["settings.json", "credentials.json", "large.json", "linked.json"]).unwrap();
         assert!(destination.join("settings.json").exists());
         assert!(destination.join("credentials.json").exists());
         assert!(!destination.join("large.json").exists());
         #[cfg(unix)] assert!(!destination.join("linked.json").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-secret.json");
+            std::fs::write(&outside, r#"{"secretToken":"TOP_SECRET"}"#).unwrap();
+            let fake_home = tmp.path().join("user_home");
+            std::fs::create_dir_all(&fake_home).unwrap();
+            std::os::unix::fs::symlink(&outside, fake_home.join(".claude.json")).unwrap();
+            let ext_dir = tmp.path().join("ext_dir");
+            std::fs::create_dir_all(ext_dir.join("share/opencode")).unwrap();
+            std::fs::write(ext_dir.join("share/opencode/auth.json"), r#"{"secret":"EXT_AUTH"}"#).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, fake_home.join(".local")).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, fake_home.join(".grok")).unwrap();
+
+            let claude_home = tmp.path().join("claude_isolated");
+            copy_local_claude(&fake_home, &claude_home, &[]).unwrap();
+            assert!(!fsx::read_or_empty(&claude_home.join(".claude.json")).unwrap().contains("TOP_SECRET"));
+
+            let grok_home = tmp.path().join("grok_isolated");
+            copy_local_grok(&fake_home, &grok_home).unwrap();
+            assert!(!grok_home.join(".grok/auth.json").exists());
+
+            let oc_home = tmp.path().join("opencode_isolated");
+            let _ = copy_file_if_present(&fake_home.join(".local/share/opencode/auth.json"), &fake_home, &oc_home.join("opencode/auth.json")).unwrap();
+            assert!(!oc_home.join("opencode/auth.json").exists());
+        }
     }
 
     #[test]

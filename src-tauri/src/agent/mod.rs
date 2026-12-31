@@ -497,14 +497,26 @@ fn write_config(home: &Path, origin: &str, work: &Path, has_cloudborne_mcp: bool
     crate::fsx::write_atomic(&home.join("config.toml"), &text)
 }
 
-fn copy_if_present(source: &Path, destination: &Path) -> Result<bool> {
-    let mut current = Some(source);
-    while let Some(path) = current {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { return Ok(false); }
-        current = path.parent();
+fn has_symlink_under(path: &Path, root: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if std::fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+        if candidate == root {
+            break;
+        }
+        current = candidate.parent();
+    }
+    false
+}
+
+fn copy_if_present_under(source: &Path, root: &Path, destination: &Path) -> Result<bool> {
+    if has_symlink_under(source, root) {
+        return Err(Error::Config("Refusing symlinked local Codex credential file".into()));
     }
     let Ok(metadata) = std::fs::symlink_metadata(source) else { return Ok(false) };
-    if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 { return Ok(false); }
+    if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 { return Ok(false) };
     let contents = std::fs::read_to_string(source).map_err(|e| Error::io(source, e))?;
     crate::fsx::write_private(destination, &contents)?;
     Ok(true)
@@ -512,14 +524,16 @@ fn copy_if_present(source: &Path, destination: &Path) -> Result<bool> {
 
 fn write_local_codex_config(home: &Path, work: &Path) -> Result<()> {
     let user_home = tools::home_dir();
-    let _ = copy_if_present(&tools::codex::auth_path(&user_home), &home.join("auth.json"))?;
+    let auth_source = tools::codex::auth_path(&user_home);
     let source = tools::codex::config_path(&user_home);
-    let mut current = Some(source.as_path());
-    while let Some(path) = current {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { return Ok(()); }
-        current = path.parent();
+    if has_symlink_under(&auth_source, &user_home) || has_symlink_under(&source, &user_home) {
+        return Err(Error::Config("Refusing symlinked local Codex configuration".into()));
     }
-    let raw = crate::fsx::read_or_empty(&source)?;
+    let _ = copy_if_present_under(&auth_source, &user_home, &home.join("auth.json"))?;
+    let raw = match std::fs::symlink_metadata(&source) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() <= 256 * 1024 => crate::fsx::read_or_empty(&source)?,
+        _ => String::new(),
+    };
     let stripped = crate::fsx::strip_block(&raw)?;
     let mut doc: toml_edit::DocumentMut = if stripped.trim().is_empty() {
         toml_edit::DocumentMut::new()
