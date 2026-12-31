@@ -6,7 +6,12 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.1.0 为当前公开 Latest 版本（2026-12-31；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+v2.1.1 为当前公开 Latest 版本（2026-12-31；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+
+- 7 档内置标签推理深度条、漂浮记忆云层与每日动态问候（v2.1.1）：
+  - **7 档内置标签一体化推理深度条**：模型菜单推理深度升级为 `36px` 粗胶囊进度条（菜单宽度 `340px`），移除「推理深度」标题、节点圆点与底部外置刻度行，将「即答 · 轻析 · 从容 · 细勘 · 深研 · Max · Persistence ∞」全部按精确列宽内置于条内（英文紧凑为 `Min / Low / Med / High / XH / Max / Persistence ∞`），支持直接点选、平滑拖拽与键盘调节；`Max` 与 `Persistence ∞` 采用 2 倍周期对称色带 + 纯 GPU 合成 `translate3d(-50%, 0, 0)` 无缝循环。
+  - **智能体记忆可交互漂浮云层与梦境体验升级**：全局与项目记忆升级为固定尺寸（`680 × 604`）漂浮关键词云层（`src/memoryKeywords.ts` + `src/components/MemoryCloudCanvas.tsx`，接入 `mistCanvas` 拨云视差背景、防重叠布局、原地呼吸更新动效与底部快速放飞偏好），并补全 `memorySave` / `memoryRollback` / `memorySettingsSet` 的 `opEpochRef` 防旧请求回写护栏；同步升级梦境收集进度条与彩色节点手记时间轴。
+  - **首页新建任务每日动态问候与气泡排版修复**：新增 `src/greetings.ts` 结合用户名、6 个时段、星期与节日按日呈现衬线体问候语并保持画布纯净；修复 `.cb-user-turn-wrap` / `.user-msg` 宽度收缩导致短文本用户气泡竖排折行的问题。
 
 - 智能体记忆梦境模式、引导式初识与 7 档流光推理深度（v2.1.0）：
   - **跨智能体持久记忆打通与引导式初识**：全面打通 Cloudborne Code、Claude Code CLI（`--append-system-prompt`）、Codex（`for_codex`）及 Antigravity/DSH/Pi 的持久化记忆加载；当全局记忆为空时支持一键「初识读取」，在后台静默探访本机开发工具与工程环境（严格过滤敏感凭据与符号链接），并以 2–4 道通俗选择题向用户对齐习惯偏好后落笔第一段记忆（全程零提示词泄露至对话流）。
@@ -292,6 +297,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.1.0`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.1.0)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.1.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.1.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
