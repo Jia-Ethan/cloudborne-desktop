@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvent, type AgentModels, type Session, type SkillInfo, type Turn } from './agent';
+import { applyEvent, EFFORTS, normalizeEffort, type AgentModels, type Session, type SkillInfo, type Turn } from './agent';
 import { latestStepsOf } from './components/LiveStepsBar';
+import { v2En, v2Zh } from './locales/v2';
 import { buildSlashOptions, expandSlashPrompt, findSlashAtCaret } from './slashCommands';
 import { findTranscriptMatches } from './transcriptSearch';
 import { normalizePermissionMode, resolveCatalogModel } from './useAgent';
+import { DREAM_IDLE_COOLDOWN_MS, shouldTriggerDreamNow } from './useDreamMode';
 
 const CATALOG: AgentModels = {
   models: ['deepseek-v4.1-flash', 'claude-sonnet-5-6', 'gpt-6.3-astra'],
@@ -197,5 +199,50 @@ describe('live steps & new transcript item types', () => {
     ]);
     expect(findTranscriptMatches(session, 'auth.rs')).toHaveLength(1);
     expect(findTranscriptMatches(session, 'CSP guide')).toHaveLength(1);
+  });
+});
+
+describe('7-tier fine-grained reasoning effort ladder', () => {
+  it('exposes the ordered 7-tier effort ladder and normalizes legacy/invalid values safely', () => {
+    expect(EFFORTS).toEqual(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    for (const tier of EFFORTS) {
+      expect(normalizeEffort(tier)).toBe(tier);
+      expect(v2Zh[`effort.desc.${tier}`]).toBeTruthy();
+      expect(v2En[`effort.desc.${tier}`]).toBeTruthy();
+    }
+    expect(normalizeEffort(undefined)).toBe('medium');
+    expect(normalizeEffort(null)).toBe('medium');
+    expect(normalizeEffort('')).toBe('medium');
+    expect(normalizeEffort('bogus')).toBe('medium');
+  });
+});
+
+describe('dream mode idle trigger gate', () => {
+  const base = {
+    enabled: true,
+    due: true,
+    busy: false,
+    running: false,
+    hasScope: true,
+    msSinceLastActivity: DREAM_IDLE_COOLDOWN_MS,
+    msSinceLastFailure: null,
+  };
+
+  it('triggers only when enabled, due, signed in, idle past cooldown, and not backed off', () => {
+    expect(shouldTriggerDreamNow(base)).toBe(true);
+    expect(shouldTriggerDreamNow({ ...base, enabled: false })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, due: false })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, busy: true })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, running: true })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, hasScope: false })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, msSinceLastActivity: DREAM_IDLE_COOLDOWN_MS - 1 })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, msSinceLastFailure: 60_000 })).toBe(false);
+    expect(shouldTriggerDreamNow({ ...base, msSinceLastFailure: 31 * 60 * 1000 })).toBe(true);
+  });
+
+  it('keeps bilingual v2 memory & effort localization keys complete', () => {
+    const zhKeys = Object.keys(v2Zh).sort();
+    const enKeys = Object.keys(v2En).sort();
+    expect(enKeys).toEqual(zhKeys);
   });
 });

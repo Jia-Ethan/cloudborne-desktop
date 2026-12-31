@@ -191,4 +191,20 @@ mod tests {
             .contains("cargo test"));
         assert!(g.verify(3, Full, &commands, &items).is_none());
     }
+
+    #[test]
+    fn ultra_persistence_allows_two_verification_reminders_up_to_round_140() {
+        use PermissionMode::*;
+        let mut g = Guardrails::default();
+        let commands = ["cargo test".to_owned()];
+        let items = vec![json!({"type":"file_change","status":"completed","changes":[{"path":"lib.rs"}]})];
+        assert!(g.verify_for_effort(60, Workspace, &commands, &items, "medium").is_none());
+        let first = g.verify_for_effort(60, Workspace, &commands, &items, "ultra").unwrap();
+        assert!(first.contains("1 of 2"));
+        let second = g.verify_for_effort(139, Workspace, &commands, &items, "ultra").unwrap();
+        assert!(second.contains("2 of 2"));
+        assert!(g.verify_for_effort(139, Workspace, &commands, &items, "ultra").is_none());
+        let mut g2 = Guardrails::default();
+        assert!(g2.verify_for_effort(140, Workspace, &commands, &items, "ultra").is_none());
+    }
 }

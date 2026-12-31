@@ -6,6 +6,7 @@ import { formatMentionToken } from '../mention';
 import { buildPriceTable, type ModelPricePerMillion } from '../turnUsage';
 import type { Updater } from '../update';
 import type { Agent } from '../useAgent';
+import type { DreamController } from '../useDreamMode';
 import { CloudborneCodeHero } from './CloudborneCodeHero';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
@@ -28,12 +29,16 @@ function basenameOf(p: string | null | undefined): string {
 export function WorkbenchView({
   agent,
   updater,
+  dream,
+  onMemoryOpenChange,
   onSignIn,
   onToast,
 }: {
   agent: Agent;
   updater?: Updater;
+  dream?: DreamController;
   isCnStation?: boolean;
+  onMemoryOpenChange?: (open: boolean) => void;
   onSignIn: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -47,6 +52,11 @@ export function WorkbenchView({
   const [focusOpenFile, setFocusOpenFile] = useState<{ seq: number; path: string } | null>(null);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+
+  useEffect(() => {
+    onMemoryOpenChange?.(memoryOpen);
+    return () => onMemoryOpenChange?.(false);
+  }, [memoryOpen, onMemoryOpenChange]);
   const [compactingId, setCompactingId] = useState<string | null>(null);
   const [gitChangedCount, setGitChangedCount] = useState(0);
   const [priceTable, setPriceTable] = useState<Map<string, ModelPricePerMillion> | null>(null);
@@ -407,12 +417,13 @@ export function WorkbenchView({
           )}
           <button
             type="button"
-            className={`cb-wb-tool-btn ${memoryOpen ? 'is-on' : ''}`}
-            title={t('memory.title')}
+            className={`cb-wb-tool-btn ${memoryOpen ? 'is-on' : ''} ${dream?.dreamRunning ? 'is-dreaming' : ''}`}
+            title={dream?.dreamRunning ? t('memory.dreamRunningTooltip') : t('memory.title')}
             onClick={() => setMemoryOpen(true)}
           >
             <Icon name="brain" className="size-3.5" />
             <span className="cb-wb-toolbar-label">{t('memory.btn')}</span>
+            {dream?.dreamRunning && <span className="cb-wb-dream-dot" aria-hidden />}
           </button>
 
           <button
@@ -688,6 +699,8 @@ export function WorkbenchView({
       <MemoryModal
         open={memoryOpen}
         workdir={realWorkdir}
+        model={agent.model}
+        dream={dream}
         onClose={() => setMemoryOpen(false)}
         onToast={onToast}
       />

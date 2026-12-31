@@ -2572,4 +2572,87 @@ mod tests {
         assert_eq!(deepseek["thinking"], json!({"type":"enabled"}));
         assert_eq!(deepseek["reasoning_effort"], "max");
     }
+
+    #[tokio::test]
+    async fn seven_tier_effort_maps_safely_for_minimal_max_and_ultra_across_vendors() {
+        use crate::api::test_relay::serve;
+        let sse_messages = (
+            "200 OK",
+            [
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
+                json!({"type":"message_stop"}),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
+        );
+        let sse_responses = (
+            "200 OK",
+            [
+                json!({"type":"response.output_text.delta","delta":"ok"}),
+                json!({"type":"response.completed","response":{"id":"r1"}}),
+            ].into_iter().map(|v| format!("data: {v}\r\n\r\n")).collect::<String>(),
+        );
+        let sse_chat = (
+            "200 OK",
+            format!("data: {}\r\n\r\n", json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})),
+        );
+        let (origin, seen) = serve(vec![
+            sse_responses.clone(),
+            sse_responses.clone(),
+            sse_responses,
+            sse_messages.clone(),
+            sse_messages.clone(),
+            sse_messages,
+            sse_chat.clone(),
+            sse_chat,
+        ]).await;
+        let ch = Channel::new(|_| Ok(()));
+        let mut activity = Activity::new(&ch);
+        let hist = vec![json!({"role":"user","content":"hi"})];
+
+        for (vendor, model, effort_val) in [
+            ("openai", "gpt-6.3-astra", "minimal"),
+            ("openai", "gpt-6.3-astra", "ultra"),
+            ("openai", "gpt-5.4", "ultra"),
+            ("anthropic", "claude-opus-5-6", "minimal"),
+            ("anthropic", "claude-opus-5-6", "ultra"),
+            ("gemini", "gemini-helium", "ultra"),
+            ("deepseek", "deepseek-v4.1-flash", "minimal"),
+            ("deepseek", "deepseek-v4.1-flash", "ultra"),
+        ] {
+            let wire = Wire::for_vendor(vendor);
+            let prep = Prepared {
+                owner: store::Owner { account_id: 1, origin: origin.clone() },
+                api_key: "dummy".into(), agent_pat: None, gateway_session: None, vendor: vendor.into(),
+                network: Default::default(), http: reqwest::Client::new(),
+            };
+            let opts: SendOptions = serde_json::from_value(json!({
+                "session":"s1","prompt":"hi","model":model,"effort":effort_val
+            })).unwrap();
+            wire.stream(&prep, &opts, &hist, "sys", &mut activity, |_, _| {}).await.unwrap();
+        }
+        let reqs = seen.await.unwrap();
+        let b = |r: &str| serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+
+        assert_eq!(b(&reqs[0])["reasoning"]["effort"], "low");
+        assert_eq!(b(&reqs[1])["reasoning"]["effort"], "max");
+        assert_eq!(b(&reqs[2])["reasoning"]["effort"], "xhigh");
+
+        let claude_min = b(&reqs[3]);
+        assert!(claude_min.get("thinking").is_none());
+        assert_eq!(claude_min["output_config"]["effort"], "low");
+        let claude_ultra = b(&reqs[4]);
+        assert_eq!(claude_ultra["output_config"]["effort"], "max");
+        assert_eq!(claude_ultra["thinking"], json!({"type":"adaptive","display":"summarized"}));
+
+        let gemini_ultra = b(&reqs[5]);
+        assert_eq!(gemini_ultra["thinking"]["budget_tokens"], 32768);
+        assert_eq!(gemini_ultra["thinking_config"]["thinking_level"], "high");
+        assert_eq!(gemini_ultra["reasoning_effort"], "xhigh");
+
+        let ds_min = b(&reqs[6]);
+        assert!(ds_min.get("thinking").is_none());
+        assert!(ds_min.get("reasoning_effort").is_none());
+        let ds_ultra = b(&reqs[7]);
+        assert_eq!(ds_ultra["thinking"], json!({"type":"enabled"}));
+        assert_eq!(ds_ultra["reasoning_effort"], "max");
+    }
 }

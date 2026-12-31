@@ -1597,9 +1597,31 @@ pub async fn agent_memory_bootstrap_commit(s: State<'_, Session>, jobs: State<'_
     agent::memory_jobs::commit(&agent::root(),&owner,&prep,&model,options,&jobs,&channel).await
 }
 #[tauri::command]
-pub async fn agent_memory_refresh(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryRefreshOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
-    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
-    agent::memory_jobs::refresh(&agent::root(),&owner,&prep,&model,options,&jobs,runs.has_active(),&channel).await
+pub async fn agent_memory_refresh(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    options: agent::memory_jobs::MemoryRefreshOptions,
+    channel: Channel<agent::memory_jobs::MemoryJobEvent>,
+) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let current = s.current().await;
+    let owner = agent_owner(&current).await?;
+    let root = agent::root();
+    if options.kind == "dream" {
+        let work = agent::memory::project(&root, options.workdir.as_deref())?;
+        let snapshot = agent::memory::Memory::new(&root, &owner, work.as_deref(), "").snapshot()?;
+        if runs.has_active() || !snapshot.dream_due {
+            return Ok(agent::memory_jobs::MemoryJobResult {
+                snapshot,
+                changed_scopes: vec![],
+                summary: if runs.has_active() { "Skipped while coding" } else { "Dream is not due" }.into(),
+                revision_id: None,
+                no_changes: true,
+            });
+        }
+    }
+    let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::refresh(&root, &owner, &prep, &model, options, &jobs, runs.has_active(), &channel).await
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1746,6 +1768,9 @@ async fn prepare_memory_job(s: &std::sync::Arc<StationSession>, owner: agent::st
         Ok(value) => value,
         Err(_) => catalog.select(s, uid, "").await?,
     };
+    if s.active().await != Some(uid) {
+        return Err(Error::Unauthorized);
+    }
     Ok((agent::Prepared { network: s.client.network.clone(), http: s.client.no_redirect_http(), vendor: selected.vendor, api_key: token, owner, agent_pat: None, gateway_session: Some(s.clone()) }, selected.id))
 }
 

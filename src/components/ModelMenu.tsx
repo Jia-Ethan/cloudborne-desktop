@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { AgentModels } from '../agent';
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import type { AgentModels, Effort } from '../agent';
 import { EFFORTS } from '../agent';
 import { vendorOf } from '../brands';
 import { canonicalModelLabel, groupCuratedModels, modelTagOf } from '../curatedModels';
@@ -13,6 +13,14 @@ import { Logo } from './Logo';
 export function modelName(id: string): string {
   return canonicalModelLabel(id);
 }
+
+const ANCHOR_STOPS: readonly { effort: Effort; idx: number }[] = [
+  { effort: 'minimal', idx: 0 },
+  { effort: 'medium', idx: 2 },
+  { effort: 'high', idx: 3 },
+  { effort: 'max', idx: 5 },
+  { effort: 'ultra', idx: 6 },
+];
 
 export function ModelMenu({
   agent,
@@ -35,6 +43,10 @@ export function ModelMenu({
   const { effort } = agent;
   const activeVendor = vendorOf(model);
 
+  const effortIdx = Math.max(0, EFFORTS.indexOf(effort));
+  const effortPct = (effortIdx / Math.max(1, EFFORTS.length - 1)) * 100;
+  const isHighCompute = effort === 'max' || effort === 'ultra';
+
   const vendorGroups = useMemo(
     () => groupCuratedModels(models?.models ?? []),
     [models?.models],
@@ -53,10 +65,11 @@ export function ModelMenu({
         ref={triggerRef}
         type="button"
         className="model-trigger"
+        data-effort={effort}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('agent.modelMenu')}
-        title={model ? `${canonicalModelLabel(model)} · ${t(`effort.${effort}`)}` : undefined}
+        title={model ? `${canonicalModelLabel(model)} · ${t(`effort.${effort}` as MessageKey)}` : undefined}
         disabled={!vendorGroups.length}
         onClick={() => setOpen((o) => !o)}
       >
@@ -65,10 +78,12 @@ export function ModelMenu({
         ) : (
           <Icon name="bolt" className="size-[14px] shrink-0" />
         )}
-        <span className="min-w-0 max-w-[160px] truncate">
+        <span className="min-w-0 max-w-[152px] truncate">
           {model ? canonicalModelLabel(model) : '—'}
         </span>
-        <span className="cb-effort-tag shrink-0 text-ink-3">· {t(`effort.${effort}`)}</span>
+        <span className="cb-effort-tag shrink-0" data-effort={effort}>
+          · {t(`effort.${effort}` as MessageKey)}
+        </span>
         <Icon name="chevronDown" className="size-3 shrink-0" />
       </button>
 
@@ -78,29 +93,80 @@ export function ModelMenu({
         onClose={() => setOpen(false)}
         preferredPlacement="top-start"
         topSafe={56}
-        maxHeight={420}
-        defaultWidth={268}
+        maxHeight={468}
+        defaultWidth={302}
         className="model-menu cb-curated-model-menu"
         ariaLabel={t('agent.modelMenu')}
       >
         <div className="cb-model-menu-head">
-          <div className="menu-label">{t('agent.effort')}</div>
-          <div className="grid grid-cols-4 gap-1 px-1.5 pb-1.5">
-            {EFFORTS.map((e) => (
-              <button
-                key={e}
-                type="button"
-                className={`cb-effort-pill ${e === effort ? 'is-on' : ''}`}
-                role="menuitemradio"
-                aria-checked={e === effort}
-                onClick={() => {
-                  agent.setEffort(e);
-                  setOpen(false);
+          <div className="cb-effort-slider-card" data-effort={effort}>
+            <div className="cb-effort-head-row">
+              <span className="cb-effort-heading">{t('effort.heading')}</span>
+              <div className="flex items-center gap-1.5">
+                {effort === 'ultra' && (
+                  <span className="cb-effort-exclusive-chip">{t('effort.badge.ultra')}</span>
+                )}
+                <span className="cb-effort-value-badge" data-effort={effort}>
+                  {t(`effort.${effort}` as MessageKey)}
+                </span>
+              </div>
+            </div>
+
+            <div
+              className="cb-effort-slider-wrap"
+              data-effort={effort}
+              style={{ '--effort-pct': `${effortPct}%` } as CSSProperties}
+            >
+              <div className="cb-effort-track" aria-hidden>
+                <div className="cb-effort-track-fill" />
+              </div>
+              <div className="cb-effort-stops" aria-hidden>
+                {EFFORTS.map((level, i) => (
+                  <span
+                    key={level}
+                    className={`cb-effort-stop-dot ${i <= effortIdx ? 'is-passed' : ''} ${i === effortIdx ? 'is-current' : ''}`}
+                    style={{ left: `${(i / (EFFORTS.length - 1)) * 100}%` }}
+                  />
+                ))}
+              </div>
+              <span className="cb-effort-thumb" aria-hidden />
+              <input
+                type="range"
+                className="cb-effort-range-input"
+                min={0}
+                max={EFFORTS.length - 1}
+                step={1}
+                value={effortIdx}
+                aria-label={t('effort.heading')}
+                aria-valuetext={t(`effort.${effort}` as MessageKey)}
+                onChange={(e) => {
+                  const next = EFFORTS[Number(e.target.value)];
+                  if (next) agent.setEffort(next);
                 }}
-              >
-                {t(`effort.${e}`)}
-              </button>
-            ))}
+              />
+            </div>
+
+            <div className="cb-effort-anchors">
+              {ANCHOR_STOPS.map((stop) => {
+                const active = stop.effort === effort;
+                return (
+                  <button
+                    key={stop.effort}
+                    type="button"
+                    className={`cb-effort-anchor-btn ${active ? 'is-active' : ''}`}
+                    data-effort={stop.effort}
+                    onClick={() => agent.setEffort(stop.effort)}
+                  >
+                    {t(`effort.${stop.effort}` as MessageKey)}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="cb-effort-desc">{t(`effort.desc.${effort}` as MessageKey)}</p>
+            {isHighCompute && (
+              <p className="cb-effort-cost-note">{t('effort.ultraCostNote')}</p>
+            )}
           </div>
           <div className="menu-sep" />
         </div>

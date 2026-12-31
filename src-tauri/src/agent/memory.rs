@@ -109,7 +109,12 @@ impl<'a> Memory<'a> {
         }
     }
     fn save_meta(&self, meta: &Meta) -> Result<()> {
-        fsx::write_atomic(&self.meta_path(), &serde_json::to_string_pretty(meta).map_err(|e| Error::Other(e.to_string()))?)
+        let mut bounded = meta.clone();
+        if bounded.diary.len() > 50 {
+            let drop_count = bounded.diary.len() - 50;
+            bounded.diary.drain(..drop_count);
+        }
+        fsx::write_atomic(&self.meta_path(), &serde_json::to_string_pretty(&bounded).map_err(|e| Error::Other(e.to_string()))?)
     }
     pub(crate) fn load_for_job(&self) -> Result<Meta> { self.load_meta() }
     fn project_hash(&self) -> Option<String> {
@@ -257,20 +262,60 @@ impl<'a> Memory<'a> {
         if !valid_revision(revision_id) { return Err(Error::Other("Invalid revision id".into())); }
         let path = self.owner_dir().join("history").join(format!("{revision_id}.json"));
         for part in path.ancestors().take_while(|p| *p != self.root) {
-            match part.symlink_metadata() { Ok(meta) if workbench::linked(&meta) => return Err(Error::Other("Invalid memory path".into())), Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)), _ => {} }
+            match part.symlink_metadata() {
+                Ok(meta) if workbench::linked(&meta) => return Err(Error::Other("Invalid memory path".into())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)),
+                _ => {}
+            }
         }
         let revision: Revision = serde_json::from_str(&fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?).map_err(|e| Error::Config(e.to_string()))?;
-        if revision.project_hash != self.project_hash() { return Err(Error::Other("Revision belongs to another project".into())); }
-        let backup = if !self.read("global")?.is_empty() || (self.work.is_some() && !self.read("project")?.is_empty()) { Some(self.save_revision()?) } else { None };
-        let global_path = self.path("global")?;
-        if revision.global.is_empty() { let _ = fs::remove_file(global_path); } else { fsx::write_atomic(&global_path, &revision.global)?; }
-        if self.work.is_some() {
-            let project_path = self.path("project")?;
-            if revision.project.is_empty() { let _ = fs::remove_file(project_path); } else { fsx::write_atomic(&project_path, &revision.project)?; }
+        let current_global = self.read("global")?;
+        let current_project_hash = self.project_hash();
+        let can_restore_project = self.work.is_some()
+            && revision.project_hash.is_some()
+            && revision.project_hash == current_project_hash;
+        if revision.global == current_global
+            && revision.project_hash.is_some()
+            && revision.project_hash != current_project_hash
+        {
+            return Err(Error::Other("Revision belongs to another project".into()));
         }
-        let mut meta = self.load_meta()?; let t = now(); meta.last_updated_at = Some(t);
-        meta.diary.push(MemoryDiaryEntry { id: uuid::Uuid::new_v4().to_string(), kind: "rollback".into(), timestamp: t, scopes: vec!["global".into(), "project".into()], summary: "Memory restored from a saved revision".into(), project_name: self.project_name(), revision_id: backup });
-        self.save_meta(&meta)?; self.snapshot()
+        let backup = if !current_global.is_empty() || (can_restore_project && !self.read("project")?.is_empty()) {
+            Some(self.save_revision()?)
+        } else {
+            None
+        };
+        let mut restored_scopes = Vec::new();
+        let global_path = self.path("global")?;
+        if revision.global.is_empty() {
+            let _ = fs::remove_file(global_path);
+        } else {
+            fsx::write_atomic(&global_path, &revision.global)?;
+        }
+        restored_scopes.push("global".into());
+        if can_restore_project {
+            let project_path = self.path("project")?;
+            if revision.project.is_empty() {
+                let _ = fs::remove_file(project_path);
+            } else {
+                fsx::write_atomic(&project_path, &revision.project)?;
+            }
+            restored_scopes.push("project".into());
+        }
+        let mut meta = self.load_meta()?;
+        let t = now();
+        meta.last_updated_at = Some(t);
+        meta.diary.push(MemoryDiaryEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "rollback".into(),
+            timestamp: t,
+            scopes: restored_scopes,
+            summary: "Memory restored from a saved revision".into(),
+            project_name: self.project_name(),
+            revision_id: backup,
+        });
+        self.save_meta(&meta)?;
+        self.snapshot()
     }
 }
 
@@ -314,5 +359,114 @@ mod tests {
         assert!(mem.save("global", &"界".repeat(6000)).is_err()); assert!(mem.save("system", "").is_err());
     }
     #[test]
-    fn save_does_not_advance_watermark() { let dir=tempfile::tempdir().unwrap(); let root=dir.path(); let owner=store::Owner{origin:"o".into(),account_id:1}; let m=Memory::new(root,&owner,None,""); m.save("global","a").unwrap(); let meta=m.load_meta().unwrap(); assert!(meta.watermark.is_none()); }
+    fn save_does_not_advance_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let owner = store::Owner { origin: "o".into(), account_id: 1 };
+        let m = Memory::new(root, &owner, None, "");
+        m.save("global", "a").unwrap();
+        let meta = m.load_meta().unwrap();
+        assert!(meta.watermark.is_none());
+    }
+
+    #[test]
+    fn rollback_restores_global_safely_and_protects_other_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let a = root.join("alpha");
+        let b = root.join("beta");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let owner = store::Owner { origin: "https://relay.example".into(), account_id: 7 };
+        let mem_a = Memory::new(&root, &owner, Some(&a), "");
+        let mem_b = Memory::new(&root, &owner, Some(&b), "");
+
+        mem_a.save("global", "global-v1").unwrap();
+        mem_a.save("project", "alpha-v1").unwrap();
+        mem_b.save("project", "beta-v1").unwrap();
+        let (after_job, rev_id, scopes) = mem_a
+            .apply_job_update(Some("global-v2"), Some("alpha-v2"), "manual", "updated both")
+            .unwrap();
+        assert_eq!(scopes, vec!["global", "project"]);
+        assert_eq!(after_job.global, "global-v2");
+        assert_eq!(after_job.project, "alpha-v2");
+        let rev_id = rev_id.expect("pre-write revision should exist");
+
+        // Rolling back from project B restores global without touching project B's notes.
+        let rolled_from_b = mem_b.rollback(&rev_id).unwrap();
+        assert_eq!(rolled_from_b.global, "global-v1");
+        assert_eq!(rolled_from_b.project, "beta-v1");
+
+        // Rolling back from project A restores both global and project A.
+        mem_a.save("global", "global-v3").unwrap();
+        let rolled_from_a = mem_a.rollback(&rev_id).unwrap();
+        assert_eq!(rolled_from_a.global, "global-v1");
+        assert_eq!(rolled_from_a.project, "alpha-v1");
+
+        // Path traversal revision ids are rejected.
+        assert!(mem_a.rollback("../meta").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_and_local_profile_reject_symlinks_and_sensitive_files() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "PRIVATE_KEY_SECRET").unwrap();
+        fs::write(home.join("outside.txt"), "OUTSIDE_SECRET").unwrap();
+        symlink(home.join("outside.txt"), home.join(".claude/CLAUDE.md")).unwrap();
+
+        let owner = store::Owner { origin: "https://relay.example".into(), account_id: 9 };
+        let profile = collect_local_profile(&home, None, &root, &owner);
+        assert!(profile.claude_snippet.is_empty());
+        let json = serde_json::to_string(&profile).unwrap();
+        assert!(!json.contains("PRIVATE_KEY_SECRET") && !json.contains("OUTSIDE_SECRET"));
+
+        // Symlinked history file must be refused by rollback.
+        let mem = Memory::new(&root, &owner, None, "");
+        let fake_id = uuid::Uuid::new_v4().to_string();
+        let hist_dir = mem.owner_dir().join("history");
+        fs::create_dir_all(&hist_dir).unwrap();
+        symlink(home.join("outside.txt"), hist_dir.join(format!("{fake_id}.json"))).unwrap();
+        assert!(mem.rollback(&fake_id).is_err());
+    }
+
+    #[test]
+    fn pending_sessions_and_dream_due_respect_thresholds_and_watermark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let owner = store::Owner { origin: "https://relay.example".into(), account_id: 5 };
+        let make_turn = |prompt: &str| store::Turn {
+            prompt: prompt.into(), images: vec![], attachments: vec![], model: None,
+            workspace_changed: Some(false), items: vec![], status: "done".into(), failure: None, usage: None,
+        };
+        let s1 = uuid::Uuid::new_v4().to_string();
+        store::begin_turn(&root, &s1, "one".into(), &owner, make_turn("prefer concise chinese")).unwrap();
+        let mem = Memory::new(&root, &owner, None, "");
+        let snap1 = mem.snapshot().unwrap();
+        assert_eq!(snap1.pending_sessions, 1);
+        assert!(!snap1.dream_due);
+
+        let s2 = uuid::Uuid::new_v4().to_string();
+        store::begin_turn(&root, &s2, "two".into(), &owner, make_turn("use vitest")).unwrap();
+        let snap2 = mem.snapshot().unwrap();
+        assert_eq!(snap2.pending_sessions, 2);
+        assert!(snap2.dream_due);
+
+        // Disabling dream_enabled turns dream_due off immediately.
+        let disabled = mem.set_settings(MemorySettings { dream_enabled: false }).unwrap();
+        assert!(!disabled.dream_due);
+        let enabled = mem.set_settings(MemorySettings { dream_enabled: true }).unwrap();
+        assert!(enabled.dream_due);
+
+        // Running a dream job updates last_dream_at and watermark so dream_due becomes false.
+        let (after_dream, _, _) = mem.apply_job_update(Some("# Prefs\n- concise"), None, "dream", "consolidated").unwrap();
+        assert!(!after_dream.dream_due);
+        assert_eq!(after_dream.pending_sessions, 0);
+        assert!(after_dream.last_dream_at.is_some());
+    }
 }

@@ -49,6 +49,7 @@ import { useTierTheme } from './theme';
 import { useUpdater } from './update';
 import { useAgent } from './useAgent';
 import { useAnnouncements } from './useAnnouncements';
+import { useDreamMode } from './useDreamMode';
 
 const LotteryView = lazy(() => import('./components/LotteryView').then((m) => ({ default: m.LotteryView })));
 
@@ -164,14 +165,22 @@ export function App() {
   const [regionBlocked, setRegionBlocked] = useState(false);
 
   const [adding, setAdding] = useState(false);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [prefill, setPrefill] = useState('');
   const [loginOpts, setLoginOpts] = useState<{ form?: boolean; twoFactor?: string; notice?: string }>({});
 
   const stationKey = station?.id ?? 'cn';
   const accountScopeKey = user ? `${stationKey}:${user.id}` : null;
   const agent = useAgent(lang, accountScopeKey);
+  const dream = useDreamMode({
+    accountScopeKey,
+    workdir: agent.workdir,
+    model: agent.model,
+    lang,
+    busy: agent.hasActiveWork || switchingStation || adding || memoryModalOpen,
+  });
   const updater = useUpdater({
-    busy: agent.hasActiveWork || switchingStation || adding,
+    busy: agent.hasActiveWork || switchingStation || adding || dream.dreamRunning,
   });
   const { setViewing, select: selectTask } = agent;
 
@@ -929,7 +938,9 @@ export function App() {
                 key={agent.currentId ?? 'new'}
                 agent={agent}
                 updater={updater}
+                dream={dream}
                 isCnStation={isCnStation}
+                onMemoryOpenChange={setMemoryModalOpen}
                 onSignIn={() => {
                   setPrefill(user.email);
                   setLoginOpts({});
@@ -981,6 +992,7 @@ export function App() {
                 publicSettings={publicSettings}
                 switchingStation={switchingStation}
                 updater={updater}
+                dream={dream}
                 initialSection={settingsSection}
                 onSwitchStation={(target) => void handleSwitchStation(target)}
                 onRefreshUser={refetchMeAndMembership}

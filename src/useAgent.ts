@@ -6,6 +6,7 @@ import {
   confirmsTurnPersistence,
   isScratchPath,
   isTurnAwaitingInput,
+  normalizeEffort,
   type AgentEvent,
   type AgentModels,
   type Attachment,
@@ -450,7 +451,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [useWorktree, setUseWorktree] = useState(false);
   const [pendingWorktrees, setPendingWorktrees] = useState<ReadonlySet<string>>(new Set());
 
-  const [effort, setEffortState] = useState<Effort>(() => (localStorage.getItem(EFFORT_KEY) as Effort) || 'medium');
+  const [effort, setEffortState] = useState<Effort>(() => normalizeEffort(localStorage.getItem(EFFORT_KEY)));
   const [drafts, setDraftsState] = useState<Record<string, Draft>>({});
   // An IPC can finish after an edit but before React renders it. Apply every write to
   // the same synchronous snapshot so capacity checks and commits see the latest draft.
@@ -704,8 +705,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   }, [splitHarnessRef, setSplitModelState]);
 
   const setEffort = useCallback((e: Effort) => {
-    localStorage.setItem(EFFORT_KEY, e);
-    setEffortState(e);
+    const next = normalizeEffort(e);
+    localStorage.setItem(EFFORT_KEY, next);
+    setEffortState(next);
   }, []);
 
   const setHarness = useCallback(
