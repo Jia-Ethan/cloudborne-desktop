@@ -14,6 +14,7 @@ pub mod catalog;
 mod instructions;
 pub mod skills;
 pub mod memory;
+pub mod memory_jobs;
 mod runtime;
 pub mod store;
 
@@ -850,7 +851,7 @@ async fn drive_exec(
         .arg("--model")
         .arg(&opts.model)
         .arg("-c")
-        .arg(format!("model_reasoning_effort={:?}", opts.effort))
+        .arg(format!("model_reasoning_effort={:?}", match opts.effort.as_str() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"xhigh", "max"|"ultra"=>"high", _=>"medium" }))
         // Codex's catalog asks for no thinking summary unless told to.
         .arg("-c")
         .arg("model_reasoning_summary=\"auto\"")

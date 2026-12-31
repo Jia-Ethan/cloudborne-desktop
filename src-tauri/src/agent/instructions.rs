@@ -309,13 +309,27 @@ fn collect_digest(work:&Path, deadline:Instant) -> Digest {
     Digest{text:clip(&text,8192).into(),verify}
 }
 
-fn repo_digest(work:&Path) -> Digest {
+pub(crate) fn repo_digest(work:&Path) -> Digest {
     if workbench::sensitive(work) { return Digest::default(); }
     let work=work.to_owned();
     let deadline=Instant::now()+Duration::from_millis(1180);
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || { let _=tx.send(collect_digest(&work,deadline)); });
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default()
+}
+
+pub(super) fn format_memory_block(snapshot: &super::memory::MemorySnapshot, max_per_scope: usize) -> String {
+    let mut out = String::new();
+    for (name, value) in [("Global durable memory", &snapshot.global), ("Project durable memory", &snapshot.project)] {
+        if value.trim().is_empty() { continue; }
+        let clipped = clip(value, max_per_scope);
+        out.push_str(&format!("\n{name}\n{clipped}"));
+        if clipped.len() < value.len() { out.push_str("\n[truncated]"); }
+        out.push('\n');
+    }
+    if out.is_empty() { return String::new(); }
+    out.push_str("Use durable memory for stable user preferences and project conventions. Never store secrets, transient task details, or credentials. Read memory before writing and preserve relevant notes.\n");
+    out
 }
 
 pub(super) fn builtin_context(lang:&str, work:Option<&Path>, clarify:Option<bool>, mode:super::PermissionMode,
@@ -339,7 +353,7 @@ pub(super) fn builtin_context(lang:&str, work:Option<&Path>, clarify:Option<bool
         if index.len()+line.len()>6144 { break; }
         index.push_str(&line);
     }
-    let memory=memory.map(|m|format!("Global\n{}\nProject\n{}",clip(&m.global,3050),clip(&m.project,3050))).unwrap_or_default();
+    let memory=memory.as_ref().map(|m|format_memory_block(m, 6 * 1024)).unwrap_or_default();
     let notes = work.map(project_notes).unwrap_or_default();
     digest.text=format!("You are Cloudborne Code inside Cloudborne Desktop. {role}
 The UI provides a workspace picker, worktree controls, diff/files/terminal panels, @file mentions, follow-up prompts and steer interruptions. OS/architecture: {}/{}. Date: {}.
@@ -452,9 +466,17 @@ pub(super) fn for_codex(
     let origin = &prep.owner.origin;
     let has_mcp = prep.agent_pat.is_some();
     if session.workdir.is_none() && (session.thread_id.is_some() || opts.workdir.is_none()) {
-        return text(&opts.lang, work, origin, has_mcp, opts.clarify);
+        let mut prompt = text(&opts.lang, work, origin, has_mcp, opts.clarify);
+        if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, None, &prep.api_key).snapshot() {
+            prompt.push_str(&format_memory_block(&snapshot, 6 * 1024));
+        }
+        return prompt;
     }
-    for_work(&opts.lang, work, origin, has_mcp, opts.clarify)
+    let mut prompt = for_work(&opts.lang, work, origin, has_mcp, opts.clarify);
+    if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, Some(work), &prep.api_key).snapshot() {
+        prompt.push_str(&format_memory_block(&snapshot, 6 * 1024));
+    }
+    prompt
 }
 
 pub fn for_work(lang: &str, work: &Path, _origin: &str, has_mcp: bool, clarify: Option<bool>) -> String {

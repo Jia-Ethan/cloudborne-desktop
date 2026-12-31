@@ -862,8 +862,12 @@ impl Turn<'_> {
         let mut history = wire.history(self.session, opts)?;
         self.maybe_compact_history(wire, &mut history);
         let mut tool_rounds = 0;
+        let (round_limit, reminder_round) = match opts.effort.as_str() {
+            "minimal" => (24, 20), "low" => (40, 34), "medium" | "high" => (64, 56),
+            "xhigh" => (80, 72), "max" => (96, 86), "ultra" => (160, 144), _ => (64, 56),
+        };
         let mut guard = super::guardrails::Guardrails::default();
-        while tool_rounds < 64 {
+        while tool_rounds < round_limit {
             let prep = if let Some(station) = &prep.gateway_session {
                 let mut refreshed = prep.clone();
                 refreshed.api_key = station
@@ -1036,7 +1040,7 @@ impl Turn<'_> {
                     .unwrap_or_else(|e| format!("Tool error: {e}"));
                 results.push(bounded(protocol::scrub_with_key(&output, &self.api_key)));
             }
-            if tool_rounds == 56 {
+            if tool_rounds == reminder_round {
                 if let Some(last) = results.last_mut() {
                     *last = with_reminder(last);
                 }

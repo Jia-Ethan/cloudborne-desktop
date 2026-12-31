@@ -1576,6 +1576,29 @@ pub async fn agent_memory_save(s: State<'_, Session>, scope: String, workdir: Op
     agent::memory::Memory::new(&root,&owner,work.as_deref(),"").save(&scope,&content)
 }
 
+#[tauri::command]
+pub async fn agent_memory_settings_set(s: State<'_, Session>, dream_enabled: bool, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?; let root=agent::root(); let work=agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").set_settings(agent::memory::MemorySettings{dream_enabled})
+}
+#[tauri::command]
+pub async fn agent_memory_rollback(s: State<'_, Session>, revision_id: String, workdir: Option<String>) -> Result<agent::memory::MemorySnapshot> {
+    let owner = agent_owner(&*s.current().await).await?; let root=agent::root(); let work=agent::memory::project(&root,workdir.as_deref())?;
+    agent::memory::Memory::new(&root,&owner,work.as_deref(),"").rollback(&revision_id)
+}
+#[tauri::command]
+pub async fn agent_memory_bootstrap_probe(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapProbeOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryBootstrapProbeResult> {
+    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::probe(&agent::root(),&owner,options,&jobs,&channel)
+}
+#[tauri::command]
+pub async fn agent_memory_bootstrap_commit(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapCommitOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::commit(&agent::root(),&owner,options,&jobs,&channel)
+}
+#[tauri::command]
+pub async fn agent_memory_refresh(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, _jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryRefreshOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::refresh(&agent::root(),&owner,options,runs.has_active(),&channel)
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct CompactSessionResult {
     pub summary: String,

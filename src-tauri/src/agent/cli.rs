@@ -326,8 +326,13 @@ fn configure(
                     &opts.model,
                 ]);
             cmd.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+            if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, Some(work), &prep.api_key).snapshot() {
+                let block = super::instructions::format_memory_block(&snapshot, 6 * 1024);
+                if !block.is_empty() { cmd.args(["--append-system-prompt", &block]); }
+            }
             if !opts.effort.trim().is_empty() {
-                cmd.env("CLAUDE_CODE_EFFORT_LEVEL", opts.effort.trim());
+                let effort = match opts.effort.trim() { "minimal"=>"low", "low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"high", "max"|"ultra"=>"high", _=>"medium" };
+                cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
             }
             if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) {
                 cmd.args(["--resume", thread]);
@@ -464,6 +469,12 @@ pub(super) async fn drive(
     let mut input = prompt(session, opts);
     if resume_claude {
         input = opts.prompt.clone();
+    }
+    if session.thread_id.is_none() && tool != ToolId::Claude {
+        if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, Some(&work), &prep.api_key).snapshot() {
+            let block = super::instructions::format_memory_block(&snapshot, 2048);
+            if !block.is_empty() { input = format!("{block}\nUser request:\n{input}"); }
+        }
     }
     if !opts.images.is_empty() {
         let paths = super::save_images(&home.join("attachments"), &opts.images)?;

@@ -63,6 +63,7 @@ pub fn thread_request(thread: Option<&str>, model: &str, cwd: &Path, instruction
 pub fn turn_params(thread: &str, prompt: &str, images: &[PathBuf], model: &str, effort: &str) -> Value {
     let mut input = vec![json!({ "type": "text", "text": prompt, "text_elements": [] })];
     input.extend(images.iter().map(|p| json!({ "type": "localImage", "path": p })));
+    let effort = match effort { "minimal"=>"low", "max"|"ultra"=>"high", "low"|"medium"|"high"|"xhigh"=>effort, _=>"medium" };
     json!({ "threadId": thread, "input": input, "model": model, "effort": effort, "summary": "auto" })
 }
 
