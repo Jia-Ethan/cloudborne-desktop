@@ -6,7 +6,11 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.0.9 为当前公开 Latest 版本（2026-12-31；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+v2.0.10 为当前公开 Latest 版本（2026-12-31；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.263`+）。已完成：
+
+- 输入框排版与权限弹窗优化（v2.0.10）：
+  - **单行工具栏与发送键对齐**：统一欢迎页与会话态输入框宽度（`760px`），拆分左侧工具区（`.composer-tools`）与右侧操作区（`.composer-actions`），彻底修复「直接执行」换行与发送键错位，并在窄屏/双栏下通过容器查询渐进折叠标签。
+  - **精简智能体权限菜单**：解除权限弹窗限宽，将「每次询问 / 工作区允许 / 整机权限」中英文说明精简为直观单行短句，优化图标居中与选中态视觉层次。
 
 - Cloudborne Code 默认主入口、三层权限体系、原生智能引擎升级与 Skills/记忆工作流（v2.0.9）：
   - **默认直达工作台、记住上次模型与动态主视觉**：打开或登录客户端默认进入 Cloudborne Code 工作台；按站点与账号记住用户上次选用的模型（无记录或模型下线时仍回退默认模型）；精简空态快捷按钮与重复目录入口，升级轨道光环、极光呼吸与 3D 微倾动态主视觉。
@@ -283,6 +287,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.0.7`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.7)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.0.10`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.0.10)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
