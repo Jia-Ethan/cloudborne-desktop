@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CUSTOM_PROVIDER_PRESETS,
+  harnessSupportsLocalAccount,
   type AgentModels,
   type CredentialSelection,
   type CustomApiKeyProfile,
@@ -131,8 +132,7 @@ export function AgentModelPicker({
     [agent.harnesses, activeHarness, t],
   );
 
-  const supportsLocal =
-    activeHarness !== 'builtin' && activeHarnessInfo.supports_local_account !== false;
+  const supportsLocal = harnessSupportsLocalAccount(activeHarness, activeHarnessInfo);
   const localStatus = activeHarnessInfo.local_account ?? null;
   const activeKeyProfile =
     activeCred.kind === 'api_key' && activeCred.key_id

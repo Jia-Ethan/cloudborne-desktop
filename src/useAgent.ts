@@ -6,6 +6,7 @@ import {
   confirmsTurnPersistence,
   credentialCacheKey,
   DEFAULT_CREDENTIAL,
+  harnessSupportsLocalAccount,
   isScratchPath,
   isTurnAwaitingInput,
   normalizeCredentialSelection,
@@ -160,10 +161,10 @@ const FALLBACK_HARNESSES: HarnessInfo[] = [
   { id: 'claude', name: 'Claude Code', installed: false, supports_local_account: true },
   { id: 'codex', name: 'Codex', installed: false, supports_local_account: true },
   { id: 'antigravity', name: 'Antigravity', installed: false, supports_local_account: true },
-  { id: 'dsh', name: 'DSH', installed: false, supports_local_account: true },
+  { id: 'dsh', name: 'DSH', installed: false, supports_local_account: false },
   { id: 'grok', name: 'Grok Build', installed: false, supports_local_account: true },
   { id: 'kimi', name: 'Kimi Code', installed: false, supports_local_account: true },
-  { id: 'pi', name: 'Pi', installed: false, supports_local_account: true },
+  { id: 'pi', name: 'Pi', installed: false, supports_local_account: false },
   { id: 'qwen', name: 'Qwen Code', installed: false, supports_local_account: true },
   { id: 'zcode', name: 'ZCode', installed: false, supports_local_account: true },
   { id: 'opencode', name: 'OpenCode', installed: false, supports_local_account: true },
@@ -175,12 +176,11 @@ export function loadScopedCredentialForHarness(
   harness: string,
   validKeyIds?: ReadonlySet<string>,
 ): CredentialSelection {
-  if (harness === 'builtin') {
-    const rawBuiltin = readRawCredential(accountKey, station, harness);
-    return normalizeCredentialSelection(rawBuiltin, { supportsLocal: false, validKeyIds });
-  }
   const raw = readRawCredential(accountKey, station, harness);
-  return normalizeCredentialSelection(raw, { supportsLocal: true, validKeyIds });
+  return normalizeCredentialSelection(raw, {
+    supportsLocal: harnessSupportsLocalAccount(harness),
+    validKeyIds,
+  });
 }
 
 function readRawCredential(
@@ -226,7 +226,7 @@ export function credentialFromSession(
       kind: s.credential_kind as CredentialKind,
       key_id: s.credential_key_id ?? null,
     },
-    { supportsLocal: effectiveHarness !== 'builtin', validKeyIds },
+    { supportsLocal: harnessSupportsLocalAccount(effectiveHarness), validKeyIds },
   );
 }
 
@@ -501,7 +501,7 @@ function useModelCatalog(
           (target === harnessRef.current
             ? credentialRef.current
             : loadScopedCredentialForHarness(accountKeyRef.current, key, target, validKeyIdsRef.current)),
-        { supportsLocal: target !== 'builtin', validKeyIds: validKeyIdsRef.current },
+        { supportsLocal: harnessSupportsLocalAccount(target), validKeyIds: validKeyIdsRef.current },
       );
       const nextCredKey = credentialCacheKey(effectiveCred);
       if (target !== harnessRef.current || nextCredKey !== credentialCacheKey(credentialRef.current)) {
@@ -1018,7 +1018,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       const scope = accountKeyRef.current;
       const sKey = stationOf(scope);
       const normalized = normalizeCredentialSelection(cred, {
-        supportsLocal: targetHarness !== 'builtin',
+        supportsLocal: harnessSupportsLocalAccount(targetHarness),
         validKeyIds: validKeyIdsRef.current,
       });
       saveScopedCredentialForHarness(scope, sKey, targetHarness, normalized);
@@ -1832,7 +1832,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                 effectiveHarness,
                 validKeyIdsRef.current,
               )),
-        { supportsLocal: effectiveHarness !== 'builtin', validKeyIds: validKeyIdsRef.current },
+        { supportsLocal: harnessSupportsLocalAccount(effectiveHarness), validKeyIds: validKeyIdsRef.current },
       );
       const effectiveWorktree = !baseId && Boolean(effectiveWorkdir) && (overrides?.useWorktree ?? useWorktree);
       const effectivePermission = overrides?.permissionMode ?? permissionMode;

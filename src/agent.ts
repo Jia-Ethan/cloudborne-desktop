@@ -380,6 +380,14 @@ export interface CredentialSelection {
 
 export const DEFAULT_CREDENTIAL: CredentialSelection = { kind: 'cloudborne' };
 
+export function harnessSupportsLocalAccount(
+  harnessId: string,
+  info?: Pick<HarnessInfo, 'supports_local_account'> | null,
+): boolean {
+  if (harnessId === 'builtin' || harnessId === 'dsh' || harnessId === 'pi') return false;
+  return info?.supports_local_account !== false;
+}
+
 export function normalizeCredentialSelection(
   raw: Partial<CredentialSelection> | null | undefined,
   opts?: { supportsLocal?: boolean; validKeyIds?: ReadonlySet<string> },

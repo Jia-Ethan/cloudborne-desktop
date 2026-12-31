@@ -5,6 +5,7 @@ import {
   agentApi,
   credentialCacheKey,
   CUSTOM_PROVIDER_PRESETS,
+  harnessSupportsLocalAccount,
   normalizeCredentialSelection,
   type CustomApiKeyProfile,
 } from './agent';
@@ -51,6 +52,11 @@ describe('Mira-aligned 11-agent, 3-credential & BYOK model selector state', () =
     expect(credentialCacheKey({ kind: 'cloudborne' })).toBe('cloudborne');
     expect(credentialCacheKey({ kind: 'local' })).toBe('local');
     expect(credentialCacheKey({ kind: 'api_key', key_id: 'k1' })).toBe('api_key:k1');
+    expect(harnessSupportsLocalAccount('builtin')).toBe(false);
+    expect(harnessSupportsLocalAccount('dsh')).toBe(false);
+    expect(harnessSupportsLocalAccount('pi')).toBe(false);
+    expect(harnessSupportsLocalAccount('claude')).toBe(true);
+    expect(harnessSupportsLocalAccount('opencode')).toBe(true);
   });
 
   it('allows arbitrary model IDs in local and api_key modes while validating against catalog in cloudborne mode', () => {
