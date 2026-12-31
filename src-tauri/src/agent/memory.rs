@@ -2,11 +2,17 @@ use super::{protocol::scrub_with_key, store};
 use crate::{error::{Error, Result}, fsx, tools, workbench};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::Read, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::BTreeMap, fs, io::Read, path::{Path, PathBuf}, sync::{Mutex, MutexGuard}, time::{SystemTime, UNIX_EPOCH}};
 
 pub const LIMIT: usize = 16 * 1024;
 const HISTORY_LIMIT: usize = 10;
 const DAY: i64 = 86_400;
+
+static MEMORY_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_io() -> Result<MutexGuard<'static, ()>> {
+    MEMORY_IO_LOCK.lock().map_err(|_| Error::Other("Memory lock failed".into()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySettings {
@@ -98,26 +104,45 @@ impl<'a> Memory<'a> {
         Self { root, owner, work: work.filter(|p| !workbench::sensitive(p)), key }
     }
     fn owner_dir(&self) -> PathBuf { self.root.join("memory").join(hash(&self.owner.origin)).join(self.owner.account_id.to_string()) }
-    fn meta_path(&self) -> PathBuf { self.owner_dir().join("meta.json") }
+    fn checked_path(&self, path: PathBuf, expect_file: bool) -> Result<PathBuf> {
+        for part in path.ancestors().take_while(|p| *p != self.root) {
+            match part.symlink_metadata() {
+                Ok(meta) if workbench::linked(&meta) => return Err(Error::Other("Invalid memory path".into())),
+                Ok(meta) if part == path && expect_file && !meta.is_file() => return Err(Error::Other("Invalid memory path".into())),
+                Ok(meta) if part == path && !expect_file && !meta.is_dir() => return Err(Error::Other("Invalid memory path".into())),
+                Ok(meta) if part != path && !meta.is_dir() => return Err(Error::Other("Invalid memory path".into())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+    fn meta_path(&self) -> Result<PathBuf> { self.checked_path(self.owner_dir().join("meta.json"), true) }
+    fn history_dir(&self) -> Result<PathBuf> { self.checked_path(self.owner_dir().join("history"), false) }
+    fn revision_path(&self, revision_id: &str) -> Result<PathBuf> {
+        if !valid_revision(revision_id) { return Err(Error::Other("Invalid revision id".into())); }
+        self.checked_path(self.owner_dir().join("history").join(format!("{revision_id}.json")), true)
+    }
     fn load_meta(&self) -> Result<Meta> {
-        let path = self.meta_path();
+        let path = self.meta_path()?;
         match fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display()))),
-            Ok(_) | Err(_) if !path.exists() => Ok(Meta::default()),
+            Ok(_) => Ok(Meta::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Meta::default()),
             Err(e) => Err(Error::io(&path, e)),
-            _ => Ok(Meta::default()),
         }
     }
     fn save_meta(&self, meta: &Meta) -> Result<()> {
+        let path = self.meta_path()?;
         let mut bounded = meta.clone();
         if bounded.diary.len() > 50 {
             let drop_count = bounded.diary.len() - 50;
             bounded.diary.drain(..drop_count);
         }
-        fsx::write_atomic(&self.meta_path(), &serde_json::to_string_pretty(&bounded).map_err(|e| Error::Other(e.to_string()))?)
+        fsx::write_atomic(&path, &serde_json::to_string_pretty(&bounded).map_err(|e| Error::Other(e.to_string()))?)
     }
     pub(crate) fn load_for_job(&self) -> Result<Meta> { self.load_meta() }
-    fn project_hash(&self) -> Option<String> {
+    pub(crate) fn project_hash(&self) -> Option<String> {
         self.work.and_then(|p| workbench::project_root(p).ok()).map(|p| hash(&p.to_string_lossy()))
     }
     fn project_name(&self) -> Option<String> {
@@ -136,14 +161,7 @@ impl<'a> Memory<'a> {
             }
             _ => return Err(Error::Other("Use scope global or project".into())),
         };
-        for part in path.ancestors().take_while(|p| *p != self.root) {
-            match part.symlink_metadata() {
-                Ok(meta) if workbench::linked(&meta) || (part == path && !meta.is_file()) => return Err(Error::Other("Invalid memory path".into())),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)),
-                _ => {}
-            }
-        }
-        Ok(path)
+        self.checked_path(path, true)
     }
     fn read(&self, scope: &str) -> Result<String> {
         let path = self.path(scope)?;
@@ -193,9 +211,12 @@ impl<'a> Memory<'a> {
         })
     }
     fn prune_history(&self) {
-        let dir = self.owner_dir().join("history");
+        let Ok(dir) = self.history_dir() else { return };
         let mut entries = fs::read_dir(dir).ok().into_iter().flat_map(|rd| rd.flatten())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter(|entry| {
+                entry.path().extension().is_some_and(|ext| ext == "json")
+                    && entry.path().symlink_metadata().is_ok_and(|m| !workbench::linked(&m) && m.is_file())
+            })
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
         while entries.len() > HISTORY_LIMIT {
@@ -210,12 +231,13 @@ impl<'a> Memory<'a> {
             project: if self.work.is_some() { self.read("project")? } else { String::new() },
             project_hash: self.project_hash(), project_name: self.project_name(),
         };
-        let path = self.owner_dir().join("history").join(format!("{id}.json"));
+        let path = self.revision_path(&id)?;
         fsx::write_atomic(&path, &serde_json::to_string(&revision).map_err(|e| Error::Other(e.to_string()))?)?;
         self.prune_history();
         Ok(id)
     }
     pub fn save(&self, scope: &str, content: &str) -> Result<MemorySnapshot> {
+        let _io = lock_io()?;
         let clean = scrub_with_key(content, self.key);
         if content.len() > LIMIT || clean.len() > LIMIT { return Err(Error::Other("Memory exceeds 16 KiB".into())); }
         let old = self.read(scope)?;
@@ -230,6 +252,7 @@ impl<'a> Memory<'a> {
         self.snapshot()
     }
     pub fn apply_job_update(&self, global: Option<&str>, project: Option<&str>, kind: &str, summary: &str) -> Result<(MemorySnapshot, Option<String>, Vec<String>)> {
+        let _io = lock_io()?;
         let next_global = global.map(|v| scrub_with_key(v, self.key));
         let next_project = project.map(|v| scrub_with_key(v, self.key));
         for value in [next_global.as_deref(), next_project.as_deref()].into_iter().flatten() {
@@ -257,17 +280,16 @@ impl<'a> Memory<'a> {
         self.save_meta(&meta)?;
         Ok((self.snapshot()?, revision_id, scopes))
     }
-    pub fn set_settings(&self, settings: MemorySettings) -> Result<MemorySnapshot> { let mut meta = self.load_meta()?; meta.settings = settings; self.save_meta(&meta)?; self.snapshot() }
+    pub fn set_settings(&self, settings: MemorySettings) -> Result<MemorySnapshot> {
+        let _io = lock_io()?;
+        let mut meta = self.load_meta()?;
+        meta.settings = settings;
+        self.save_meta(&meta)?;
+        self.snapshot()
+    }
     pub fn rollback(&self, revision_id: &str) -> Result<MemorySnapshot> {
-        if !valid_revision(revision_id) { return Err(Error::Other("Invalid revision id".into())); }
-        let path = self.owner_dir().join("history").join(format!("{revision_id}.json"));
-        for part in path.ancestors().take_while(|p| *p != self.root) {
-            match part.symlink_metadata() {
-                Ok(meta) if workbench::linked(&meta) => return Err(Error::Other("Invalid memory path".into())),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)),
-                _ => {}
-            }
-        }
+        let _io = lock_io()?;
+        let path = self.revision_path(revision_id)?;
         let revision: Revision = serde_json::from_str(&fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?).map_err(|e| Error::Config(e.to_string()))?;
         let current_global = self.read("global")?;
         let current_project_hash = self.project_hash();
@@ -433,6 +455,18 @@ mod tests {
         fs::create_dir_all(&hist_dir).unwrap();
         symlink(home.join("outside.txt"), hist_dir.join(format!("{fake_id}.json"))).unwrap();
         assert!(mem.rollback(&fake_id).is_err());
+
+        // Symlinked owner_dir must be refused for meta.json and settings writes (H1).
+        let evil_owner = store::Owner { origin: "https://relay.example".into(), account_id: 99 };
+        let evil_mem = Memory::new(&root, &evil_owner, None, "");
+        let outside_dir = root.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(evil_mem.owner_dir().parent().unwrap()).unwrap();
+        symlink(&outside_dir, evil_mem.owner_dir()).unwrap();
+        assert!(evil_mem.set_settings(MemorySettings { dream_enabled: false }).is_err());
+        assert!(evil_mem.save("global", "escaped").is_err());
+        assert!(!outside_dir.join("meta.json").exists());
+        assert!(!outside_dir.join("global.md").exists());
     }
 
     #[test]

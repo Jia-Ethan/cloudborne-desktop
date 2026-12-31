@@ -4,15 +4,26 @@ use super::{
     store, Prepared, SendOptions,
 };
 use crate::error::{Error, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
+use tokio::sync::Notify;
+
+const MAX_ANSWER_KEYS: usize = 12;
+const MAX_ANSWER_KEY_BYTES: usize = 128;
+const MAX_ANSWER_VALUES_PER_KEY: usize = 8;
+const MAX_ANSWER_VALUE_BYTES: usize = 512;
+const MAX_ANSWER_TOTAL_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -73,14 +84,45 @@ pub struct MemoryJobResult {
 #[derive(Debug, Clone)]
 struct CachedProbe {
     created: Instant,
+    project_hash: Option<String>,
     profile: LocalProfile,
     draft_global: String,
     draft_project: Option<String>,
     result: MemoryBootstrapProbeResult,
 }
 
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelHandle {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct MemoryJobs {
-    locks: Mutex<HashSet<store::Owner>>,
+    active: Mutex<HashMap<store::Owner, CancelHandle>>,
     probes: Mutex<HashMap<(store::Owner, String), CachedProbe>>,
 }
 
@@ -89,7 +131,7 @@ pub type SharedMemoryJobs = Arc<MemoryJobs>;
 impl Default for MemoryJobs {
     fn default() -> Self {
         Self {
-            locks: Mutex::new(HashSet::new()),
+            active: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
         }
     }
@@ -97,14 +139,34 @@ impl Default for MemoryJobs {
 
 impl MemoryJobs {
     pub fn begin(&self, owner: &store::Owner) -> Result<JobGuard<'_>> {
-        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        if !locks.insert(owner.clone()) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains_key(owner) {
             return Err(Error::Other("A memory job is already running".into()));
         }
+        let handle = CancelHandle::default();
+        active.insert(owner.clone(), handle.clone());
         Ok(JobGuard {
             jobs: self,
             owner: owner.clone(),
+            cancel: handle,
         })
+    }
+
+    pub fn cancel_owner(&self, owner: &store::Owner) {
+        if let Some(handle) = self.active.lock().unwrap_or_else(|e| e.into_inner()).get(owner) {
+            handle.cancel();
+        }
+        self.probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(o, _), _| o != owner);
+    }
+
+    pub fn cancel_all(&self) {
+        for handle in self.active.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            handle.cancel();
+        }
+        self.probes.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn put_probe(&self, owner: &store::Owner, probe: CachedProbe) {
@@ -127,12 +189,22 @@ impl MemoryJobs {
 pub struct JobGuard<'a> {
     jobs: &'a MemoryJobs,
     owner: store::Owner,
+    cancel: CancelHandle,
+}
+
+impl JobGuard<'_> {
+    fn check_active(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Other("Memory job cancelled".into()));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
         self.jobs
-            .locks
+            .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.owner);
@@ -144,6 +216,68 @@ fn stage(ch: &Channel<MemoryJobEvent>, name: &'static str) {
         stage: name,
         detail: None,
     });
+}
+
+/// Aggressive secret/credential redactor applied before any local profile or
+/// session text is sent to a hidden memory LLM or written to memory files (H4).
+pub fn redact_sensitive_for_memory(text: &str, api_key: &str) -> String {
+    static PEM_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+            .unwrap()
+    });
+    static KNOWN_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|",
+            r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b|",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|",
+            r"\bglpat-[A-Za-z0-9_-]{16,}\b|",
+            r"\bnpm_[A-Za-z0-9]{20,}\b|",
+            r"\bpypi-[A-Za-z0-9_-]{20,}\b|",
+            r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|",
+            r"\bAIza[0-9A-Za-z_-]{35}\b|",
+            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+        ))
+        .unwrap()
+    });
+    static URL_CREDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:\s/@]+):([^@\s/]+)@").unwrap()
+    });
+    static ENV_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CLIENT_SECRET)\b\s*[:=]\s*)(\S+)").unwrap()
+    });
+
+    let scrubbed = super::protocol::scrub_with_key(text, api_key);
+    let scrubbed = PEM_BLOCK.replace_all(&scrubbed, "[redacted-private-key]");
+    let scrubbed = KNOWN_TOKENS.replace_all(&scrubbed, "[redacted-token]");
+    let scrubbed = URL_CREDS.replace_all(&scrubbed, "${1}[redacted]@");
+    let scrubbed = ENV_SECRET.replace_all(&scrubbed, "${1}[redacted]");
+    scrubbed.into_owned()
+}
+
+fn validate_answers(answers: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    if answers.len() > MAX_ANSWER_KEYS {
+        return Err(Error::Other("Too many bootstrap answers".into()));
+    }
+    let mut total_bytes = 0usize;
+    for (k, vals) in answers {
+        if k.len() > MAX_ANSWER_KEY_BYTES {
+            return Err(Error::Other("Bootstrap answer key too long".into()));
+        }
+        if vals.len() > MAX_ANSWER_VALUES_PER_KEY {
+            return Err(Error::Other("Too many selections for one question".into()));
+        }
+        total_bytes = total_bytes.saturating_add(k.len());
+        for v in vals {
+            if v.len() > MAX_ANSWER_VALUE_BYTES {
+                return Err(Error::Other("Bootstrap answer exceeds length limit".into()));
+            }
+            total_bytes = total_bytes.saturating_add(v.len());
+        }
+        if total_bytes > MAX_ANSWER_TOTAL_BYTES {
+            return Err(Error::Other("Bootstrap answers exceed size limit".into()));
+        }
+    }
+    Ok(())
 }
 
 pub fn extract_json(text: &str) -> Option<Value> {
@@ -217,7 +351,7 @@ fn fallback_questions(lang: &str) -> Vec<Value> {
 }
 
 fn scrub_text(text: &str, key: &str) -> String {
-    super::protocol::scrub_with_key(text, key)
+    redact_sensitive_for_memory(text, key)
         .chars()
         .take(48 * 1024)
         .collect()
@@ -240,22 +374,48 @@ fn send_options(model: &str, lang: &str) -> SendOptions {
     }
 }
 
+async fn verify_owner_still_active(prep: &Prepared, guard: &JobGuard<'_>) -> Result<()> {
+    guard.check_active()?;
+    if let Some(station) = &prep.gateway_session {
+        if station.active().await != Some(prep.owner.account_id) {
+            return Err(Error::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
 async fn hidden_llm(
     prep: &Prepared,
+    guard: &JobGuard<'_>,
     model: &str,
     lang: &str,
     system: String,
     prompt: String,
 ) -> Result<String> {
+    verify_owner_still_active(prep, guard).await?;
     let opts = send_options(model, lang);
     let history = vec![json!({ "role": "user", "content": prompt })];
     let channel = Channel::new(|_| Ok(()));
     let mut activity = Activity::new(&channel);
-    let result = Wire::for_vendor(&prep.vendor)
-        .stream_scoped(prep, &opts, &history, &system, ToolScope::None, &mut activity, |_, _| {})
-        .await;
+    let stream_fut = Wire::for_vendor(&prep.vendor).stream_scoped(
+        prep,
+        &opts,
+        &history,
+        &system,
+        ToolScope::None,
+        &mut activity,
+        |_, _| {},
+    );
+    let result = tokio::select! {
+        biased;
+        _ = guard.cancel.cancelled() => return Err(Error::Other("Memory job cancelled".into())),
+        res = stream_fut => res,
+    };
     match result {
-        Ok(reply) => Ok(super::protocol::scrub_with_key(&reply.text, &prep.api_key)),
+        Ok(reply) => {
+            verify_owner_still_active(prep, guard).await?;
+            Ok(redact_sensitive_for_memory(&reply.text, &prep.api_key))
+        }
         Err(error) => {
             if super::classify(&error.to_string()) == "auth" {
                 if let Some(station) = &prep.gateway_session {
@@ -272,7 +432,14 @@ async fn hidden_llm(
 fn synthesize_fallback_global(cached: &CachedProbe, opts: &MemoryBootstrapCommitOptions) -> String {
     let is_zh = opts.lang.starts_with("zh");
     let mut lines = Vec::new();
-    lines.push(if is_zh { "# 个人偏好与工作环境" } else { "# Personal Preferences & Environment" }.to_string());
+    lines.push(
+        if is_zh {
+            "# 个人偏好与工作环境"
+        } else {
+            "# Personal Preferences & Environment"
+        }
+        .to_string(),
+    );
     lines.push(format!("- OS / Arch: {} / {}", cached.profile.os, cached.profile.arch));
     if !cached.profile.shell.is_empty() {
         lines.push(format!("- Shell: {}", cached.profile.shell));
@@ -283,9 +450,21 @@ fn synthesize_fallback_global(cached: &CachedProbe, opts: &MemoryBootstrapCommit
     }
     if !opts.skipped && !opts.answers.is_empty() {
         lines.push(String::new());
-        lines.push(if is_zh { "## 协作偏好" } else { "## Collaboration Preferences" }.to_string());
+        lines.push(
+            if is_zh {
+                "## 协作偏好"
+            } else {
+                "## Collaboration Preferences"
+            }
+            .to_string(),
+        );
         for (k, vals) in &opts.answers {
-            let joined = vals.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let joined = vals
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             if !joined.is_empty() {
                 lines.push(format!("- {k}: {joined}"));
             }
@@ -303,11 +482,12 @@ pub async fn probe(
     jobs: &MemoryJobs,
     ch: &Channel<MemoryJobEvent>,
 ) -> Result<MemoryBootstrapProbeResult> {
-    let _guard = jobs.begin(owner)?;
+    let guard = jobs.begin(owner)?;
     stage(ch, "scanning_local");
     let root_owned = root.to_owned();
     let owner_owned = owner.clone();
     let work = memory::project(root, opts.workdir.as_deref())?;
+    let project_hash = Memory::new(root, owner, work.as_deref(), &prep.api_key).project_hash();
     let work_owned = work.clone();
     let home = crate::tools::home_dir();
     let profile = tokio::task::spawn_blocking(move || {
@@ -317,7 +497,10 @@ pub async fn probe(
     .map_err(|e| Error::Other(e.to_string()))?;
 
     stage(ch, "analyzing_profile");
-    let profile_json = serde_json::to_string(&profile).map_err(|e| Error::Other(e.to_string()))?;
+    let profile_json = redact_sensitive_for_memory(
+        &serde_json::to_string(&profile).map_err(|e| Error::Other(e.to_string()))?,
+        &prep.api_key,
+    );
     let lang = language(&opts.lang);
     let recommended = if opts.lang.starts_with("zh") {
         "（推荐）"
@@ -331,7 +514,7 @@ Produce {{\"profile_tags\": string[], \"impression\": string, \"draft_global\": 
 Keep impression warm and concise (1-2 sentences). Ask 2-4 short, plain-language questions ONLY for genuinely uncertain user preferences (reply tone/length, autonomy vs asking first, coding/testing conventions, primary focus). Put {recommended} at the end of the first option label of each question."
     );
     let prompt = format!("Safe local profile and project digest:\n{profile_json}\nReturn the JSON object now.");
-    let raw = hidden_llm(prep, model, &opts.lang, system, prompt).await?;
+    let raw = hidden_llm(prep, &guard, model, &opts.lang, system, prompt).await?;
     stage(ch, "drafting_questions");
 
     let parsed = extract_json(&raw);
@@ -355,9 +538,19 @@ Keep impression warm and concise (1-2 sentences). Ask 2-4 short, plain-language 
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             if opts.lang.starts_with("zh") {
-                format!("已探访你的 {} ({}) 环境，发现了 {} 项已安装工具。", profile.os, profile.arch, profile.tools.len())
+                format!(
+                    "已探访你的 {} ({}) 环境，发现了 {} 项已安装工具。",
+                    profile.os,
+                    profile.arch,
+                    profile.tools.len()
+                )
             } else {
-                format!("Explored your {} ({}) environment with {} tool entries.", profile.os, profile.arch, profile.tools.len())
+                format!(
+                    "Explored your {} ({}) environment with {} tool entries.",
+                    profile.os,
+                    profile.arch,
+                    profile.tools.len()
+                )
             }
         });
     let draft_global = parsed
@@ -394,10 +587,12 @@ Keep impression warm and concise (1-2 sentences). Ask 2-4 short, plain-language 
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned()),
     };
+    verify_owner_still_active(prep, &guard).await?;
     jobs.put_probe(
         owner,
         CachedProbe {
             created: Instant::now(),
+            project_hash,
             profile,
             draft_global,
             draft_project,
@@ -416,35 +611,48 @@ pub async fn commit(
     jobs: &MemoryJobs,
     ch: &Channel<MemoryJobEvent>,
 ) -> Result<MemoryJobResult> {
-    let _guard = jobs.begin(owner)?;
+    validate_answers(&opts.answers)?;
+    let guard = jobs.begin(owner)?;
+    let work = memory::project(root, opts.workdir.as_deref())?;
+    let mem = Memory::new(root, owner, work.as_deref(), &prep.api_key);
+    let current_project_hash = mem.project_hash();
     let cached = jobs
         .take_probe(owner, &opts.probe_id)
         .ok_or_else(|| Error::Other("Bootstrap probe expired".into()))?;
+    if cached.project_hash != current_project_hash {
+        return Err(Error::Other(
+            "Workspace changed since discovery started; please run discovery again".into(),
+        ));
+    }
     stage(ch, "writing_memory");
 
-    let work = memory::project(root, opts.workdir.as_deref())?;
-    let mem = Memory::new(root, owner, work.as_deref(), &prep.api_key);
     let lang = language(&opts.lang);
     let system = format!(
         "You are Cloudborne's hidden memory curator. Reply ONLY with strict JSON {{\"global\": string, \"project\": string|null, \"summary\": string}} in {lang}. \
 Produce clean, scannable Markdown under 16 KiB per scope containing durable personal preferences, workflow habits, and (if a project digest is present) repository conventions. Never include secrets, tokens, or transient details."
     );
+    let answers_json = redact_sensitive_for_memory(
+        &serde_json::to_string(&opts.answers).unwrap_or_default(),
+        &prep.api_key,
+    );
+    let profile_json = redact_sensitive_for_memory(
+        &serde_json::to_string(&cached.profile).unwrap_or_default(),
+        &prep.api_key,
+    );
     let prompt = format!(
-        "Initial profile: {}\nDraft global:\n{}\nDraft project:\n{}\nUser answers: {}\nSkipped questions: {}\nDistill the final memory now.",
-        serde_json::to_string(&cached.profile).unwrap_or_default(),
+        "Initial profile: {profile_json}\nDraft global:\n{}\nDraft project:\n{}\nUser answers: {answers_json}\nSkipped questions: {}\nDistill the final memory now.",
         cached.draft_global,
         cached.draft_project.as_deref().unwrap_or_default(),
-        serde_json::to_string(&opts.answers).unwrap_or_default(),
         opts.skipped,
     );
-    let raw = hidden_llm(prep, model, &opts.lang, system, prompt).await?;
+    let raw = hidden_llm(prep, &guard, model, &opts.lang, system, prompt).await?;
     let value = extract_json(&raw);
 
     let global = value
         .as_ref()
         .and_then(|v| v["global"].as_str())
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
+        .map(|s| redact_sensitive_for_memory(s, &prep.api_key))
         .or_else(|| (!cached.draft_global.trim().is_empty()).then(|| cached.draft_global.clone()))
         .unwrap_or_else(|| synthesize_fallback_global(&cached, &opts));
     let project = if work.is_some() {
@@ -452,7 +660,7 @@ Produce clean, scannable Markdown under 16 KiB per scope containing durable pers
             .as_ref()
             .and_then(|v| v["project"].as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
+            .map(|s| redact_sensitive_for_memory(s, &prep.api_key))
             .or(cached.draft_project)
     } else {
         None
@@ -468,6 +676,7 @@ Produce clean, scannable Markdown under 16 KiB per scope containing durable pers
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_summary);
 
+    verify_owner_still_active(prep, &guard).await?;
     let (snapshot, revision_id, changed_scopes) =
         mem.apply_job_update(Some(&global), project.as_deref(), "bootstrap", summary)?;
     Ok(MemoryJobResult {
@@ -479,7 +688,13 @@ Produce clean, scannable Markdown under 16 KiB per scope containing durable pers
     })
 }
 
-fn harvest(root: &Path, owner: &store::Owner, watermark: Option<i64>, work: Option<&Path>) -> String {
+fn harvest(
+    root: &Path,
+    owner: &store::Owner,
+    watermark: Option<i64>,
+    work: Option<&Path>,
+    api_key: &str,
+) -> String {
     let mut sessions = store::owner_sessions(root, owner)
         .into_iter()
         .filter(|s| !s.turns.is_empty() && watermark.is_none_or(|w| s.updated_at > w))
@@ -506,13 +721,16 @@ fn harvest(root: &Path, owner: &store::Owner, watermark: Option<i64>, work: Opti
         out.push_str(&format!(
             "\n--- Session (updated_at={}, project={}) ---\n",
             session.updated_at,
-            super::protocol::scrub(&project_label)
+            redact_sensitive_for_memory(&project_label, api_key)
         ));
         for turn in session.turns.iter().rev().take(6).rev() {
             if out.len() >= 40 * 1024 {
                 break;
             }
-            let prompt: String = super::protocol::scrub(&turn.prompt).chars().take(600).collect();
+            let prompt: String = redact_sensitive_for_memory(&turn.prompt, api_key)
+                .chars()
+                .take(600)
+                .collect();
             if !prompt.trim().is_empty() {
                 out.push_str("User: ");
                 out.push_str(&prompt);
@@ -522,7 +740,10 @@ fn harvest(root: &Path, owner: &store::Owner, watermark: Option<i64>, work: Opti
                 match item["type"].as_str() {
                     Some("steer_message") => {
                         if let Some(text) = item["text"].as_str() {
-                            let clean: String = super::protocol::scrub(text).chars().take(400).collect();
+                            let clean: String = redact_sensitive_for_memory(text, api_key)
+                                .chars()
+                                .take(400)
+                                .collect();
                             out.push_str("User steer/correction: ");
                             out.push_str(&clean);
                             out.push('\n');
@@ -533,19 +754,23 @@ fn harvest(root: &Path, owner: &store::Owner, watermark: Option<i64>, work: Opti
                             let paths = changes
                                 .iter()
                                 .filter_map(|c| c["path"].as_str())
+                                .filter(|p| !crate::workbench::sensitive(Path::new(p)))
                                 .take(5)
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             if !paths.is_empty() {
                                 out.push_str("Changed files: ");
-                                out.push_str(&super::protocol::scrub(&paths));
+                                out.push_str(&redact_sensitive_for_memory(&paths, api_key));
                                 out.push('\n');
                             }
                         }
                     }
                     Some("agent_message") => {
                         if let Some(text) = item["text"].as_str() {
-                            let clean: String = super::protocol::scrub(text).chars().take(240).collect();
+                            let clean: String = redact_sensitive_for_memory(text, api_key)
+                                .chars()
+                                .take(240)
+                                .collect();
                             if !clean.trim().is_empty() {
                                 out.push_str("Assistant note: ");
                                 out.push_str(&clean);
@@ -560,7 +785,10 @@ fn harvest(root: &Path, owner: &store::Owner, watermark: Option<i64>, work: Opti
     }
     if let Some(work) = work {
         out.push_str("\nCurrent project digest:\n");
-        out.push_str(&super::instructions::repo_digest(work).text);
+        out.push_str(&redact_sensitive_for_memory(
+            &super::instructions::repo_digest(work).text,
+            api_key,
+        ));
     }
     out.chars().take(48 * 1024).collect()
 }
@@ -575,7 +803,7 @@ pub async fn refresh(
     runs_active: bool,
     ch: &Channel<MemoryJobEvent>,
 ) -> Result<MemoryJobResult> {
-    let _guard = jobs.begin(owner)?;
+    let guard = jobs.begin(owner)?;
     let requested_scope = opts.scope.clone();
     let work = memory::project(root, opts.workdir.as_deref())?;
     let mem = Memory::new(root, owner, work.as_deref(), &prep.api_key);
@@ -600,9 +828,16 @@ pub async fn refresh(
     let root_owned = root.to_owned();
     let owner_owned = owner.clone();
     let work_owned = work.clone();
+    let api_key_owned = prep.api_key.clone();
     let watermark = meta.watermark;
     let sessions = tokio::task::spawn_blocking(move || {
-        harvest(&root_owned, &owner_owned, watermark, work_owned.as_deref())
+        harvest(
+            &root_owned,
+            &owner_owned,
+            watermark,
+            work_owned.as_deref(),
+            &api_key_owned,
+        )
     })
     .await
     .map_err(|e| Error::Other(e.to_string()))?;
@@ -617,16 +852,25 @@ Follow four mandatory phases: (1) review existing global & project memory; (2) e
     );
     let prompt = format!(
         "Requested scope: {requested_scope}\nCurrent global memory:\n{}\n\nCurrent project memory:\n{}\n\nRecent session signals:\n{}",
-        before.global, before.project, sessions
+        redact_sensitive_for_memory(&before.global, &prep.api_key),
+        redact_sensitive_for_memory(&before.project, &prep.api_key),
+        sessions
     );
-    let raw = hidden_llm(prep, model, &opts.lang, system, prompt).await?;
-    let value = extract_json(&raw);
+    let raw = hidden_llm(prep, &guard, model, &opts.lang, system, prompt).await?;
+    let value = extract_json(&raw).ok_or_else(|| {
+        Error::Other(
+            if opts.lang.starts_with("zh") {
+                "记忆整理返回格式异常，本次未改动记忆，可稍后重试"
+            } else {
+                "Could not parse memory consolidation response; memory left unchanged"
+            }
+            .into(),
+        )
+    })?;
     stage(ch, "pruning");
 
-    let no_changes = value
-        .as_ref()
-        .and_then(|v| v["no_changes"].as_bool())
-        .unwrap_or(value.is_none());
+    verify_owner_still_active(prep, &guard).await?;
+    let no_changes = value["no_changes"].as_bool().unwrap_or(false);
     let no_change_summary = if opts.lang.starts_with("zh") {
         "记忆已是最新状态，无需调整"
     } else {
@@ -643,8 +887,8 @@ Follow four mandatory phases: (1) review existing global & project memory; (2) e
         });
     }
 
-    let raw_global = value.as_ref().and_then(|v| v["global"].as_str());
-    let raw_project = value.as_ref().and_then(|v| v["project"].as_str());
+    let raw_global = value["global"].as_str().map(|s| redact_sensitive_for_memory(s, &prep.api_key));
+    let raw_project = value["project"].as_str().map(|s| redact_sensitive_for_memory(s, &prep.api_key));
     let next_global = if requested_scope == "project" {
         None
     } else {
@@ -660,13 +904,12 @@ Follow four mandatory phases: (1) review existing global & project memory; (2) e
     } else {
         "Memory consolidated"
     };
-    let summary = value
-        .as_ref()
-        .and_then(|v| v["summary"].as_str())
+    let summary = value["summary"]
+        .as_str()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_summary);
     let (snapshot, revision_id, changed_scopes) =
-        mem.apply_job_update(next_global, next_project, &opts.kind, summary)?;
+        mem.apply_job_update(next_global.as_deref(), next_project.as_deref(), &opts.kind, summary)?;
     Ok(MemoryJobResult {
         snapshot,
         no_changes: changed_scopes.is_empty(),
@@ -704,13 +947,46 @@ mod tests {
     }
 
     #[test]
-    fn extracts_fenced_json() {
+    fn extracts_fenced_json_and_redacts_secrets_for_memory() {
         assert_eq!(extract_json("```json\n{\"x\":1}\n```\n").unwrap()["x"], 1);
         assert_eq!(extract_json("prefix {\"y\":true} tail").unwrap()["y"], true);
+
+        let aws = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+        let gh = format!("{}_{}", "ghp", "a".repeat(36));
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiJ0ZXN0dXNlciJ9",
+            "signaturepayload12345"
+        );
+        let raw = format!(
+            "AWS_ACCESS_KEY_ID={aws} \
+DATABASE_URL=postgres://admin:supersecret@db.internal:5432/prod \
+token={gh} \
+jwt={jwt} \
+-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----"
+        );
+        let clean = redact_sensitive_for_memory(&raw, "cb_dt_test_secret");
+        for leak in [aws.as_str(), "supersecret", &gh[..14], "signaturepayload12345", "MIIEvQIBADAN"] {
+            assert!(!clean.contains(leak), "leaked {leak} in {clean}");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_bootstrap_answers() {
+        let mut oversized = BTreeMap::new();
+        oversized.insert("k".into(), vec!["x".repeat(MAX_ANSWER_VALUE_BYTES + 1)]);
+        assert!(validate_answers(&oversized).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_ANSWER_KEYS {
+            too_many.insert(format!("q{i}"), vec!["ok".into()]);
+        }
+        assert!(validate_answers(&too_many).is_err());
     }
 
     #[tokio::test]
-    async fn bootstrap_probe_and_commit_distill_answers_and_isolate_owners() {
+    async fn bootstrap_probe_and_commit_distill_answers_isolate_owners_and_bind_project() {
         let probe_json = json!({
             "profile_tags": ["macOS · arm64", "Rust & TS"],
             "impression": "你习惯使用 Rust 与 TypeScript 构建桌面端工具。",
@@ -734,24 +1010,62 @@ mod tests {
         })
         .to_string();
 
-        let (origin, seen) = serve(vec![chat_sse(&probe_json), chat_sse(&commit_json)]).await;
+        let (origin, seen) = serve(vec![chat_sse(&probe_json), chat_sse(&probe_json), chat_sse(&commit_json)]).await;
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::workbench::directory(&tmp.path().to_string_lossy()).unwrap();
-        let project = root.join("repo");
-        std::fs::create_dir(&project).unwrap();
+        let project_a = root.join("repo-a");
+        let project_b = root.join("repo-b");
+        std::fs::create_dir(&project_a).unwrap();
+        std::fs::create_dir(&project_b).unwrap();
         let owner = store::Owner { origin: origin.clone(), account_id: 11 };
         let stranger = store::Owner { origin: origin.clone(), account_id: 12 };
         let prep = prep_for(owner.clone());
         let jobs = MemoryJobs::default();
         let ch = Channel::new(|_| Ok(()));
 
+        // Probe on project A, attempt commit on project B -> MUST fail (H3).
+        let probe_a = probe(
+            &root,
+            &owner,
+            &prep,
+            "deepseek-v4.1-flash",
+            MemoryBootstrapProbeOptions {
+                workdir: Some(project_a.to_string_lossy().into_owned()),
+                model: Some("deepseek-v4.1-flash".into()),
+                lang: "zh-CN".into(),
+            },
+            &jobs,
+            &ch,
+        )
+        .await
+        .unwrap();
+        let wrong_project = commit(
+            &root,
+            &owner,
+            &prep,
+            "deepseek-v4.1-flash",
+            MemoryBootstrapCommitOptions {
+                probe_id: probe_a.probe_id,
+                answers: BTreeMap::new(),
+                skipped: true,
+                workdir: Some(project_b.to_string_lossy().into_owned()),
+                model: None,
+                lang: "zh-CN".into(),
+            },
+            &jobs,
+            &ch,
+        )
+        .await;
+        assert!(wrong_project.is_err());
+
+        // Probe again on project A, verify stranger cannot redeem, then commit on project A.
         let probed = probe(
             &root,
             &owner,
             &prep,
             "deepseek-v4.1-flash",
             MemoryBootstrapProbeOptions {
-                workdir: Some(project.to_string_lossy().into_owned()),
+                workdir: Some(project_a.to_string_lossy().into_owned()),
                 model: Some("deepseek-v4.1-flash".into()),
                 lang: "zh-CN".into(),
             },
@@ -764,7 +1078,6 @@ mod tests {
         assert_eq!(probed.questions.len(), 1);
         assert!(probed.has_project);
 
-        // Another owner cannot redeem this probe id.
         let stolen = commit(
             &root,
             &stranger,
@@ -774,7 +1087,7 @@ mod tests {
                 probe_id: probed.probe_id.clone(),
                 answers: BTreeMap::new(),
                 skipped: false,
-                workdir: Some(project.to_string_lossy().into_owned()),
+                workdir: Some(project_a.to_string_lossy().into_owned()),
                 model: None,
                 lang: "zh-CN".into(),
             },
@@ -795,7 +1108,7 @@ mod tests {
                 probe_id: probed.probe_id,
                 answers,
                 skipped: false,
-                workdir: Some(project.to_string_lossy().into_owned()),
+                workdir: Some(project_a.to_string_lossy().into_owned()),
                 model: None,
                 lang: "zh-CN".into(),
             },
@@ -813,12 +1126,12 @@ mod tests {
         assert_eq!(committed.snapshot.diary[0].kind, "bootstrap");
 
         let reqs = seen.await.unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(reqs[1].contains("简洁结论"));
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[2].contains("简洁结论"));
     }
 
     #[tokio::test]
-    async fn refresh_respects_dream_gates_scope_filter_and_malformed_json() {
+    async fn refresh_respects_dream_gates_scope_filter_redaction_and_malformed_json_preserves_watermark() {
         let manual_json = json!({
             "global": "# Global\n- Prefer Vitest",
             "project": "# Project\n- Should NOT be written when scope=global",
@@ -837,13 +1150,28 @@ mod tests {
         let jobs = MemoryJobs::default();
         let ch = Channel::new(|_| Ok(()));
 
-        // Seed 2 sessions so dream_due becomes true.
+        // Seed 2 sessions including an AWS key and DB credential (must be scrubbed before relay!).
         let mk = |p: &str| store::Turn {
             prompt: p.into(), images: vec![], attachments: vec![], model: None,
             workspace_changed: Some(false), items: vec![], status: "done".into(), failure: None, usage: None,
         };
-        store::begin_turn(&root, &uuid::Uuid::new_v4().to_string(), "t1".into(), &owner, mk("always use vitest")).unwrap();
-        store::begin_turn(&root, &uuid::Uuid::new_v4().to_string(), "t2".into(), &owner, mk("keep css clean")).unwrap();
+        let aws_sample = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+        store::begin_turn(
+            &root,
+            &uuid::Uuid::new_v4().to_string(),
+            "t1".into(),
+            &owner,
+            mk(&format!("always use vitest; AWS_ACCESS_KEY_ID={aws_sample}")),
+        )
+        .unwrap();
+        store::begin_turn(
+            &root,
+            &uuid::Uuid::new_v4().to_string(),
+            "t2".into(),
+            &owner,
+            mk("keep css clean; postgres://user:mysecretpass@host/db"),
+        )
+        .unwrap();
 
         // Dream while busy skips without touching the relay.
         let skipped = refresh(
@@ -889,7 +1217,14 @@ mod tests {
         assert!(manual.snapshot.global.contains("Prefer Vitest"));
         assert!(manual.snapshot.project.is_empty());
 
-        // Malformed LLM JSON falls back cleanly to no_changes=true without corrupting memory.
+        // Add another session after watermark, then feed malformed JSON: must return Err AND keep pending_sessions=1 (M1).
+        let later_id = uuid::Uuid::new_v4().to_string();
+        let mut later = store::begin_turn(&root, &later_id, "t3".into(), &owner, mk("prefer terse diffs")).unwrap();
+        later.updated_at += 10;
+        store::save_if_present(&root, &later).unwrap();
+        let before_malformed = Memory::new(&root, &owner, Some(&project), "").snapshot().unwrap();
+        assert_eq!(before_malformed.pending_sessions, 1);
+
         let malformed = refresh(
             &root,
             &owner,
@@ -906,13 +1241,16 @@ mod tests {
             false,
             &ch,
         )
-        .await
-        .unwrap();
-        assert!(malformed.no_changes);
-        assert!(malformed.snapshot.global.contains("Prefer Vitest"));
+        .await;
+        assert!(malformed.is_err());
+        let after_malformed = Memory::new(&root, &owner, Some(&project), "").snapshot().unwrap();
+        assert_eq!(after_malformed.pending_sessions, 1);
+        assert!(after_malformed.global.contains("Prefer Vitest"));
 
         let reqs = seen.await.unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(reqs[0].contains("always use vitest"));
+        assert!(!reqs[0].contains(&aws_sample));
+        assert!(!reqs[0].contains("mysecretpass"));
     }
 }

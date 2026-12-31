@@ -188,6 +188,7 @@ export function MemoryModal({
 
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const aliveRef = useRef(false);
+  const opEpochRef = useRef(0);
   const dreamSyncRef = useRef(dream?.syncSnapshot);
   dreamSyncRef.current = dream?.syncSnapshot;
 
@@ -205,17 +206,17 @@ export function MemoryModal({
   );
 
   useEffect(() => {
+    opEpochRef.current += 1;
     aliveRef.current = open;
+    setFlow({ kind: 'idle' });
+    setBanner(null);
+    setError('');
     if (!open) {
-      setFlow({ kind: 'idle' });
-      setBanner(null);
-      setError('');
       setManualWriteMode(false);
       return;
     }
     let cancelled = false;
     setLoading(true);
-    setError('');
     agentApi
       .memoryGet(workdir)
       .then((snap) => {
@@ -242,6 +243,7 @@ export function MemoryModal({
 
   const commitBootstrap = useCallback(
     async (probeId: string, skipped: boolean, qList: Question[]) => {
+      const epoch = opEpochRef.current;
       setError('');
       setFlow({ kind: 'committing', stage: 'writing_memory' });
       const answers: Record<string, string[]> = {};
@@ -266,13 +268,13 @@ export function MemoryModal({
             lang,
           },
           (ev) => {
-            if (!aliveRef.current) return;
+            if (!aliveRef.current || epoch !== opEpochRef.current) return;
             if (ev.type === 'stage') {
               setFlow({ kind: 'committing', stage: ev.stage });
             }
           },
         );
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || epoch !== opEpochRef.current) return;
         applySnapshot(res.snapshot);
         setManualWriteMode(false);
         setFlow({ kind: 'idle' });
@@ -282,7 +284,7 @@ export function MemoryModal({
         }
         onToast(t('memory.bootstrapDoneToast'));
       } catch (e) {
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || epoch !== opEpochRef.current) return;
         setFlow({ kind: 'idle' });
         setError(errorText(e, t('common.genericError')));
       }
@@ -292,6 +294,7 @@ export function MemoryModal({
 
   const startBootstrap = useCallback(async () => {
     if (flowBusy || saving) return;
+    const epoch = opEpochRef.current;
     setError('');
     setBanner(null);
     setSelections({});
@@ -301,13 +304,13 @@ export function MemoryModal({
       const probe = await agentApi.memoryBootstrapProbe(
         { workdir, model: model || null, lang },
         (ev) => {
-          if (!aliveRef.current) return;
+          if (!aliveRef.current || epoch !== opEpochRef.current) return;
           if (ev.type === 'stage') {
             setFlow({ kind: 'probing', stage: ev.stage });
           }
         },
       );
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || epoch !== opEpochRef.current) return;
       if (!probe.questions || probe.questions.length === 0) {
         await commitBootstrap(probe.probe_id, true, []);
         return;
@@ -321,7 +324,7 @@ export function MemoryModal({
       setSelections(defaults);
       setFlow({ kind: 'questions', probe });
     } catch (e) {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || epoch !== opEpochRef.current) return;
       setFlow({ kind: 'idle' });
       setError(errorText(e, t('common.genericError')));
     }
@@ -330,6 +333,7 @@ export function MemoryModal({
   const startManualUpdate = useCallback(
     async (scope: 'all' | 'global' | 'project' = 'all') => {
       if (flowBusy || saving) return;
+      const epoch = opEpochRef.current;
       setError('');
       setBanner(null);
       setFlow({ kind: 'updating', stage: 'scanning_sessions' });
@@ -343,13 +347,13 @@ export function MemoryModal({
             lang,
           },
           (ev) => {
-            if (!aliveRef.current) return;
+            if (!aliveRef.current || epoch !== opEpochRef.current) return;
             if (ev.type === 'stage') {
               setFlow({ kind: 'updating', stage: ev.stage });
             }
           },
         );
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || epoch !== opEpochRef.current) return;
         applySnapshot(res.snapshot);
         setFlow({ kind: 'idle' });
         if (res.no_changes) {
@@ -364,7 +368,7 @@ export function MemoryModal({
           onToast(t('memory.updateDoneToast'));
         }
       } catch (e) {
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || epoch !== opEpochRef.current) return;
         setFlow({ kind: 'idle' });
         setError(errorText(e, t('common.genericError')));
       }

@@ -332,7 +332,7 @@ fn configure(
                 if !block.is_empty() { cmd.args(["--append-system-prompt", &block]); }
             }
             if !opts.effort.trim().is_empty() {
-                let effort = match opts.effort.trim() { "minimal"=>"low", "low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"xhigh", "max"|"ultra"=>"max", _=>"medium" };
+                let effort = match opts.effort.trim() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"|"max"|"ultra"=>"max", _=>"medium" };
                 cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
             }
             if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) {

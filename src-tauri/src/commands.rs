@@ -43,10 +43,13 @@ pub async fn station_get(s: State<'_, Session>) -> Result<crate::station::Statio
 
 #[tauri::command]
 pub async fn station_switch(
-    s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>,
+    s: State<'_, Session>,
+    auth: State<'_, SharedDesktopAuth>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
     station: String,
 ) -> Result<StationSwitchResult> {
     agent::catalog::invalidate();
+    jobs.cancel_all();
     let result = s.switch_station(&station, &auth).await;
     if result.is_ok() { agent::catalog::invalidate(); }
     result
@@ -476,10 +479,18 @@ pub fn passkey_login_cancel(auth: State<'_, SharedDesktopAuth>) -> Result<()> {
 /// account that took over, or null when none is signed in (the UI shows the
 /// login page).
 #[tauri::command]
-pub async fn logout(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>) -> Result<Option<User>> {
+pub async fn logout(
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+) -> Result<Option<User>> {
     agent::catalog::invalidate();
     let s = &*s.current().await;
-    s.logout(|id| runs.clear_owner(&owner_for(s, id))).await?;
+    s.logout(|id| {
+        let owner = owner_for(s, id);
+        runs.clear_owner(&owner);
+        jobs.cancel_owner(&owner);
+    }).await?;
     let result = current_user(s).await;
     if result.is_ok() { agent::catalog::invalidate(); }
     result
@@ -513,8 +524,14 @@ pub async fn accounts_list(s: State<'_, Session>) -> Result<Vec<AccountInfo>> {
 /// code next (`{ kind: "two_factor" }`). Otherwise `{ kind: "signed_out",
 /// email }`: it needs its password typed again.
 #[tauri::command]
-pub async fn account_switch(s: State<'_, Session>, auth: State<'_, SharedDesktopAuth>, user_id: i64) -> Result<SwitchOutcome> {
+pub async fn account_switch(
+    s: State<'_, Session>,
+    auth: State<'_, SharedDesktopAuth>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    user_id: i64,
+) -> Result<SwitchOutcome> {
     agent::catalog::invalidate();
+    jobs.cancel_all();
     let s = &*s.current().await;
     auth.cancel();
     let out = s.switch(user_id).await?;
@@ -547,11 +564,18 @@ pub async fn account_add_begin(s: State<'_, Session>, auth: State<'_, SharedDesk
 /// password. Returns the active account afterwards, null when none is signed in.
 #[tauri::command]
 pub async fn account_remove(
-    s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, user_id: i64,
+    s: State<'_, Session>,
+    runs: State<'_, agent::SharedRuns>,
+    jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>,
+    user_id: i64,
 ) -> Result<Option<User>> {
     agent::catalog::invalidate();
     let s = &*s.current().await;
-    s.remove(user_id, |id| runs.clear_owner(&owner_for(s, id))).await?;
+    s.remove(user_id, |id| {
+        let owner = owner_for(s, id);
+        runs.clear_owner(&owner);
+        jobs.cancel_owner(&owner);
+    }).await?;
     current_user(s).await
 }
 
