@@ -99,6 +99,14 @@ pub struct SendOptions {
 
 type RunKey = (store::Owner, String);
 
+pub(crate) fn codex_effort(model: &str, effort: &str) -> &'static str {
+    match effort {
+        "minimal" | "low" => "low", "medium" => "medium", "high" => "high", "xhigh" => "xhigh",
+        "max" | "ultra" if model.to_ascii_lowercase().contains("gpt-6") || model.to_ascii_lowercase().contains("astra") => "max",
+        "max" | "ultra" => "xhigh", _ => "medium",
+    }
+}
+
 struct RunningTurn {
     // Deletion waits for the worker to release the checkout, including a
     // worktree that was still being created when the session disappeared.
@@ -851,7 +859,7 @@ async fn drive_exec(
         .arg("--model")
         .arg(&opts.model)
         .arg("-c")
-        .arg(format!("model_reasoning_effort={:?}", match opts.effort.as_str() { "minimal"|"low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"xhigh", "max"|"ultra"=>"high", _=>"medium" }))
+        .arg(format!("model_reasoning_effort={:?}", codex_effort(&opts.model, &opts.effort)))
         // Codex's catalog asks for no thinking summary unless told to.
         .arg("-c")
         .arg("model_reasoning_summary=\"auto\"")

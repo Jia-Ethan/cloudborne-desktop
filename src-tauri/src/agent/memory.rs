@@ -1,46 +1,83 @@
-#![allow(dead_code)]
 use super::{protocol::scrub_with_key, store};
 use crate::{error::{Error, Result}, fsx, tools, workbench};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::BTreeMap, fs, io::Read, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 pub const LIMIT: usize = 16 * 1024;
 const HISTORY_LIMIT: usize = 10;
 const DAY: i64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemorySettings { #[serde(default = "default_true")] pub dream_enabled: bool }
+pub struct MemorySettings {
+    #[serde(default = "default_true")]
+    pub dream_enabled: bool,
+}
 fn default_true() -> bool { true }
 impl Default for MemorySettings { fn default() -> Self { Self { dream_enabled: true } } }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryDiaryEntry {
-    pub id: String, pub kind: String, pub timestamp: i64, pub scopes: Vec<String>, pub summary: String,
-    #[serde(default)] pub project_name: Option<String>, #[serde(default)] pub revision_id: Option<String>,
+    pub id: String,
+    pub kind: String,
+    pub timestamp: i64,
+    pub scopes: Vec<String>,
+    pub summary: String,
+    #[serde(default)] pub project_name: Option<String>,
+    #[serde(default)] pub revision_id: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct Meta {
-    #[serde(default)] pub(crate) settings: MemorySettings, #[serde(default)] pub(crate) last_bootstrap_at: Option<i64>,
-    #[serde(default)] pub(crate) last_updated_at: Option<i64>, #[serde(default)] pub(crate) last_dream_at: Option<i64>,
-    #[serde(default)] pub(crate) watermark: Option<i64>, #[serde(default)] pub(crate) diary: Vec<MemoryDiaryEntry>,
+    #[serde(default)] pub(crate) settings: MemorySettings,
+    #[serde(default)] pub(crate) last_bootstrap_at: Option<i64>,
+    #[serde(default)] pub(crate) last_updated_at: Option<i64>,
+    #[serde(default)] pub(crate) last_dream_at: Option<i64>,
+    #[serde(default)] pub(crate) watermark: Option<i64>,
+    #[serde(default)] pub(crate) diary: Vec<MemoryDiaryEntry>,
 }
-impl Default for Meta { fn default() -> Self { Self { settings: Default::default(), last_bootstrap_at: None, last_updated_at: None, last_dream_at: None, watermark: None, diary: vec![] } } }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Revision { revision_id: String, timestamp: i64, global: String, project: String, project_name: Option<String> }
+struct Revision {
+    revision_id: String,
+    timestamp: i64,
+    global: String,
+    project: String,
+    project_hash: Option<String>,
+    project_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MemorySnapshot {
-    pub global: String, pub project: String, pub project_name: Option<String>, pub has_project: bool,
-    pub settings: MemorySettings, pub last_bootstrap_at: Option<i64>, pub last_updated_at: Option<i64>,
-    pub last_dream_at: Option<i64>, pub pending_sessions: usize, pub dream_due: bool, pub diary: Vec<MemoryDiaryEntry>,
+    pub global: String,
+    pub project: String,
+    pub project_name: Option<String>,
+    pub has_project: bool,
+    pub settings: MemorySettings,
+    pub last_bootstrap_at: Option<i64>,
+    pub last_updated_at: Option<i64>,
+    pub last_dream_at: Option<i64>,
+    pub pending_sessions: usize,
+    pub dream_due: bool,
+    pub diary: Vec<MemoryDiaryEntry>,
 }
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct LocalProfile {
-    pub os: String, pub arch: String, pub shell: String, pub tools: Vec<String>, pub git: BTreeMap<String,String>,
-    pub claude_snippet: String, pub codex_snippet: String, pub skills: Vec<String>, pub recent_projects: Vec<String>, pub project_digest: String,
+    pub os: String,
+    pub arch: String,
+    pub shell: String,
+    pub tools: Vec<String>,
+    pub git: BTreeMap<String, String>,
+    pub claude_snippet: String,
+    pub codex_snippet: String,
+    pub skills: Vec<String>,
+    pub recent_projects: Vec<String>,
+    pub project_digest: String,
 }
+
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
-fn hash(s: &str) -> String { format!("{:x}", Sha256::digest(s.as_bytes())) }
+fn hash(value: &str) -> String { format!("{:x}", Sha256::digest(value.as_bytes())) }
 fn valid_revision(id: &str) -> bool { uuid::Uuid::parse_str(id).is_ok() && !id.contains("..") && !id.contains('/') && !id.contains('\\') }
 
 pub fn project(root: &Path, work: Option<&str>) -> Result<Option<PathBuf>> {
@@ -49,34 +86,233 @@ pub fn project(root: &Path, work: Option<&str>) -> Result<Option<PathBuf>> {
     if dir.as_deref().is_some_and(workbench::sensitive) { return Err(Error::Other("Restricted project".into())); }
     Ok(dir)
 }
-pub struct Memory<'a> { root: &'a Path, owner: &'a store::Owner, work: Option<&'a Path>, key: &'a str }
-impl<'a> Memory<'a> {
-    pub fn new(root:&'a Path,owner:&'a store::Owner,work:Option<&'a Path>,key:&'a str)->Self{Self{root,owner,work:work.filter(|p|!workbench::sensitive(p)),key}}
-    fn owner_dir(&self)->PathBuf{self.root.join("memory").join(hash(&self.owner.origin)).join(self.owner.account_id.to_string())}
-    fn meta_path(&self)->PathBuf{self.owner_dir().join("meta.json")}
-    fn load_meta(&self)->Result<Meta>{let p=self.meta_path();match fs::read_to_string(&p){Ok(s) if !s.trim().is_empty()=>serde_json::from_str(&s).map_err(|e|Error::Config(format!("{}: {e}",p.display()))),Ok(_) => Ok(Meta::default()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Meta::default()),Err(e)=>Err(Error::io(&p,e))}}
-    fn save_meta(&self,m:&Meta)->Result<()>{fsx::write_atomic(&self.meta_path(),&serde_json::to_string_pretty(m).map_err(|e|Error::Other(e.to_string()))?)}
-    pub(crate) fn load_for_job(&self)->Result<Meta>{self.load_meta()}
-    pub(crate) fn save_meta_for_job(&self,m:&Meta)->Result<()> { self.save_meta(m) }
-    pub(crate) fn record_job(&self, kind: &str, scopes: Vec<String>, summary: &str, bootstrap: bool, dream: bool) -> Result<()> {
-        let mut m = self.load_meta()?;
-        let t = now();
-        m.last_updated_at = Some(t);
-        if bootstrap { m.last_bootstrap_at = Some(t); }
-        if dream { m.last_dream_at = Some(t); }
-        m.watermark = Some(t);
-        m.diary.push(MemoryDiaryEntry { id: uuid::Uuid::new_v4().to_string(), kind: kind.into(), timestamp: t, scopes, summary: scrub_with_key(summary, self.key), project_name: self.project_name(), revision_id: None });
-        self.save_meta(&m)
-    }
-    fn path(&self,scope:&str)->Result<PathBuf>{let dir=self.owner_dir();let path=match scope{"global"=>dir.join("global.md"),"project"=>{let w=self.work.ok_or_else(||Error::Other("Choose a project using set_workspace first".into()))?;let c=workbench::project_root(w)?;dir.join("projects").join(format!("{}.md",hash(&c.to_string_lossy())))},_=>return Err(Error::Other("Use scope global or project".into()))};for part in path.ancestors().take_while(|p|*p!=self.root){match part.symlink_metadata(){Ok(m) if workbench::linked(&m)||(part==path&&!m.is_file())=>return Err(Error::Other("Invalid memory path".into())),Err(e) if e.kind()!=std::io::ErrorKind::NotFound=>return Err(Error::io(part,e)),_=>()}}Ok(path)}
-    fn read(&self,scope:&str)->Result<String>{use std::io::Read;let path=self.path(scope)?;let mut value=String::new();match fs::File::open(&path){Ok(f)=>{f.take((LIMIT+1)as u64).read_to_string(&mut value).map_err(|e|Error::io(&path,e))?;},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some(w)=self.work.filter(|_|scope=="project"){if let Ok(file)=workbench::read_limited(w,".cloudborne/memory.md",LIMIT){value=file.content;}}},Err(e)=>return Err(Error::io(&path,e)),};let mut v=scrub_with_key(&value,self.key);v.truncate(v.floor_char_boundary(LIMIT));Ok(v)}
-    fn project_name(&self)->Option<String>{let p=self.work.and_then(|p|workbench::project_root(p).ok())?;let n=p.file_name()?.to_string_lossy().into_owned();Some(scrub_with_key(&n,self.key))}
-    fn pending(&self,w:Option<i64>)->(usize,usize){let mut c=0;let mut t=0;for s in store::owner_sessions(self.root,self.owner){if w.is_none_or(|x|s.updated_at>x)&&!s.turns.is_empty(){c+=1;t+=s.turns.len()}}(c,t)}
-    pub fn snapshot(&self)->Result<MemorySnapshot>{let m=self.load_meta()?;let(pending,turns)=self.pending(m.watermark);let due=m.settings.dream_enabled&&now().saturating_sub(m.last_dream_at.unwrap_or(0))>=DAY&&(pending>=2||turns>=4);Ok(MemorySnapshot{global:self.read("global")?,project:if self.work.is_some(){self.read("project")?}else{String::new()},project_name:self.project_name(),has_project:self.work.is_some(),settings:m.settings,last_bootstrap_at:m.last_bootstrap_at,last_updated_at:m.last_updated_at,last_dream_at:m.last_dream_at,pending_sessions:pending,dream_due:due,diary:m.diary.into_iter().rev().take(20).collect()})}
-    fn save_revision(&self,m:&mut Meta)->Result<String>{let id=uuid::Uuid::new_v4().to_string();let r=Revision{revision_id:id.clone(),timestamp:now(),global:self.read("global")?,project:if self.work.is_some(){self.read("project")?}else{String::new()},project_name:self.project_name()};let p=self.owner_dir().join("history").join(format!("{id}.json"));fsx::write_atomic(&p,&serde_json::to_string(&r).unwrap())?;let mut es=fs::read_dir(self.owner_dir().join("history")).ok().into_iter().flat_map(|r|r.flatten()).filter(|e|e.path().extension().is_some_and(|x|x=="json")).collect::<Vec<_>>();es.sort_by_key(|e|e.metadata().and_then(|x|x.modified()).ok());while es.len()>HISTORY_LIMIT{if let Some(e)=es.first(){let _=fs::remove_file(e.path());}es.remove(0);}m.diary.push(MemoryDiaryEntry{id:uuid::Uuid::new_v4().to_string(),kind:"manual_edit".into(),timestamp:now(),scopes:vec![],summary:"Snapshot saved before memory update".into(),project_name:self.project_name(),revision_id:Some(id.clone())});Ok(id)}
-    pub fn save(&self,scope:&str,content:&str)->Result<MemorySnapshot>{let clean=scrub_with_key(content,self.key);if content.len()>LIMIT||clean.len()>LIMIT{return Err(Error::Other("Memory exceeds 16 KiB".into()))}let mut m=self.load_meta()?;let old=if scope=="global"{self.read("global")?}else{self.read("project")?};let rev=if !old.is_empty(){Some(self.save_revision(&mut m)?)}else{None};fsx::write_atomic(&self.path(scope)?,&clean)?;let t=now();m.last_updated_at=Some(t);m.watermark=Some(t);if let Some(id)=rev{if let Some(e)=m.diary.last_mut(){e.revision_id=Some(id)}}self.save_meta(&m)?;self.snapshot()}
-    pub fn set_settings(&self,s:MemorySettings)->Result<MemorySnapshot>{let mut m=self.load_meta()?;m.settings=s;self.save_meta(&m)?;self.snapshot()}
-    pub fn rollback(&self,id:&str)->Result<MemorySnapshot>{if !valid_revision(id){return Err(Error::Other("Invalid revision id".into()))}let p=self.owner_dir().join("history").join(format!("{id}.json"));let r:Revision=serde_json::from_str(&fs::read_to_string(&p).map_err(|e|Error::io(&p,e))?).map_err(|e|Error::Config(e.to_string()))?;let mut m=self.load_meta()?;let backup=self.save_revision(&mut m)?;fsx::write_atomic(&self.path("global")?,&r.global)?;if self.work.is_some(){let pp=self.path("project")?;if r.project.is_empty(){let _=fs::remove_file(pp);}else{fsx::write_atomic(&pp,&r.project)?;}}m.last_updated_at=Some(now());m.diary.push(MemoryDiaryEntry{id:uuid::Uuid::new_v4().to_string(),kind:"rollback".into(),timestamp:now(),scopes:vec!["global".into(),"project".into()],summary:"Memory restored from a saved revision".into(),project_name:self.project_name(),revision_id:Some(backup)});self.save_meta(&m)?;self.snapshot()}
+
+pub struct Memory<'a> {
+    root: &'a Path,
+    owner: &'a store::Owner,
+    work: Option<&'a Path>,
+    key: &'a str,
 }
-pub fn collect_local_profile(home:&Path,work:Option<&Path>,root:&Path,owner:&store::Owner)->LocalProfile{let mut p=LocalProfile{os:std::env::consts::OS.into(),arch:std::env::consts::ARCH.into(),shell:std::env::var("SHELL").unwrap_or_default(),..Default::default()};for id in tools::ToolId::ALL{if let Some(path)=tools::detect::locate(id,home){p.tools.push(format!("{}:{}",id.display_name(),path.display()));}}if let Ok(out)=std::process::Command::new("git").args(["config","--get-regexp",r"^(user\.name|init\.defaultBranch|core\.editor)$"]).current_dir(work.unwrap_or(home)).output(){for line in String::from_utf8_lossy(&out.stdout).lines(){if let Some((k,v))=line.split_once(' '){p.git.insert(k.into(),scrub_with_key(v,""));}}}for(name,is_claude)in[(".claude/CLAUDE.md",true),(".codex/AGENTS.md",false)]{let path=home.join(name);if !workbench::sensitive(&path){if let Ok(s)=fs::read_to_string(path){let s=scrub_with_key(&s,"");if is_claude{p.claude_snippet=s.chars().take(2048).collect()}else{p.codex_snippet=s.chars().take(2048).collect()}}}}p.skills=super::skills::list(None).into_iter().map(|s|s.id).take(100).collect();p.recent_projects=store::owner_sessions(root,owner).into_iter().filter_map(|s|s.workdir.and_then(|w|Path::new(&w).file_name().map(|n|n.to_string_lossy().into_owned()))).take(20).collect();if let Some(w)=work{p.project_digest=super::instructions::repo_digest(w).text.chars().take(4096).collect();}p}
-#[cfg(test)]mod tests{use super::*;#[test]fn defaults_and_revision_validation(){assert!(MemorySettings::default().dream_enabled);assert!(!valid_revision("../../x"));assert!(valid_revision(&uuid::Uuid::new_v4().to_string()));}}
+impl<'a> Memory<'a> {
+    pub fn new(root: &'a Path, owner: &'a store::Owner, work: Option<&'a Path>, key: &'a str) -> Self {
+        Self { root, owner, work: work.filter(|p| !workbench::sensitive(p)), key }
+    }
+    fn owner_dir(&self) -> PathBuf { self.root.join("memory").join(hash(&self.owner.origin)).join(self.owner.account_id.to_string()) }
+    fn meta_path(&self) -> PathBuf { self.owner_dir().join("meta.json") }
+    fn load_meta(&self) -> Result<Meta> {
+        let path = self.meta_path();
+        match fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display()))),
+            Ok(_) | Err(_) if !path.exists() => Ok(Meta::default()),
+            Err(e) => Err(Error::io(&path, e)),
+            _ => Ok(Meta::default()),
+        }
+    }
+    fn save_meta(&self, meta: &Meta) -> Result<()> {
+        fsx::write_atomic(&self.meta_path(), &serde_json::to_string_pretty(meta).map_err(|e| Error::Other(e.to_string()))?)
+    }
+    pub(crate) fn load_for_job(&self) -> Result<Meta> { self.load_meta() }
+    fn project_hash(&self) -> Option<String> {
+        self.work.and_then(|p| workbench::project_root(p).ok()).map(|p| hash(&p.to_string_lossy()))
+    }
+    fn project_name(&self) -> Option<String> {
+        let root = self.work.and_then(|p| workbench::project_root(p).ok())?;
+        let name = root.file_name()?.to_string_lossy().into_owned();
+        Some(scrub_with_key(&name, self.key))
+    }
+    fn path(&self, scope: &str) -> Result<PathBuf> {
+        let dir = self.owner_dir();
+        let path = match scope {
+            "global" => dir.join("global.md"),
+            "project" => {
+                let project = self.work.ok_or_else(|| Error::Other("Choose a project using set_workspace first".into()))?;
+                let canonical = workbench::project_root(project)?;
+                dir.join("projects").join(format!("{}.md", hash(&canonical.to_string_lossy())))
+            }
+            _ => return Err(Error::Other("Use scope global or project".into())),
+        };
+        for part in path.ancestors().take_while(|p| *p != self.root) {
+            match part.symlink_metadata() {
+                Ok(meta) if workbench::linked(&meta) || (part == path && !meta.is_file()) => return Err(Error::Other("Invalid memory path".into())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+    fn read(&self, scope: &str) -> Result<String> {
+        let path = self.path(scope)?;
+        let mut value = String::new();
+        match fs::File::open(&path) {
+            Ok(file) => { file.take((LIMIT + 1) as u64).read_to_string(&mut value).map_err(|e| Error::io(&path, e))?; },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(work) = self.work.filter(|_| scope == "project") {
+                    if let Ok(file) = workbench::read_limited(work, ".cloudborne/memory.md", LIMIT) { value = file.content; }
+                }
+            }
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+        let mut clean = scrub_with_key(&value, self.key);
+        clean.truncate(clean.floor_char_boundary(LIMIT));
+        Ok(clean)
+    }
+    fn pending(&self, watermark: Option<i64>) -> (usize, usize) {
+        let mut sessions = 0;
+        let mut turns = 0;
+        for session in store::owner_sessions(self.root, self.owner) {
+            if watermark.is_none_or(|stamp| session.updated_at > stamp) && !session.turns.is_empty() {
+                sessions += 1;
+                turns += session.turns.len();
+            }
+        }
+        (sessions, turns)
+    }
+    pub fn snapshot(&self) -> Result<MemorySnapshot> {
+        let meta = self.load_meta()?;
+        let (pending_sessions, turns) = self.pending(meta.watermark);
+        let dream_due = meta.settings.dream_enabled
+            && now().saturating_sub(meta.last_dream_at.unwrap_or(0)) >= DAY
+            && (pending_sessions >= 2 || turns >= 4);
+        Ok(MemorySnapshot {
+            global: self.read("global")?,
+            project: if self.work.is_some() { self.read("project")? } else { String::new() },
+            project_name: self.project_name(),
+            has_project: self.work.is_some(),
+            settings: meta.settings,
+            last_bootstrap_at: meta.last_bootstrap_at,
+            last_updated_at: meta.last_updated_at,
+            last_dream_at: meta.last_dream_at,
+            pending_sessions,
+            dream_due,
+            diary: meta.diary.into_iter().rev().take(20).collect(),
+        })
+    }
+    fn prune_history(&self) {
+        let dir = self.owner_dir().join("history");
+        let mut entries = fs::read_dir(dir).ok().into_iter().flat_map(|rd| rd.flatten())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
+        while entries.len() > HISTORY_LIMIT {
+            if let Some(entry) = entries.first() { let _ = fs::remove_file(entry.path()); }
+            entries.remove(0);
+        }
+    }
+    fn save_revision(&self) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let revision = Revision {
+            revision_id: id.clone(), timestamp: now(), global: self.read("global")?,
+            project: if self.work.is_some() { self.read("project")? } else { String::new() },
+            project_hash: self.project_hash(), project_name: self.project_name(),
+        };
+        let path = self.owner_dir().join("history").join(format!("{id}.json"));
+        fsx::write_atomic(&path, &serde_json::to_string(&revision).map_err(|e| Error::Other(e.to_string()))?)?;
+        self.prune_history();
+        Ok(id)
+    }
+    pub fn save(&self, scope: &str, content: &str) -> Result<MemorySnapshot> {
+        let clean = scrub_with_key(content, self.key);
+        if content.len() > LIMIT || clean.len() > LIMIT { return Err(Error::Other("Memory exceeds 16 KiB".into())); }
+        let old = self.read(scope)?;
+        let revision_id = if !old.is_empty() && old != clean { Some(self.save_revision()?) } else { None };
+        fsx::write_atomic(&self.path(scope)?, &clean)?;
+        let mut meta = self.load_meta()?;
+        meta.last_updated_at = Some(now());
+        if let Some(revision_id) = revision_id {
+            meta.diary.push(MemoryDiaryEntry { id: uuid::Uuid::new_v4().to_string(), kind: "manual_edit".into(), timestamp: now(), scopes: vec![scope.into()], summary: "Memory edited manually".into(), project_name: self.project_name(), revision_id: Some(revision_id) });
+        }
+        self.save_meta(&meta)?;
+        self.snapshot()
+    }
+    pub fn apply_job_update(&self, global: Option<&str>, project: Option<&str>, kind: &str, summary: &str) -> Result<(MemorySnapshot, Option<String>, Vec<String>)> {
+        let next_global = global.map(|v| scrub_with_key(v, self.key));
+        let next_project = project.map(|v| scrub_with_key(v, self.key));
+        for value in [next_global.as_deref(), next_project.as_deref()].into_iter().flatten() {
+            if value.len() > LIMIT { return Err(Error::Other("Memory exceeds 16 KiB".into())); }
+        }
+        let old_global = self.read("global")?;
+        let old_project = if self.work.is_some() { self.read("project")? } else { String::new() };
+        let global_changed = next_global.as_ref().is_some_and(|v| *v != old_global);
+        let project_changed = next_project.as_ref().is_some_and(|v| *v != old_project) && self.work.is_some();
+        if !global_changed && !project_changed {
+            let mut meta = self.load_meta()?;
+            let t = now(); meta.watermark = Some(t); if kind == "dream" { meta.last_dream_at = Some(t); } meta.last_updated_at = Some(t); self.save_meta(&meta)?;
+            return Ok((self.snapshot()?, None, vec![]));
+        }
+        let revision_id = if (!old_global.is_empty() && global_changed) || (!old_project.is_empty() && project_changed) { Some(self.save_revision()?) } else { None };
+        let mut scopes = Vec::new();
+        if global_changed { fsx::write_atomic(&self.path("global")?, next_global.as_deref().unwrap_or_default())?; scopes.push("global".into()); }
+        if project_changed { fsx::write_atomic(&self.path("project")?, next_project.as_deref().unwrap_or_default())?; scopes.push("project".into()); }
+        let t = now(); let mut meta = self.load_meta()?;
+            meta.watermark = Some(t);
+            meta.last_updated_at = Some(t);
+            if kind == "bootstrap" { meta.last_bootstrap_at = Some(t); }
+            if kind == "dream" { meta.last_dream_at = Some(t); }
+        meta.diary.push(MemoryDiaryEntry { id: uuid::Uuid::new_v4().to_string(), kind: kind.into(), timestamp: t, scopes: scopes.clone(), summary: scrub_with_key(summary, self.key), project_name: self.project_name(), revision_id: revision_id.clone() });
+        self.save_meta(&meta)?;
+        Ok((self.snapshot()?, revision_id, scopes))
+    }
+    pub fn set_settings(&self, settings: MemorySettings) -> Result<MemorySnapshot> { let mut meta = self.load_meta()?; meta.settings = settings; self.save_meta(&meta)?; self.snapshot() }
+    pub fn rollback(&self, revision_id: &str) -> Result<MemorySnapshot> {
+        if !valid_revision(revision_id) { return Err(Error::Other("Invalid revision id".into())); }
+        let path = self.owner_dir().join("history").join(format!("{revision_id}.json"));
+        for part in path.ancestors().take_while(|p| *p != self.root) {
+            match part.symlink_metadata() { Ok(meta) if workbench::linked(&meta) => return Err(Error::Other("Invalid memory path".into())), Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(part, e)), _ => {} }
+        }
+        let revision: Revision = serde_json::from_str(&fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?).map_err(|e| Error::Config(e.to_string()))?;
+        if revision.project_hash != self.project_hash() { return Err(Error::Other("Revision belongs to another project".into())); }
+        let backup = if !self.read("global")?.is_empty() || (self.work.is_some() && !self.read("project")?.is_empty()) { Some(self.save_revision()?) } else { None };
+        let global_path = self.path("global")?;
+        if revision.global.is_empty() { let _ = fs::remove_file(global_path); } else { fsx::write_atomic(&global_path, &revision.global)?; }
+        if self.work.is_some() {
+            let project_path = self.path("project")?;
+            if revision.project.is_empty() { let _ = fs::remove_file(project_path); } else { fsx::write_atomic(&project_path, &revision.project)?; }
+        }
+        let mut meta = self.load_meta()?; let t = now(); meta.last_updated_at = Some(t);
+        meta.diary.push(MemoryDiaryEntry { id: uuid::Uuid::new_v4().to_string(), kind: "rollback".into(), timestamp: t, scopes: vec!["global".into(), "project".into()], summary: "Memory restored from a saved revision".into(), project_name: self.project_name(), revision_id: backup });
+        self.save_meta(&meta)?; self.snapshot()
+    }
+}
+
+pub fn collect_local_profile(home: &Path, work: Option<&Path>, root: &Path, owner: &store::Owner) -> LocalProfile {
+    let mut profile = LocalProfile { os: std::env::consts::OS.into(), arch: std::env::consts::ARCH.into(), shell: std::env::var("SHELL").unwrap_or_default(), ..Default::default() };
+    for id in tools::ToolId::ALL {
+        let installed = tools::detect::locate(id, home).map(|p| p.display().to_string()).unwrap_or_else(|| "not found".into());
+        let connected = tools::is_connected(id, home).unwrap_or(false);
+        profile.tools.push(format!("{}: {installed}; {}", id.display_name(), if connected { "connected" } else { "not connected" }));
+    }
+    if let Ok(output) = std::process::Command::new("git").args(["config", "--get-regexp", r"^(user\.name|init\.defaultBranch|core\.editor)$"]).current_dir(work.unwrap_or(home)).output() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() { if let Some((key, value)) = line.split_once(' ') { profile.git.insert(key.into(), scrub_with_key(value, "")); } }
+    }
+    for (relative, target) in [(".claude/CLAUDE.md", true), (".codex/AGENTS.md", false)] {
+        if let Ok(file) = workbench::read_limited(home, relative, 2048) {
+            let clean = scrub_with_key(&file.content, "");
+            if target { profile.claude_snippet = clean; } else { profile.codex_snippet = clean; }
+        }
+    }
+    profile.skills = super::skills::list(work).into_iter().map(|skill| skill.id).take(100).collect();
+    profile.recent_projects = store::owner_sessions(root, owner).into_iter().filter_map(|s| s.workdir.and_then(|w| Path::new(&w).file_name().map(|n| n.to_string_lossy().into_owned()))).take(20).collect();
+    if let Some(work) = work { profile.project_digest = super::instructions::repo_digest(work).text.chars().take(4096).collect(); }
+    profile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn default_dream_is_enabled() { assert!(MemorySettings::default().dream_enabled); }
+    #[test] fn revision_ids_reject_traversal() { assert!(!valid_revision("../../x")); assert!(valid_revision(&uuid::Uuid::new_v4().to_string())); }
+    #[test]
+    fn isolated_by_station_user_and_canonical_project() {
+        let tmp = tempfile::tempdir().unwrap(); let root = workbench::directory(&tmp.path().to_string_lossy()).unwrap();
+        let a = root.join("one"); let b = root.join("two"); fs::create_dir_all(a.join(".cloudborne")).unwrap(); fs::create_dir(&b).unwrap();
+        fs::write(a.join(".cloudborne/memory.md"), "shared notes").unwrap();
+        let owner = store::Owner { origin: "a".into(), account_id: 3 }; let mem = Memory::new(&root, &owner, Some(&a), "specific");
+        assert_eq!(mem.snapshot().unwrap().project, "shared notes"); let saved = mem.save("global", "猫sk-example cb_dt_example specific task-list").unwrap();
+        assert_eq!(saved.global, "猫[redacted] [redacted] [redacted] task-list"); mem.save("project", "private").unwrap();
+        assert_eq!(Memory::new(&root, &owner, Some(&a.join(".")), "").snapshot().unwrap().project, "private");
+        assert!(Memory::new(&root, &store::Owner { origin: "b".into(), account_id: 3 }, Some(&a), "").snapshot().unwrap().global.is_empty());
+        assert!(mem.save("global", &"界".repeat(6000)).is_err()); assert!(mem.save("system", "").is_err());
+    }
+    #[test]
+    fn save_does_not_advance_watermark() { let dir=tempfile::tempdir().unwrap(); let root=dir.path(); let owner=store::Owner{origin:"o".into(),account_id:1}; let m=Memory::new(root,&owner,None,""); m.save("global","a").unwrap(); let meta=m.load_meta().unwrap(); assert!(meta.watermark.is_none()); }
+}

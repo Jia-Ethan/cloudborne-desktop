@@ -8,6 +8,7 @@ pub(super) struct Guardrails {
     seen: HashMap<[u8; 32], usize>,
     failed: usize,
     nudged: bool,
+    extended_checks: usize,
 }
 
 fn changes(items: &[Value]) -> impl Iterator<Item = &str> {
@@ -126,6 +127,14 @@ impl Guardrails {
         }
         self.nudged = true;
         Some(format!("Code changed since the last command. Verify now with an appropriate check ({}) unless the user prohibited execution. Report the result or why verification is unavailable.",commands.join(", ")))
+    }
+    pub fn verify_for_effort(&mut self, round: usize, mode: PermissionMode, commands: &[String], items: &[Value], effort: &str) -> Option<String> {
+        if effort != "ultra" { return self.verify(round, mode, commands, items); }
+        if self.extended_checks >= 2 || round >= 140 || mode == PermissionMode::Ask || commands.is_empty() { return None; }
+        let start = items.iter().rposition(|i| i["type"] == "command_execution").map_or(0, |n| n + 1);
+        if !changes(&items[start..]).any(code) { return None; }
+        self.extended_checks += 1;
+        Some(format!("Persistence Mode verification {} of 2. Code changed since the last command. Run an appropriate check ({}) and report the result.", self.extended_checks, commands.join(", ")))
     }
 }
 

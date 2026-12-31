@@ -933,15 +933,24 @@ impl Wire {
                 messages.extend_from_slice(history);
                 body["messages"] = Value::Array(messages);
                 if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "qwen" | "mimo" | "hunyuan") {
-                    let level = vendor_effort(&prep.vendor, effort(opts));
-                    if matches!(level, "medium" | "high" | "xhigh") {
-                        body["reasoning_effort"] = json!(if prep.vendor == "deepseek" && level == "xhigh" { "max" } else { level });
-                    }
-                    if prep.vendor == "qwen" && matches!(level, "medium" | "high" | "xhigh") {
+                    let level = effort(opts);
+                    let reasoning = match level {
+                        "minimal" => None,
+                        "low" => Some("low"),
+                        "medium" => Some("medium"),
+                        "high" => Some("high"),
+                        "xhigh" if prep.vendor == "deepseek" => Some("max"),
+                        "xhigh" => Some("xhigh"),
+                        "max" | "ultra" if prep.vendor == "deepseek" => Some("max"),
+                        "max" | "ultra" => Some("high"),
+                        _ => Some("medium"),
+                    };
+                    if let Some(reasoning) = reasoning { body["reasoning_effort"] = reasoning.into(); }
+                    if prep.vendor == "qwen" && matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
                         body["enable_thinking"] = true.into();
                     }
                     if matches!(prep.vendor.as_str(), "deepseek" | "zhipu" | "kimi" | "minimax" | "mimo" | "hunyuan")
-                        && matches!(level, "medium" | "high" | "xhigh") {
+                        && matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
                         body["thinking"] = json!({"type":"enabled"});
                     }
                 }
@@ -954,7 +963,17 @@ impl Wire {
                 if prep.vendor == "openai" {
                     body["include"] = json!(["reasoning.encrypted_content"]);
                     body["reasoning"] = json!({"summary":"auto"});
-                    body["reasoning"]["effort"] = effort(opts).into();
+                    let level = effort(opts);
+                    let model = opts.model.to_ascii_lowercase();
+                    body["reasoning"]["effort"] = match level {
+                        "minimal" | "low" => "low",
+                        "medium" => "medium",
+                        "high" => "high",
+                        "xhigh" => "xhigh",
+                        "max" | "ultra" if model.contains("gpt-6") || model.contains("astra") => "max",
+                        "max" | "ultra" => "xhigh",
+                        _ => "medium",
+                    }.into();
                     body["prompt_cache_key"] = json!(format!("cb-code-{}", opts.session));
                 } else if prep.vendor == "grok" {
                     let level = vendor_effort(&prep.vendor, effort(opts));
@@ -982,24 +1001,21 @@ impl Wire {
                 body["messages"] = json!(messages);
                 if matches!(prep.vendor.as_str(), "anthropic") {
                     let model = opts.model.to_ascii_lowercase();
-                    let level = vendor_effort(&prep.vendor, effort(opts));
+                    let level = effort(opts);
                     if adaptive_claude(&model) {
                         let xhigh = if model.contains("mythos-preview") || claude_version(&model).is_some_and(|(major, minor)| major == 4 && minor == 6) { "max" } else { "xhigh" };
-                        body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-                        body["output_config"] = json!({"effort": if level == "xhigh" { xhigh } else { level }});
-                    } else if matches!(level, "medium" | "high" | "xhigh") {
-                        body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, _ => 16384 }});
+                        body["output_config"] = json!({"effort": match level { "minimal" | "low" => "low", "medium" => "medium", "high" => "high", "xhigh" => xhigh, "max" | "ultra" => "max", _ => "medium" }});
+                        if level != "minimal" { body["thinking"] = json!({"type":"adaptive","display":"summarized"}); }
+                    } else if matches!(level, "medium" | "high" | "xhigh" | "max" | "ultra") {
+                        body["thinking"] = json!({"type":"enabled","budget_tokens":match level { "medium" => 4096, "high" => 10000, "xhigh" => 16384, _ => 24576 }});
                     }
                 } else if matches!(prep.vendor.as_str(), "gemini" | "antigravity") {
-                    let level = vendor_effort(&prep.vendor, effort(opts));
-                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":level});
-                    body["reasoning_effort"] = level.into();
-                    body["thinking"] = json!({"type":"enabled","budget_tokens":match level {
-                        "low" => 1024,
-                        "medium" => 4096,
-                        "high" => 12288,
-                        _ => 24576,
-                    }});
+                    let level = effort(opts);
+                    let thinking_level = match level { "minimal" | "low" => "low", "medium" => "medium", _ => "high" };
+                    let budget = match level { "minimal" => 256, "low" => 1024, "medium" => 4096, "high" => 12288, "xhigh" => 24576, "max" | "ultra" => 32768, _ => 4096 };
+                    body["thinking_config"] = json!({"include_thoughts":true,"thinking_level":thinking_level});
+                    body["reasoning_effort"] = match level { "xhigh" | "max" | "ultra" => "xhigh", _ => thinking_level }.into();
+                    body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
                 }
                 "/v1/messages"
             }

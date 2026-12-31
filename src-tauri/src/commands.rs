@@ -1588,15 +1588,18 @@ pub async fn agent_memory_rollback(s: State<'_, Session>, revision_id: String, w
 }
 #[tauri::command]
 pub async fn agent_memory_bootstrap_probe(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapProbeOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryBootstrapProbeResult> {
-    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::probe(&agent::root(),&owner,options,&jobs,&channel)
+    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::probe(&agent::root(),&owner,&prep,&model,options,&jobs,&channel).await
 }
 #[tauri::command]
 pub async fn agent_memory_bootstrap_commit(s: State<'_, Session>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryBootstrapCommitOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
-    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::commit(&agent::root(),&owner,options,&jobs,&channel)
+    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::commit(&agent::root(),&owner,&prep,&model,options,&jobs,&channel).await
 }
 #[tauri::command]
-pub async fn agent_memory_refresh(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, _jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryRefreshOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
-    let owner=agent_owner(&*s.current().await).await?; agent::memory_jobs::refresh(&agent::root(),&owner,options,runs.has_active(),&channel)
+pub async fn agent_memory_refresh(s: State<'_, Session>, runs: State<'_, agent::SharedRuns>, jobs: State<'_, agent::memory_jobs::SharedMemoryJobs>, options: agent::memory_jobs::MemoryRefreshOptions, channel: Channel<agent::memory_jobs::MemoryJobEvent>) -> Result<agent::memory_jobs::MemoryJobResult> {
+    let current = s.current().await; let owner=agent_owner(&current).await?; let (prep, model) = prepare_memory_job(&current, owner.clone(), options.model.clone()).await?;
+    agent::memory_jobs::refresh(&agent::root(),&owner,&prep,&model,options,&jobs,runs.has_active(),&channel).await
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1729,6 +1732,21 @@ async fn prepare_agent_turn(
         vendor: selected.vendor,
         gateway_session: Some(s.clone()),
     })
+}
+
+async fn prepare_memory_job(s: &std::sync::Arc<StationSession>, owner: agent::store::Owner, requested: Option<String>) -> Result<(agent::Prepared, String)> {
+    let uid = owner.account_id;
+    let catalog = agent::catalog::load(s, uid, "builtin").await?;
+    let selected_result = if let Some(value) = requested.as_deref().filter(|value| !value.trim().is_empty()) {
+        catalog.select(s, uid, value).await
+    } else {
+        catalog.select(s, uid, "").await
+    };
+    let (token, selected) = match selected_result {
+        Ok(value) => value,
+        Err(_) => catalog.select(s, uid, "").await?,
+    };
+    Ok((agent::Prepared { network: s.client.network.clone(), http: s.client.no_redirect_http(), vendor: selected.vendor, api_key: token, owner, agent_pat: None, gateway_session: Some(s.clone()) }, selected.id))
 }
 
 #[tauri::command]

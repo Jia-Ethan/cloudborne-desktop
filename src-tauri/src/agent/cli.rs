@@ -265,6 +265,7 @@ fn decode_utf8_chunk(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
 }
 
 fn configure(
+    root: &Path,
     tool: ToolId,
     bin: &Path,
     home: &Path,
@@ -326,12 +327,12 @@ fn configure(
                     &opts.model,
                 ]);
             cmd.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-            if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, Some(work), &prep.api_key).snapshot() {
+            if let Ok(snapshot) = super::memory::Memory::new(root, &prep.owner, super::memory::project(root, Some(&work.to_string_lossy())).ok().flatten().as_deref(), &prep.api_key).snapshot() {
                 let block = super::instructions::format_memory_block(&snapshot, 6 * 1024);
                 if !block.is_empty() { cmd.args(["--append-system-prompt", &block]); }
             }
             if !opts.effort.trim().is_empty() {
-                let effort = match opts.effort.trim() { "minimal"=>"low", "low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"high", "max"|"ultra"=>"high", _=>"medium" };
+                let effort = match opts.effort.trim() { "minimal"=>"low", "low"=>"low", "medium"=>"medium", "high"=>"high", "xhigh"=>"xhigh", "max"|"ultra"=>"max", _=>"medium" };
                 cmd.env("CLAUDE_CODE_EFFORT_LEVEL", effort);
             }
             if let Some(thread) = session.and_then(|s| s.thread_id.as_deref()).filter(|_| session.is_some_and(|s| s.saved_harness() == Some("claude"))) {
@@ -465,13 +466,14 @@ pub(super) async fn drive(
         .join(&opts.session)
         .join(opts.harness.as_ref().unwrap());
     let resume_claude = tool == ToolId::Claude && session.thread_id.is_some();
-    let mut cmd = configure(tool, &bin, &home, &work, opts, prep, Some(session))?;
+    let mut cmd = configure(root, tool, &bin, &home, &work, opts, prep, Some(session))?;
     let mut input = prompt(session, opts);
     if resume_claude {
         input = opts.prompt.clone();
     }
     if session.thread_id.is_none() && tool != ToolId::Claude {
-        if let Ok(snapshot) = super::memory::Memory::new(&super::root(), &prep.owner, Some(&work), &prep.api_key).snapshot() {
+        let memory_work = super::memory::project(root, Some(&work.to_string_lossy())).ok().flatten();
+        if let Ok(snapshot) = super::memory::Memory::new(root, &prep.owner, memory_work.as_deref(), &prep.api_key).snapshot() {
             let block = super::instructions::format_memory_block(&snapshot, 2048);
             if !block.is_empty() { input = format!("{block}\nUser request:\n{input}"); }
         }
@@ -627,7 +629,7 @@ mod tests {
         ] {
             let home = tmp.path().join(tool.display_name());
             let cmd =
-                configure(tool, Path::new("test-cli"), &home, tmp.path(), &opts, &prep, None).unwrap();
+                configure(tmp.path(), tool, Path::new("test-cli"), &home, tmp.path(), &opts, &prep, None).unwrap();
             let cmd = cmd.as_std();
             assert_eq!(cmd.get_current_dir(), Some(tmp.path()));
             assert!(cmd

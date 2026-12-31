@@ -796,10 +796,11 @@ impl Turn<'_> {
 
     async fn system_prompt(&self) -> Result<instructions::Digest> {
         let (lang, work, clarify, mode) = (self.opts.lang.clone(), self.project().map(Path::to_owned), self.opts.clarify, self.opts.mode());
+        let effort = self.opts.effort.clone();
         let memory = self.memory().snapshot().ok();
         let mut context = tokio::task::spawn_blocking(move || {
             let skills = super::skills::list(work.as_deref());
-            instructions::builtin_context(&lang,work.as_deref(),clarify,mode,memory,skills)
+            instructions::builtin_context(&lang,work.as_deref(),clarify,mode,memory,skills,&effort)
         }).await.map_err(|e| Error::Other(e.to_string()))?;
         context.text = protocol::scrub_with_key(&context.text,&self.api_key);
         Ok(context)
@@ -970,7 +971,7 @@ impl Turn<'_> {
                 }
             }
             if reply.calls.is_empty() {
-                if let Some(check) = guard.verify(tool_rounds,opts.mode(),&system.verify,&self.session.turns.last().unwrap().items) {
+                if let Some(check) = guard.verify_for_effort(tool_rounds,opts.mode(),&system.verify,&self.session.turns.last().unwrap().items,&opts.effort) {
                     wire.remind(&mut history,Some(&reply.text),&check);
                     continue;
                 }
@@ -1058,6 +1059,9 @@ impl Turn<'_> {
             }
             if tool_rounds >= 6 {
                 wire.compact_turn(&mut history);
+            }
+            if opts.effort == "ultra" && tool_rounds > 0 && tool_rounds % 12 == 0 {
+                self.maybe_compact_history(wire, &mut history);
             }
             let mut steers = std::mem::take(&mut self.interrupted);
             steers.extend(self.reservation.drain(Drain::AfterTools));
