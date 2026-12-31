@@ -482,182 +482,183 @@ export function WorkbenchView({
       >
         {/* PRIMARY PANE */}
         <div className="cb-wb-pane">
-          {!session || session.turns.length === 0 ? (
-            <div className="task-empty">
-              <div className="task-empty-column">
-                <CloudborneCodeHero
-                  userName={userName}
-                  projectName={realWorkdir ? basenameOf(realWorkdir) : null}
-                  style={{ '--i': 0 } as CSSProperties}
-                />
-
-                <div className="rise mt-6 min-w-0" style={{ '--i': 1 } as CSSProperties}>
-                  <Composer
-                    agent={agent}
-                    continuing={false}
-                    slot="primary"
-                    workdir={realWorkdir}
-                    onOpenMemory={() => setMemoryOpen(true)}
-                    onNewTask={() => void agent.select(null)}
-                    onToast={onToast}
+          <div className="task-session">
+            {!session || session.turns.length === 0 ? (
+              <div className="task-empty">
+                <div className="task-empty-column">
+                  <CloudborneCodeHero
+                    userName={userName}
+                    projectName={realWorkdir ? basenameOf(realWorkdir) : null}
+                    style={{ '--i': 0 } as CSSProperties}
                   />
-                  {agent.modelsError && (
-                    <div className="mt-2.5 flex items-center justify-center gap-2 text-[12px] text-ink-3">
-                      <span className="truncate">{agent.modelsError}</span>
-                      <button
-                        type="button"
-                        className="inline-flex shrink-0 items-center gap-1 font-medium text-ink-2 hover:text-ink"
-                        onClick={() => agent.reloadModels({ slot: 'primary', force: true })}
-                      >
-                        <Icon name="refresh" className="size-3" />
-                        {t('home.refresh')}
-                      </button>
-                    </div>
-                  )}
                 </div>
               </div>
-            </div>
-          ) : (
-            <div className="task-session">
-              {primaryAwaiting && agent.splitOpen && (
-                <div className="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-ink-2">
-                  <span className="truncate font-medium">{session.title}</span>
-                  <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>
-                </div>
-              )}
-              <Conversation
-                session={session}
-                sessionBusy={primaryBusy}
-                onSignIn={onSignIn}
-                onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
-                onInspectFile={inspectChangedFile}
-                onOpenFile={openReferencedFile}
-                onStop={() => agent.stop(session.id)}
-                onRetryTurn={(idx, prompt) => void handleRetryTurn(session.id, 'primary', idx, prompt)}
-                onForkTurn={(idx) => void handleForkTurn(session, 'primary', idx)}
-                isPrimary
-              />
-              <div className="composer-dock">
-                <LiveStepsBar session={session} running={primaryRunning} />
-                <SessionUsageBar
+            ) : (
+              <>
+                {primaryAwaiting && agent.splitOpen && (
+                  <div className="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-ink-2">
+                    <span className="truncate font-medium">{session.title}</span>
+                    <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>
+                  </div>
+                )}
+                <Conversation
                   session={session}
-                  activeModel={agent.model}
-                  priceTable={priceTable}
-                  compacting={compactingId === session.id}
-                  canCompact={!primaryBusy}
-                  onCompact={() => void handleCompactSession(session.id)}
+                  sessionBusy={primaryBusy}
+                  onSignIn={onSignIn}
+                  onAnswer={(req, ans) => agent.answer(req, ans, session.id)}
+                  onInspectFile={inspectChangedFile}
+                  onOpenFile={openReferencedFile}
+                  onStop={() => agent.stop(session.id)}
+                  onRetryTurn={(idx, prompt) => void handleRetryTurn(session.id, 'primary', idx, prompt)}
+                  onForkTurn={(idx) => void handleForkTurn(session, 'primary', idx)}
+                  isPrimary
                 />
-                <Composer
-                  agent={agent}
-                  continuing
-                  slot="primary"
-                  workdir={realWorkdir}
-                  onOpenMemory={() => setMemoryOpen(true)}
-                  onCompact={() => void handleCompactSession(session.id)}
-                  onNewTask={() => void agent.select(null)}
-                  onToast={onToast}
-                />
-              </div>
+              </>
+            )}
+
+            <div className="composer-dock">
+              {session && session.turns.length > 0 ? (
+                <>
+                  <LiveStepsBar session={session} running={primaryRunning} />
+                  <SessionUsageBar
+                    session={session}
+                    activeModel={agent.model}
+                    priceTable={priceTable}
+                    compacting={compactingId === session.id}
+                    canCompact={!primaryBusy}
+                    onCompact={() => void handleCompactSession(session.id)}
+                  />
+                </>
+              ) : (
+                agent.modelsError && (
+                  <div className="mb-2 flex items-center justify-center gap-2 text-[12px] text-ink-3">
+                    <span className="truncate">{agent.modelsError}</span>
+                    <button
+                      type="button"
+                      className="inline-flex shrink-0 items-center gap-1 font-medium text-ink-2 hover:text-ink"
+                      onClick={() => agent.reloadModels({ slot: 'primary', force: true })}
+                    >
+                      <Icon name="refresh" className="size-3" />
+                      {t('home.refresh')}
+                    </button>
+                  </div>
+                )
+              )}
+              <Composer
+                agent={agent}
+                continuing={Boolean(session && session.turns.length > 0)}
+                slot="primary"
+                workdir={realWorkdir}
+                onOpenMemory={() => setMemoryOpen(true)}
+                onCompact={
+                  session && session.turns.length > 0
+                    ? () => void handleCompactSession(session.id)
+                    : undefined
+                }
+                onNewTask={() => void agent.select(null)}
+                onToast={onToast}
+              />
             </div>
-          )}
+          </div>
         </div>
 
         {/* PARALLEL SPLIT PANE (Mira / Orca style side-by-side multi-agent) */}
         {agent.splitOpen && (
           <div className="cb-wb-pane cb-wb-split-pane">
-            {!splitSession || splitSession.turns.length === 0 ? (
-              <div className="task-empty">
-                <div className="task-empty-column">
-                  <div className="cb-wb-split-intro">
-                    <span className="cb-wb-split-badge">
-                      <Icon name="split" className="size-3.5" />
-                    </span>
-                    <p>{t('wb.splitEmpty')}</p>
-                  </div>
-                  <Composer
-                    agent={agent}
-                    continuing={false}
-                    slot="split"
-                    sessionId={null}
-                    workdir={splitWorkdir}
-                    onOpenMemory={() => setMemoryOpen(true)}
-                    onNewTask={() => void agent.selectSplit(null)}
-                    onToast={onToast}
-                  />
-                  {agent.summaries.filter((s) => !s.archived && s.id !== agent.currentId).length > 0 && (
-                    <div className="mt-3.5 flex flex-wrap justify-center gap-1.5">
-                      {agent.summaries
-                        .filter((s) => !s.archived && s.id !== agent.currentId)
-                        .slice(0, 4)
-                        .map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            className="cb-wb-chip max-w-full"
-                            onClick={() => void agent.selectSplit(s.id)}
-                          >
-                            <span className="max-w-[160px] truncate">{s.title || t('agent.untitled')}</span>
-                          </button>
-                        ))}
+            <div className="task-session">
+              {!splitSession || splitSession.turns.length === 0 ? (
+                <div className="task-empty">
+                  <div className="task-empty-column">
+                    <div className="cb-wb-split-intro">
+                      <span className="cb-wb-split-badge">
+                        <Icon name="split" className="size-3.5" />
+                      </span>
+                      <p>{t('wb.splitEmpty')}</p>
                     </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="task-session">
-                <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-1.5 text-xs text-ink-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-medium">{splitSession.title}</span>
-                    {splitAwaiting && <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>}
+                    {agent.summaries.filter((s) => !s.archived && s.id !== agent.currentId).length > 0 && (
+                      <div className="mt-3.5 flex flex-wrap justify-center gap-1.5">
+                        {agent.summaries
+                          .filter((s) => !s.archived && s.id !== agent.currentId)
+                          .slice(0, 4)
+                          .map((s) => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              className="cb-wb-chip max-w-full"
+                              onClick={() => void agent.selectSplit(s.id)}
+                            >
+                              <span className="max-w-[160px] truncate">{s.title || t('agent.untitled')}</span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="shrink-0 text-ink-3 hover:text-ink"
-                    onClick={() => void agent.selectSplit(null)}
-                  >
-                    + {t('wb.splitNew')}
-                  </button>
                 </div>
-                <Conversation
-                  session={splitSession}
-                  sessionBusy={splitBusy}
-                  onSignIn={onSignIn}
-                  onAnswer={(req, ans) => agent.answer(req, ans, splitSession.id)}
-                  onInspectFile={
-                    splitSession.workdir && splitSession.workdir === effectiveWorkdir ? inspectChangedFile : undefined
-                  }
-                  onOpenFile={
-                    splitSession.workdir && splitSession.workdir === effectiveWorkdir ? openReferencedFile : undefined
-                  }
-                  onStop={() => agent.stop(splitSession.id)}
-                  onRetryTurn={(idx, prompt) => void handleRetryTurn(splitSession.id, 'split', idx, prompt)}
-                  onForkTurn={(idx) => void handleForkTurn(splitSession, 'split', idx)}
-                  isPrimary={false}
-                />
-                <div className="composer-dock">
-                  <LiveStepsBar session={splitSession} running={splitRunning} />
-                  <SessionUsageBar
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-1.5 text-xs text-ink-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate font-medium">{splitSession.title}</span>
+                      {splitAwaiting && <span className="cb-awaiting-pill">{t('status.awaitingBadge')}</span>}
+                    </div>
+                    <button
+                      type="button"
+                      className="shrink-0 text-ink-3 hover:text-ink"
+                      onClick={() => void agent.selectSplit(null)}
+                    >
+                      + {t('wb.splitNew')}
+                    </button>
+                  </div>
+                  <Conversation
                     session={splitSession}
-                    activeModel={agent.splitModel}
-                    priceTable={priceTable}
-                    compacting={compactingId === splitSession.id}
-                    canCompact={!splitBusy}
-                    onCompact={() => void handleCompactSession(splitSession.id)}
+                    sessionBusy={splitBusy}
+                    onSignIn={onSignIn}
+                    onAnswer={(req, ans) => agent.answer(req, ans, splitSession.id)}
+                    onInspectFile={
+                      splitSession.workdir && splitSession.workdir === effectiveWorkdir ? inspectChangedFile : undefined
+                    }
+                    onOpenFile={
+                      splitSession.workdir && splitSession.workdir === effectiveWorkdir ? openReferencedFile : undefined
+                    }
+                    onStop={() => agent.stop(splitSession.id)}
+                    onRetryTurn={(idx, prompt) => void handleRetryTurn(splitSession.id, 'split', idx, prompt)}
+                    onForkTurn={(idx) => void handleForkTurn(splitSession, 'split', idx)}
+                    isPrimary={false}
                   />
-                  <Composer
-                    agent={agent}
-                    continuing
-                    slot="split"
-                    sessionId={splitSession.id}
-                    workdir={splitWorkdir}
-                    onOpenMemory={() => setMemoryOpen(true)}
-                    onCompact={() => void handleCompactSession(splitSession.id)}
-                    onNewTask={() => void agent.selectSplit(null)}
-                    onToast={onToast}
-                  />
-                </div>
+                </>
+              )}
+
+              <div className="composer-dock">
+                {splitSession && splitSession.turns.length > 0 && (
+                  <>
+                    <LiveStepsBar session={splitSession} running={splitRunning} />
+                    <SessionUsageBar
+                      session={splitSession}
+                      activeModel={agent.splitModel}
+                      priceTable={priceTable}
+                      compacting={compactingId === splitSession.id}
+                      canCompact={!splitBusy}
+                      onCompact={() => void handleCompactSession(splitSession.id)}
+                    />
+                  </>
+                )}
+                <Composer
+                  agent={agent}
+                  continuing={Boolean(splitSession && splitSession.turns.length > 0)}
+                  slot="split"
+                  sessionId={splitSession && splitSession.turns.length > 0 ? splitSession.id : null}
+                  workdir={splitWorkdir}
+                  onOpenMemory={() => setMemoryOpen(true)}
+                  onCompact={
+                    splitSession && splitSession.turns.length > 0
+                      ? () => void handleCompactSession(splitSession.id)
+                      : undefined
+                  }
+                  onNewTask={() => void agent.selectSplit(null)}
+                  onToast={onToast}
+                />
               </div>
-            )}
+            </div>
           </div>
         )}
 

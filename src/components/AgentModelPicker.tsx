@@ -281,7 +281,7 @@ export function AgentModelPicker({
           onClose={() => setOpen(false)}
           preferredPlacement="top-start"
           topSafe={52}
-          maxHeight={476}
+          maxHeight={492}
           defaultWidth={592}
           role="dialog"
           className="model-menu cb-mira-popover"
