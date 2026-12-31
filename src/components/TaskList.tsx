@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { isScratchWorkdir, type SessionSummary } from '../agent';
 import { errorText } from '../api';
-import { vendorOf } from '../brands';
+import { HARNESS_LOGO_MAP, vendorOf } from '../brands';
 import { useI18n } from '../i18n';
 import type { Agent } from '../useAgent';
 import { Dialog } from './Dialog';
@@ -12,14 +12,6 @@ import { Logo, type LogoId } from './Logo';
 type MenuAt = { id: string; x: number; y: number };
 type Action = 'pin' | 'rename' | 'archive' | 'delete' | 'split';
 
-const HARNESS_MARK: Record<string, LogoId> = {
-  claude: 'claudecode',
-  codex: 'codex',
-  antigravity: 'antigravity',
-  dsh: 'dsh',
-  pi: 'pi',
-};
-
 function folderLabel(p?: string | null): string | null {
   if (!p) return null;
   const clean = p.replace(/[\\/]+$/, '');
@@ -28,7 +20,9 @@ function folderLabel(p?: string | null): string | null {
 }
 
 function sessionLogo(s: SessionSummary): LogoId | null {
-  if (s.harness && HARNESS_MARK[s.harness]) return HARNESS_MARK[s.harness];
+  if (s.harness && s.harness !== 'builtin' && HARNESS_LOGO_MAP[s.harness]) {
+    return HARNESS_LOGO_MAP[s.harness]!;
+  }
   if (s.model) return vendorOf(s.model).logo;
   return null;
 }

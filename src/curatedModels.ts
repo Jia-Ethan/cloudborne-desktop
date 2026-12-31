@@ -85,14 +85,24 @@ export function canonicalModelLabel(rawId: string, opts?: { compact?: boolean })
   }
   if (lower.startsWith('claude-fable')) return compact ? 'Fable' : 'Claude Fable';
 
-  // Google Gemini
+  // Google Gemini & Antigravity Orchestrator
   if (base === 'gemini-helium' || base === 'gemini-4-helium') {
     return compact ? 'Helium' : 'Gemini Helium';
+  }
+  const geminiBare = base.match(/^gemini-(neon|carbon|hydrogen|argon)$/);
+  if (geminiBare) {
+    const codename = geminiBare[1].charAt(0).toUpperCase() + geminiBare[1].slice(1);
+    return compact ? codename : `Gemini ${codename}`;
   }
   const gemini4 = base.match(/^gemini-4-(neon|carbon|hydrogen|argon)$/);
   if (gemini4) {
     const codename = gemini4[1].charAt(0).toUpperCase() + gemini4[1].slice(1);
     return compact ? `4 ${codename}` : `Gemini 4 ${codename}`;
+  }
+  const orchMatch = base.match(/^orchestrator-(neon|carbon|hydrogen|helium)$/);
+  if (orchMatch) {
+    const codename = orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1);
+    return `Orchestrator (${codename})`;
   }
 
   // xAI Grok
@@ -369,7 +379,7 @@ export function curateVendorModels(vendorId: string, rawIds: string[]): string[]
   return picked;
 }
 
-/** Curates and groups flat model IDs into ordered vendor sections for ModelMenu. */
+/** Curates and groups flat model IDs into ordered vendor sections for legacy curated views. */
 export function groupCuratedModels(models: string[]): CuratedVendorGroup[] {
   const byVendor = new Map<string, string[]>();
   for (const id of models) {
@@ -396,6 +406,88 @@ export function groupCuratedModels(models: string[]): CuratedVendorGroup[] {
       models: curated,
     });
   }
+  return groups;
+}
+
+/**
+ * Groups ALL available models by vendor without dropping non-flagship variants,
+ * pinning flagship models at the top of each vendor group and supporting instant search.
+ */
+export function groupAllVendorModels(
+  models: readonly string[],
+  opts?: {
+    query?: string;
+    recommended?: readonly string[];
+    preferredVendor?: string | null;
+  },
+): CuratedVendorGroup[] {
+  const q = (opts?.query ?? '').trim().toLowerCase();
+  const recommendedSet = new Set(opts?.recommended ?? []);
+  const seen = new Set<string>();
+  const byVendor = new Map<string, string[]>();
+
+  for (const raw of models) {
+    const id = raw.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const v = vendorOf(id).id;
+    const bucket = byVendor.get(v) ?? [];
+    bucket.push(id);
+    byVendor.set(v, bucket);
+  }
+
+  const preferredVendor = opts?.preferredVendor ?? null;
+  const sortedVendors = [...byVendor.keys()].sort((a, b) => {
+    if (preferredVendor) {
+      if (a === preferredVendor && b !== preferredVendor) return -1;
+      if (b === preferredVendor && a !== preferredVendor) return 1;
+    }
+    return (VENDOR_RANK[a] ?? 99) - (VENDOR_RANK[b] ?? 99);
+  });
+
+  const groups: CuratedVendorGroup[] = [];
+  for (const vendorId of sortedVendors) {
+    const rawList = byVendor.get(vendorId) ?? [];
+    if (rawList.length === 0) continue;
+    const meta = brandOf(vendorId);
+    const vendorName = meta.name || (vendorId === 'other' ? 'Other' : vendorId);
+
+    // Pin flagships at top of this vendor group (preserving explicit backend recommended list or local flagship curation)
+    const explicitTop = rawList.filter((id) => recommendedSet.has(id));
+    const localTop = explicitTop.length > 0 ? explicitTop : curateVendorModels(vendorId, rawList);
+    const topSet = new Set(localTop);
+
+    const rest = rawList
+      .filter((id) => !topSet.has(id))
+      .sort((a, b) => {
+        const aMini = /mini|nano|lite|haiku/i.test(a) ? 1 : 0;
+        const bMini = /mini|nano|lite|haiku/i.test(b) ? 1 : 0;
+        if (aMini !== bMini) return aMini - bMini;
+        return compareVersionsDesc(a, b);
+      });
+
+    const ordered = [...localTop, ...rest].filter((id) => {
+      if (!q) return true;
+      const fullLabel = canonicalModelLabel(id).toLowerCase();
+      const shortLabel = canonicalModelLabel(id, { compact: true }).toLowerCase();
+      return (
+        id.toLowerCase().includes(q) ||
+        fullLabel.includes(q) ||
+        shortLabel.includes(q) ||
+        vendorName.toLowerCase().includes(q) ||
+        vendorId.toLowerCase().includes(q)
+      );
+    });
+
+    if (ordered.length === 0) continue;
+    groups.push({
+      vendorId,
+      vendorName,
+      logo: meta.logo,
+      models: ordered,
+    });
+  }
+
   return groups;
 }
 

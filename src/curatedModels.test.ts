@@ -3,6 +3,7 @@ import {
   canonicalModelLabel,
   curatePlazaModels,
   curateVendorModels,
+  groupAllVendorModels,
   groupCuratedModels,
   modelTagOf,
 } from './curatedModels';
@@ -140,5 +141,49 @@ describe('curatedModels', () => {
         (m) => m.name,
       ),
     ).toHaveLength(1);
+  });
+
+  it('groupAllVendorModels keeps ALL models grouped by vendor with flagships pinned first and instant search', () => {
+    const models = [
+      'claude-3-7-sonnet-20250219',
+      'claude-opus-4-6',
+      'claude-sonnet-5-6',
+      'claude-opus-5-6',
+      'gpt-5.3-codex',
+      'gpt-5.4',
+      'gpt-6.3-mini',
+      'gpt-6.3-astra',
+      'gpt-6.2-sol',
+      'gemini-2.5-pro',
+      'gemini-4-carbon',
+      'gemini-helium',
+      'orchestrator-neon',
+    ];
+    const groups = groupAllVendorModels(models, { preferredVendor: 'anthropic' });
+    expect(groups.map((g) => g.vendorId)).toEqual(['anthropic', 'openai', 'gemini']);
+    // Flagships pinned first, but NO models dropped!
+    expect(groups[0]!.models).toEqual([
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
+      'claude-opus-4-6',
+      'claude-3-7-sonnet-20250219',
+    ]);
+    expect(groups[1]!.models[0]).toBe('gpt-6.3-astra');
+    expect(groups[1]!.models[1]).toBe('gpt-6.2-sol');
+    expect(groups[1]!.models).toContain('gpt-5.3-codex');
+    expect(groups[1]!.models).toContain('gpt-5.4');
+    expect(groups[2]!.models[0]).toBe('gemini-helium');
+    expect(groups[2]!.models).toContain('gemini-4-carbon');
+    expect(groups[2]!.models).toContain('orchestrator-neon');
+    expect(canonicalModelLabel('orchestrator-neon')).toBe('Orchestrator (Neon)');
+
+    // Search matches canonical label, raw ID, and vendor name
+    const filtered = groupAllVendorModels(models, { query: '5.3 codex' });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]!.models).toEqual(['gpt-5.3-codex']);
+
+    const byVendorSearch = groupAllVendorModels(models, { query: 'claude' });
+    expect(byVendorSearch).toHaveLength(1);
+    expect(byVendorSearch[0]!.models).toHaveLength(4);
   });
 });

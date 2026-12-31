@@ -1,4 +1,11 @@
-import type { Attachment, Effort, PermissionMode, QueuedSteerItem, TextAttachment } from './agent';
+import type {
+  Attachment,
+  CredentialSelection,
+  Effort,
+  PermissionMode,
+  QueuedSteerItem,
+  TextAttachment,
+} from './agent';
 
 export const MAX_ATTACHMENTS_PER_TURN = 4;
 export const MAX_TEXT_ATTACHMENTS_PER_TURN = 6;
@@ -10,6 +17,7 @@ export interface SteerRoutingSnapshot {
   workdir: string | null;
   clarify: boolean;
   permissionMode?: PermissionMode;
+  credential?: CredentialSelection;
   slot: 'primary' | 'split';
 }
 

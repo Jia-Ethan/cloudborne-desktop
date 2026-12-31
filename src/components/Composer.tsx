@@ -18,11 +18,10 @@ import {
 } from '../slashCommands';
 import { MAX_ATTACHMENTS_PER_TURN, MAX_TEXT_ATTACHMENTS_PER_TURN } from '../steerQueue';
 import type { Agent } from '../useAgent';
-import { CloudborneCodeGlyph } from './CloudborneCodeHero';
+import { AgentModelPicker } from './AgentModelPicker';
 import { FloatingMenu } from './FloatingMenu';
 import { Icon, type IconName } from './Icon';
-import { Logo, type LogoId } from './Logo';
-import { ModelMenu } from './ModelMenu';
+import { EffortPicker } from './ModelMenu';
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 128 * 1024;
@@ -38,15 +37,6 @@ const TEXT_EXTENSIONS = new Set([
 
 const FILE_ACCEPT =
   'image/*,.txt,.md,.mdx,.json,.jsonl,.yaml,.yml,.toml,.csv,.tsv,.xml,.log,.ts,.tsx,.js,.jsx,.py,.rs,.go,.java,.kt,.swift,.rb,.c,.cpp,.h,.css,.html,.sql,.sh,.zsh,.vue,.svelte';
-
-const HARNESS_LOGO: Record<string, LogoId> = {
-  builtin: 'cloudborne',
-  dsh: 'dsh',
-  claude: 'claudecode',
-  codex: 'codex',
-  antigravity: 'antigravity',
-  pi: 'pi',
-};
 
 const PERMISSION_META: Record<
   PermissionMode,
@@ -186,7 +176,6 @@ export function Composer({
   // Pin new-task drafts to the directory where `@file` mentions were chosen so another pane's Event::session cannot silently retarget them (H01).
   const composerWorkdir = !targetSessionId && pinnedDraftWorkdir !== undefined ? pinnedDraftWorkdir : workdir;
   const [dropping, setDropping] = useState(false);
-  const [harnessMenu, setHarnessMenu] = useState(false);
   const [permMenu, setPermMenu] = useState(false);
   const [mention, setMention] = useState<MentionMatch | null>(null);
   const [mentionState, setMentionState] = useState<{ key: string | null; files: string[]; loading: boolean }>({
@@ -198,7 +187,6 @@ export function Composer({
   const [slash, setSlash] = useState<SlashMatch | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const mentionReqRef = useRef(0);
-  const harnessTriggerRef = useRef<HTMLButtonElement>(null);
   const permTriggerRef = useRef<HTMLButtonElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -329,7 +317,6 @@ export function Composer({
   const hasInput = draft.trim() !== '' || images.length > 0 || textFiles.length > 0;
   const canSend = !running && !bindingWorkdir && !!slotModel && hasInput;
   const canSteer = running && !bindingWorkdir && !!targetSessionId && hasInput;
-  const availableHarnesses = agent.harnesses.filter((h) => h.installed || h.builtin || h.id === activeHarness);
 
   const addFiles = async (fileList: FileList | File[]) => {
     const incoming = [...fileList];
@@ -458,11 +445,6 @@ export function Composer({
     if (await agent.recallIntoDraft(targetSessionId, steerId)) textareaRef.current?.focus();
   };
 
-  const activeHarnessInfo =
-    agent.harnesses.find((h) => h.id === activeHarness) ?? {
-      id: 'builtin',
-      name: t('wb.harnessBuiltin'),
-    };
   const activePerm = PERMISSION_META[agent.permissionMode];
 
   return (
@@ -772,73 +754,22 @@ export function Composer({
             }}
           />
 
-          {/* Multi-Agent Harness Picker Pill */}
-          <div className="cb-picker-wrap cb-picker-harness">
-            <button
-              ref={harnessTriggerRef}
-              type="button"
-              className={`model-trigger ${activeHarness === 'builtin' ? 'cb-harness-builtin' : ''}`}
-              aria-haspopup="menu"
-              aria-expanded={harnessMenu}
-              title={activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
-              disabled={running}
-              onClick={() => setHarnessMenu((v) => !v)}
-            >
-              {activeHarness === 'builtin' ? (
-                <CloudborneCodeGlyph running={running} className="size-4" />
-              ) : (
-                <Logo id={HARNESS_LOGO[activeHarness] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-              )}
-              <span className="cb-harness-label min-w-0 truncate">
-                {activeHarness === 'builtin' ? t('wb.harnessBuiltin') : activeHarnessInfo.name}
-              </span>
-              {availableHarnesses.length > 1 && <Icon name="chevronDown" className="size-3 shrink-0" />}
-            </button>
-            <FloatingMenu
-              open={harnessMenu && availableHarnesses.length > 1}
-              anchorRef={harnessTriggerRef}
-              onClose={() => setHarnessMenu(false)}
-              preferredPlacement="top-start"
-              topSafe={56}
-              maxHeight={320}
-              defaultWidth={216}
-              className="model-menu"
-              ariaLabel={t('wb.harnessLabel')}
-            >
-              <div className="menu-label">{t('wb.harnessLabel')}</div>
-              {availableHarnesses
-                .filter((h) => h.installed || h.builtin)
-                .map((h) => (
-                  <button
-                    key={h.id}
-                    type="button"
-                    className="menu-item"
-                    onClick={() => {
-                      if (onHarnessChange) onHarnessChange(h.id);
-                      else agent.setSessionHarness(targetSessionId, slot, h.id);
-                      setHarnessMenu(false);
-                    }}
-                  >
-                    {h.id === 'builtin' ? (
-                      <CloudborneCodeGlyph className="size-4" />
-                    ) : (
-                      <Logo id={HARNESS_LOGO[h.id] ?? 'cloudborne'} className="size-3.5 shrink-0" />
-                    )}
-                    <span className="flex-1 truncate">
-                      {h.id === 'builtin' ? t('wb.harnessBuiltin') : h.name}
-                    </span>
-                    {h.id === activeHarness && <Icon name="check" className="size-3.5 shrink-0" />}
-                  </button>
-                ))}
-            </FloatingMenu>
-          </div>
-
-          <ModelMenu
+          {/* Mira-Aligned Unified Agent + Credential + Model Picker Pill */}
+          <AgentModelPicker
             agent={agent}
+            slot={slot}
+            sessionId={targetSessionId}
+            running={running}
+            harnessOverride={harnessOverride}
+            onHarnessChange={onHarnessChange}
             modelsOverride={slotModels}
             modelOverride={slotModel}
             onModelChange={selectSlotModel}
+            onToast={onToast}
           />
+
+          {/* Standalone 7-Tier Reasoning Depth Picker Pill */}
+          <EffortPicker agent={agent} />
 
           {/* Three-Tier Agent Permission Picker Pill */}
           <div className="cb-picker-wrap cb-picker-perm">

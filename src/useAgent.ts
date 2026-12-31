@@ -4,17 +4,24 @@ import {
   applyEvent,
   applyEvents,
   confirmsTurnPersistence,
+  credentialCacheKey,
+  DEFAULT_CREDENTIAL,
   isScratchPath,
   isTurnAwaitingInput,
+  normalizeCredentialSelection,
   normalizeEffort,
   type AgentEvent,
   type AgentModels,
   type Attachment,
   type CompactSessionResult,
+  type CredentialKind,
+  type CredentialSelection,
+  type CustomApiKeyProfile,
   type Effort,
   type HarnessInfo,
   type PermissionMode,
   type QueuedSteerItem,
+  type SaveCustomApiKeyInput,
   type Session,
   type SessionPatch,
   type SessionSummary,
@@ -34,6 +41,7 @@ const MODEL_KEY = 'cloudborne.agent.model';
 const SPLIT_MODEL_KEY = 'cloudborne.agent.splitModel';
 const HARNESS_KEY = 'cloudborne.agent.harness';
 const SPLIT_HARNESS_KEY = 'cloudborne.agent.splitHarness';
+const CREDENTIAL_KEY = 'cloudborne.agent.cred';
 const WORKDIR_KEY = 'cloudborne.agent.workdir';
 const RECENT_WORKDIRS_KEY = 'cloudborne.agent.recentDirs';
 const CLARIFY_KEY = 'cloudborne.agent.clarify';
@@ -148,13 +156,79 @@ export function loadRecentWorkdirs(accountKey: string | number | null): string[]
 }
 
 const FALLBACK_HARNESSES: HarnessInfo[] = [
-  { id: 'builtin', name: 'Cloudborne Code', installed: true, builtin: true },
-  { id: 'dsh', name: 'DSH', installed: false },
-  { id: 'claude', name: 'Claude Code', installed: false },
-  { id: 'codex', name: 'Codex', installed: false },
-  { id: 'antigravity', name: 'Antigravity', installed: false },
-  { id: 'pi', name: 'Pi', installed: false },
+  { id: 'builtin', name: 'Cloudborne Code', installed: true, builtin: true, supports_local_account: false },
+  { id: 'claude', name: 'Claude Code', installed: false, supports_local_account: true },
+  { id: 'codex', name: 'Codex', installed: false, supports_local_account: true },
+  { id: 'antigravity', name: 'Antigravity', installed: false, supports_local_account: true },
+  { id: 'dsh', name: 'DSH', installed: false, supports_local_account: true },
+  { id: 'grok', name: 'Grok Build', installed: false, supports_local_account: true },
+  { id: 'kimi', name: 'Kimi Code', installed: false, supports_local_account: true },
+  { id: 'pi', name: 'Pi', installed: false, supports_local_account: true },
+  { id: 'qwen', name: 'Qwen Code', installed: false, supports_local_account: true },
+  { id: 'zcode', name: 'ZCode', installed: false, supports_local_account: true },
+  { id: 'opencode', name: 'OpenCode', installed: false, supports_local_account: true },
 ];
+
+export function loadScopedCredentialForHarness(
+  accountKey: string | number | null,
+  station: string,
+  harness: string,
+  validKeyIds?: ReadonlySet<string>,
+): CredentialSelection {
+  if (harness === 'builtin') {
+    const rawBuiltin = readRawCredential(accountKey, station, harness);
+    return normalizeCredentialSelection(rawBuiltin, { supportsLocal: false, validKeyIds });
+  }
+  const raw = readRawCredential(accountKey, station, harness);
+  return normalizeCredentialSelection(raw, { supportsLocal: true, validKeyIds });
+}
+
+function readRawCredential(
+  accountKey: string | number | null,
+  station: string,
+  harness: string,
+): Partial<CredentialSelection> | null {
+  try {
+    const raw =
+      (accountKey ? localStorage.getItem(`${CREDENTIAL_KEY}.${accountKey}.${harness}`) : null) ??
+      localStorage.getItem(`${CREDENTIAL_KEY}.${station}.${harness}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as Partial<CredentialSelection>;
+  } catch {
+    return null;
+  }
+}
+
+export function saveScopedCredentialForHarness(
+  accountKey: string | number | null,
+  station: string,
+  harness: string,
+  cred: CredentialSelection,
+): void {
+  try {
+    const serialized = JSON.stringify(cred);
+    if (accountKey) localStorage.setItem(`${CREDENTIAL_KEY}.${accountKey}.${harness}`, serialized);
+    localStorage.setItem(`${CREDENTIAL_KEY}.${station}.${harness}`, serialized);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function credentialFromSession(
+  s: Pick<Session, 'harness' | 'credential_kind' | 'credential_key_id'> | null | undefined,
+  fallbackHarness: string,
+  validKeyIds?: ReadonlySet<string>,
+): CredentialSelection | null {
+  if (!s || !s.credential_kind) return null;
+  const effectiveHarness = s.harness ?? fallbackHarness;
+  return normalizeCredentialSelection(
+    {
+      kind: s.credential_kind as CredentialKind,
+      key_id: s.credential_key_id ?? null,
+    },
+    { supportsLocal: effectiveHarness !== 'builtin', validKeyIds },
+  );
+}
 
 /** What the composer holds before it is sent. */
 export interface Draft {
@@ -179,9 +253,14 @@ function stationOf(accountKey: string | number | null): string {
   return 'cn';
 }
 
-/** Checks whether an explicit session model is still served (including legacy non-curated models in `all_models`). */
-export function isSessionModelAvailable(m: AgentModels, candidate: string | null | undefined): candidate is string {
-  if (!candidate) return false;
+/** Checks whether an explicit session model is still served (including legacy non-curated models in `all_models` or custom BYOK/local IDs). */
+export function isSessionModelAvailable(
+  m: AgentModels,
+  candidate: string | null | undefined,
+  allowArbitrary = false,
+): candidate is string {
+  if (!candidate || !candidate.trim()) return false;
+  if (allowArbitrary) return true;
   const pool = m.all_models && m.all_models.length > 0 ? m.all_models : m.models;
   return pool.includes(candidate);
 }
@@ -209,15 +288,24 @@ export function resolveCatalogModel(opts: {
   saved?: string | null;
   current?: string | null;
   isNewTask?: boolean;
+  allowArbitrary?: boolean;
 }): string {
-  const { catalog, sessionPreferred, sessionMatches = true, saved, current, isNewTask = false } = opts;
-  if (!isNewTask && sessionMatches && isSessionModelAvailable(catalog, sessionPreferred)) {
+  const {
+    catalog,
+    sessionPreferred,
+    sessionMatches = true,
+    saved,
+    current,
+    isNewTask = false,
+    allowArbitrary = false,
+  } = opts;
+  if (!isNewTask && sessionMatches && isSessionModelAvailable(catalog, sessionPreferred, allowArbitrary)) {
     return sessionPreferred;
   }
-  if (saved && isSessionModelAvailable(catalog, saved)) {
+  if (saved && isSessionModelAvailable(catalog, saved, allowArbitrary)) {
     return saved;
   }
-  if (!isNewTask && current && catalog.models.includes(current)) {
+  if (!isNewTask && current && (allowArbitrary ? Boolean(current.trim()) : catalog.models.includes(current))) {
     return current;
   }
   return pickPreferredDefaultModel(catalog);
@@ -302,6 +390,7 @@ export interface PendingAgentStepUp {
   model: string;
   effort: Effort;
   harness: string;
+  credential: CredentialSelection;
   workdir: string | null;
   useWorktree: boolean;
   clarify: boolean;
@@ -312,12 +401,13 @@ export interface PendingAgentStepUp {
   fromQueueEntry?: SteerQueueEntry;
 }
 
-/** A slot may change harness and open New Task before React renders either change. */
+/** A slot may change harness/credential and open New Task before React renders either change. */
 function useModelCatalog(
   slot: 'primary' | 'split',
   station: string,
   accountKeyRef: { current: string | number | null },
   sessionIdRef: { current: string | null },
+  validKeyIdsRef: { current: ReadonlySet<string> | undefined },
 ) {
   const split = slot === 'split';
   const [harness, setHarness] = useState(() =>
@@ -325,21 +415,40 @@ function useModelCatalog(
     localStorage.getItem(`${HARNESS_KEY}.${station}`) || 'builtin',
   );
   const harnessRef = useRef(harness);
+  const [credential, setCredential] = useState<CredentialSelection>(() =>
+    loadScopedCredentialForHarness(accountKeyRef.current, station, harness, validKeyIdsRef.current),
+  );
+  const credentialRef = useRef<CredentialSelection>(credential);
   const [model, setModel] = useState('');
   const [error, setError] = useState('');
-  const [loaded, setLoaded] = useState<{ harness: string; catalog: AgentModels } | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [loaded, setLoaded] = useState<{ harness: string; credKey: string; catalog: AgentModels } | null>(null);
   const loadedRef = useRef(loaded);
   const request = useRef(0);
   const loading = useRef(false);
 
-  const savedModel = useCallback((key: string, target: string) => {
+  const savedModel = useCallback((key: string, target: string, cred: CredentialSelection) => {
     const scope = accountKeyRef.current;
-    const scopedPrimary = scope ? localStorage.getItem(`${MODEL_KEY}.${scope}.${target}`) : null;
-    const primary = scopedPrimary ?? localStorage.getItem(`${MODEL_KEY}.${key}.${target}`);
+    const cKey = credentialCacheKey(cred);
+    const isCloudborne = cred.kind === 'cloudborne';
+    const scopedByCred = scope ? localStorage.getItem(`${MODEL_KEY}.${scope}.${target}.${cKey}`) : null;
+    const stationByCred = localStorage.getItem(`${MODEL_KEY}.${key}.${target}.${cKey}`);
+    if (!isCloudborne) {
+      if (split) {
+        const scopedSplitCred = scope ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${scope}.${target}.${cKey}`) : null;
+        return scopedSplitCred ?? localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}.${cKey}`) ?? scopedByCred ?? stationByCred;
+      }
+      return scopedByCred ?? stationByCred;
+    }
+    const scopedPrimary = scopedByCred ?? (scope ? localStorage.getItem(`${MODEL_KEY}.${scope}.${target}`) : null);
+    const primary = scopedPrimary ?? stationByCred ?? localStorage.getItem(`${MODEL_KEY}.${key}.${target}`);
     if (split) {
-      const scopedSplit = scope ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${scope}.${target}`) : null;
+      const scopedSplit =
+        (scope ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${scope}.${target}.${cKey}`) : null) ??
+        (scope ? localStorage.getItem(`${SPLIT_MODEL_KEY}.${scope}.${target}`) : null);
       return (
         scopedSplit ??
+        localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}.${cKey}`) ??
         localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}.${target}`) ??
         primary ??
         localStorage.getItem(`${SPLIT_MODEL_KEY}.${key}`) ??
@@ -349,37 +458,74 @@ function useModelCatalog(
     return primary ?? localStorage.getItem(`${MODEL_KEY}.${key}`) ?? localStorage.getItem(MODEL_KEY);
   }, [split, accountKeyRef]);
 
-  const reset = useCallback((target: string) => {
+  const reset = useCallback((target: string, nextCred?: CredentialSelection) => {
     request.current++;
     loading.current = false;
+    setIsLoading(false);
     harnessRef.current = target;
     setHarness(target);
+    const resolvedCred =
+      nextCred ??
+      loadScopedCredentialForHarness(
+        accountKeyRef.current,
+        stationOf(accountKeyRef.current),
+        target,
+        validKeyIdsRef.current,
+      );
+    credentialRef.current = resolvedCred;
+    setCredential(resolvedCred);
     loadedRef.current = null;
     setLoaded(null);
     setModel('');
     setError('');
-  }, []);
+  }, [accountKeyRef, validKeyIdsRef]);
 
-  const catalogFor = useCallback((target: string) => {
+  const catalogFor = useCallback((target: string, cred: CredentialSelection) => {
     const current = loadedRef.current;
-    return current?.harness === target ? current.catalog : null;
+    return current?.harness === target && current.credKey === credentialCacheKey(cred)
+      ? current.catalog
+      : null;
   }, []);
 
   const reload = useCallback(
-    (target: string, key: string, preferred?: string | null, expectedSession?: string | null) => {
-      if (target !== harnessRef.current) reset(target);
+    (
+      target: string,
+      key: string,
+      preferred?: string | null,
+      expectedSession?: string | null,
+      credOverride?: CredentialSelection | null,
+      forceRefresh?: boolean,
+    ) => {
+      const effectiveCred = normalizeCredentialSelection(
+        credOverride ??
+          (target === harnessRef.current
+            ? credentialRef.current
+            : loadScopedCredentialForHarness(accountKeyRef.current, key, target, validKeyIdsRef.current)),
+        { supportsLocal: target !== 'builtin', validKeyIds: validKeyIdsRef.current },
+      );
+      const nextCredKey = credentialCacheKey(effectiveCred);
+      if (target !== harnessRef.current || nextCredKey !== credentialCacheKey(credentialRef.current)) {
+        reset(target, effectiveCred);
+      }
       if (preferred) setModel(preferred);
       const id = ++request.current;
       loading.current = true;
+      setIsLoading(true);
       setError('');
-      agentApi.models(target).then((catalog) => {
+      const callPromise =
+        effectiveCred.kind === 'cloudborne' && !forceRefresh
+          ? agentApi.models(target)
+          : agentApi.models(target, effectiveCred, forceRefresh);
+      callPromise.then((catalog) => {
         if (id !== request.current) return;
         loading.current = false;
-        loadedRef.current = { harness: target, catalog };
+        setIsLoading(false);
+        loadedRef.current = { harness: target, credKey: nextCredKey, catalog };
         setLoaded(loadedRef.current);
         const matches = expectedSession === undefined || sessionIdRef.current === expectedSession;
-        const saved = savedModel(key, target);
+        const saved = savedModel(key, target, effectiveCred);
         const isNewTask = expectedSession === null && !preferred;
+        const allowArbitrary = effectiveCred.kind === 'api_key' || effectiveCred.kind === 'local';
         setModel((cur) =>
           resolveCatalogModel({
             catalog,
@@ -388,49 +534,74 @@ function useModelCatalog(
             saved,
             current: cur,
             isNewTask,
+            allowArbitrary,
           }),
         );
       }).catch((e) => {
         if (id !== request.current) return;
         loading.current = false;
+        setIsLoading(false);
         setError(errorText(e, ''));
       });
     },
-    [reset, savedModel, sessionIdRef],
+    [reset, savedModel, sessionIdRef, accountKeyRef, validKeyIdsRef],
   );
 
   const newTask = useCallback((target: string, key: string) => {
-    const catalog = catalogFor(target);
+    const targetCred = loadScopedCredentialForHarness(accountKeyRef.current, key, target, validKeyIdsRef.current);
+    const catalog = catalogFor(target, targetCred);
     if (!catalog) {
       setModel('');
-      reload(target, key, null, null);
+      reload(target, key, null, null, targetCred);
       return;
     }
     // A late legacy-session response must not overwrite the new task's selection.
     request.current++;
     loading.current = false;
-    const saved = savedModel(key, target);
+    setIsLoading(false);
+    credentialRef.current = targetCred;
+    setCredential(targetCred);
+    const saved = savedModel(key, target, targetCred);
+    const allowArbitrary = targetCred.kind === 'api_key' || targetCred.kind === 'local';
     setModel((cur) =>
       resolveCatalogModel({
         catalog,
         saved,
         current: cur,
         isNewTask: true,
+        allowArbitrary,
       }),
     );
-  }, [catalogFor, reload, savedModel]);
+  }, [catalogFor, reload, savedModel, accountKeyRef, validKeyIdsRef]);
 
-  const catalogForSteer = useCallback((target: string, key: string) => {
+  const catalogForSteer = useCallback((target: string, key: string, cred?: CredentialSelection) => {
+    const targetCred = cred ?? credentialRef.current;
     // An off-screen session uses its frozen route. Never change the visible slot for it.
-    if (target !== harnessRef.current) return null;
-    const catalog = catalogFor(target);
-    if (!catalog && !loading.current) reload(target, key);
+    if (target !== harnessRef.current || credentialCacheKey(targetCred) !== credentialCacheKey(credentialRef.current)) {
+      return null;
+    }
+    const catalog = catalogFor(target, targetCred);
+    if (!catalog && !loading.current) reload(target, key, undefined, undefined, targetCred);
     return catalog;
   }, [catalogFor, reload]);
 
   return {
-    harness, harnessRef, model, setModel, error, reset, reload, newTask, catalogForSteer,
-    models: loaded?.harness === harness ? loaded.catalog : null,
+    harness,
+    harnessRef,
+    credential,
+    credentialRef,
+    model,
+    setModel,
+    error,
+    isLoading,
+    reset,
+    reload,
+    newTask,
+    catalogForSteer,
+    models:
+      loaded?.harness === harness && loaded.credKey === credentialCacheKey(credential)
+        ? loaded.catalog
+        : null,
   };
 }
 
@@ -443,6 +614,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const [splitOpen, setSplitOpen] = useState(false);
 
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>(FALLBACK_HARNESSES);
+  const [customKeys, setCustomKeys] = useState<CustomApiKeyProfile[]>([]);
+  const validKeyIdsRef = useRef<ReadonlySet<string> | undefined>(undefined);
+  const [, setCredRev] = useState(0);
   const [workdir, setWorkdirState] = useState<string | null>(() => loadScopedWorkdir(accountKey));
   const [recentWorkdirs, setRecentWorkdirs] = useState<string[]>(() => loadRecentWorkdirs(accountKey));
   const [clarify, setClarifyState] = useState<boolean>(() => loadClarifyPref(accountKey));
@@ -483,14 +657,35 @@ export function useAgent(lang: string, accountKey: string | number | null) {
   const accountKeyRef = useRef(accountKey);
   accountKeyRef.current = accountKey;
   const {
-    harness, harnessRef, models, model, error: modelsError, setModel: setModelState,
-    reload: reloadModels, reset: resetModels, newTask: newTaskModels, catalogForSteer: primaryCatalogForSteer,
-  } = useModelCatalog('primary', st, accountKeyRef, currentIdRef);
+    harness,
+    harnessRef,
+    credential,
+    credentialRef,
+    models,
+    model,
+    error: modelsError,
+    isLoading: modelsLoading,
+    setModel: setModelState,
+    reload: reloadModels,
+    reset: resetModels,
+    newTask: newTaskModels,
+    catalogForSteer: primaryCatalogForSteer,
+  } = useModelCatalog('primary', st, accountKeyRef, currentIdRef, validKeyIdsRef);
   const {
-    harness: splitHarness, harnessRef: splitHarnessRef, models: splitModels, model: splitModel,
-    error: splitModelsError, setModel: setSplitModelState, reload: reloadSplitModels,
-    reset: resetSplitModels, newTask: newSplitTaskModels, catalogForSteer: splitCatalogForSteer,
-  } = useModelCatalog('split', st, accountKeyRef, splitIdRef);
+    harness: splitHarness,
+    harnessRef: splitHarnessRef,
+    credential: splitCredential,
+    credentialRef: splitCredentialRef,
+    models: splitModels,
+    model: splitModel,
+    error: splitModelsError,
+    isLoading: splitModelsLoading,
+    setModel: setSplitModelState,
+    reload: reloadSplitModels,
+    reset: resetSplitModels,
+    newTask: newSplitTaskModels,
+    catalogForSteer: splitCatalogForSteer,
+  } = useModelCatalog('split', st, accountKeyRef, splitIdRef, validKeyIdsRef);
 
   const genRef = useRef(0);
   const primarySelectSeqRef = useRef(0);
@@ -653,6 +848,15 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
     if (accountKey === null) return;
 
+    Promise.resolve()
+      .then(() => agentApi.listCustomKeys())
+      .then((keys) => {
+        if (gen !== genRef.current || !Array.isArray(keys)) return;
+        validKeyIdsRef.current = new Set(keys.map((k) => k.id));
+        setCustomKeys(keys);
+      })
+      .catch(() => {});
+
     agentApi
       .harnesses()
       .then((list) => {
@@ -680,29 +884,60 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     reloadSplitModels(savedSplitHarness, nextStation, null, null);
   }, [accountKey, reloadModels, reloadSplitModels, resetModels, resetSplitModels, setDrafts, harnessRef, splitHarnessRef]);
 
+  const refreshHarnesses = useCallback(async (): Promise<HarnessInfo[]> => {
+    try {
+      const list = await agentApi.harnesses();
+      if (Array.isArray(list) && list.length > 0) {
+        setHarnesses(list);
+        return list;
+      }
+    } catch {
+      /* ignore */
+    }
+    return harnesses;
+  }, [harnesses]);
+
+  const getCredentialFor = useCallback(
+    (targetHarness: string): CredentialSelection => {
+      const scope = accountKeyRef.current;
+      return loadScopedCredentialForHarness(scope, stationOf(scope), targetHarness, validKeyIdsRef.current);
+    },
+    [],
+  );
+
   const setModel = useCallback(
     (m: string) => {
       const scope = accountKeyRef.current;
       const sKey = stationOf(scope);
       const hKey = harnessRef.current;
-      if (scope) localStorage.setItem(`${MODEL_KEY}.${scope}.${hKey}`, m);
-      localStorage.setItem(`${MODEL_KEY}.${sKey}.${hKey}`, m);
-      localStorage.setItem(`${MODEL_KEY}.${sKey}`, m);
-      localStorage.setItem(MODEL_KEY, m);
+      const cKey = credentialCacheKey(credentialRef.current);
+      if (scope) localStorage.setItem(`${MODEL_KEY}.${scope}.${hKey}.${cKey}`, m);
+      localStorage.setItem(`${MODEL_KEY}.${sKey}.${hKey}.${cKey}`, m);
+      if (credentialRef.current.kind === 'cloudborne') {
+        if (scope) localStorage.setItem(`${MODEL_KEY}.${scope}.${hKey}`, m);
+        localStorage.setItem(`${MODEL_KEY}.${sKey}.${hKey}`, m);
+        localStorage.setItem(`${MODEL_KEY}.${sKey}`, m);
+        localStorage.setItem(MODEL_KEY, m);
+      }
       setModelState(m);
     },
-    [harnessRef, setModelState],
+    [harnessRef, credentialRef, setModelState],
   );
 
   const setSplitModel = useCallback((m: string) => {
     const scope = accountKeyRef.current;
     const sKey = stationOf(scope);
     const hKey = splitHarnessRef.current;
-    if (scope) localStorage.setItem(`${SPLIT_MODEL_KEY}.${scope}.${hKey}`, m);
-    localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}`, m);
-    localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}`, m);
+    const cKey = credentialCacheKey(splitCredentialRef.current);
+    if (scope) localStorage.setItem(`${SPLIT_MODEL_KEY}.${scope}.${hKey}.${cKey}`, m);
+    localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}.${cKey}`, m);
+    if (splitCredentialRef.current.kind === 'cloudborne') {
+      if (scope) localStorage.setItem(`${SPLIT_MODEL_KEY}.${scope}.${hKey}`, m);
+      localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}.${hKey}`, m);
+      localStorage.setItem(`${SPLIT_MODEL_KEY}.${sKey}`, m);
+    }
     setSplitModelState(m);
-  }, [splitHarnessRef, setSplitModelState]);
+  }, [splitHarnessRef, splitCredentialRef, setSplitModelState]);
 
   const setEffort = useCallback((e: Effort) => {
     const next = normalizeEffort(e);
@@ -712,18 +947,22 @@ export function useAgent(lang: string, accountKey: string | number | null) {
 
   const setHarness = useCallback(
     (next: string) => {
-      const sKey = stationOf(accountKeyRef.current);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
       localStorage.setItem(`${HARNESS_KEY}.${sKey}`, next);
-      reloadModels(next, sKey);
+      const nextCred = loadScopedCredentialForHarness(scope, sKey, next, validKeyIdsRef.current);
+      reloadModels(next, sKey, undefined, undefined, nextCred);
     },
     [reloadModels],
   );
 
   const setSplitHarness = useCallback(
     (next: string) => {
-      const sKey = stationOf(accountKeyRef.current);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
       localStorage.setItem(`${SPLIT_HARNESS_KEY}.${sKey}`, next);
-      reloadSplitModels(next, sKey);
+      const nextCred = loadScopedCredentialForHarness(scope, sKey, next, validKeyIdsRef.current);
+      reloadSplitModels(next, sKey, undefined, undefined, nextCred);
     },
     [reloadSplitModels],
   );
@@ -732,14 +971,129 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     (sessionId: string | null, slot: 'primary' | 'split', next: string) => {
       // Never mutate an actively running session's harness mid-flight (M-02).
       if (sessionId && queueCtl.current!.isRunning(sessionId)) return;
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
+      const nextCred = loadScopedCredentialForHarness(scope, sKey, next, validKeyIdsRef.current);
       if (slot === 'split') setSplitHarness(next);
       else setHarness(next);
       if (sessionId) {
-        setOpen((o) => (o[sessionId] ? { ...o, [sessionId]: { ...o[sessionId], harness: next } } : o));
-        setSummaries((list) => list.map((x) => (x.id === sessionId ? { ...x, harness: next } : x)));
+        setOpen((o) =>
+          o[sessionId]
+            ? {
+                ...o,
+                [sessionId]: {
+                  ...o[sessionId],
+                  harness: next,
+                  credential_kind: nextCred.kind,
+                  credential_key_id: nextCred.key_id ?? null,
+                },
+              }
+            : o,
+        );
+        setSummaries((list) =>
+          list.map((x) =>
+            x.id === sessionId
+              ? {
+                  ...x,
+                  harness: next,
+                  credential_kind: nextCred.kind,
+                  credential_key_id: nextCred.key_id ?? null,
+                }
+              : x,
+          ),
+        );
       }
     },
     [setHarness, setSplitHarness],
+  );
+
+  const setSessionCredential = useCallback(
+    (
+      sessionId: string | null,
+      slot: 'primary' | 'split',
+      targetHarness: string,
+      cred: CredentialSelection,
+    ) => {
+      if (sessionId && queueCtl.current!.isRunning(sessionId)) return;
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
+      const normalized = normalizeCredentialSelection(cred, {
+        supportsLocal: targetHarness !== 'builtin',
+        validKeyIds: validKeyIdsRef.current,
+      });
+      saveScopedCredentialForHarness(scope, sKey, targetHarness, normalized);
+      setCredRev((n) => n + 1);
+      if (slot === 'split') {
+        if (splitHarnessRef.current === targetHarness) {
+          reloadSplitModels(targetHarness, sKey, undefined, sessionId, normalized);
+        }
+      } else if (harnessRef.current === targetHarness) {
+        reloadModels(targetHarness, sKey, undefined, sessionId, normalized);
+      }
+      if (sessionId) {
+        setOpen((o) =>
+          o[sessionId]
+            ? {
+                ...o,
+                [sessionId]: {
+                  ...o[sessionId],
+                  credential_kind: normalized.kind,
+                  credential_key_id: normalized.key_id ?? null,
+                },
+              }
+            : o,
+        );
+        setSummaries((list) =>
+          list.map((x) =>
+            x.id === sessionId
+              ? {
+                  ...x,
+                  credential_kind: normalized.kind,
+                  credential_key_id: normalized.key_id ?? null,
+                }
+              : x,
+          ),
+        );
+      }
+    },
+    [harnessRef, splitHarnessRef, reloadModels, reloadSplitModels],
+  );
+
+  const saveCustomKey = useCallback(
+    async (input: SaveCustomApiKeyInput): Promise<CustomApiKeyProfile> => {
+      const saved = await agentApi.saveCustomKey(input);
+      setCustomKeys((prev) => {
+        const idx = prev.findIndex((x) => x.id === saved.id);
+        const next = idx >= 0 ? prev.map((x) => (x.id === saved.id ? saved : x)) : [...prev, saved];
+        validKeyIdsRef.current = new Set(next.map((k) => k.id));
+        return next;
+      });
+      return saved;
+    },
+    [],
+  );
+
+  const deleteCustomKey = useCallback(
+    async (keyId: string): Promise<void> => {
+      await agentApi.deleteCustomKey(keyId);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
+      setCustomKeys((prev) => {
+        const next = prev.filter((x) => x.id !== keyId);
+        validKeyIdsRef.current = new Set(next.map((k) => k.id));
+        return next;
+      });
+      if (credentialRef.current.kind === 'api_key' && credentialRef.current.key_id === keyId) {
+        saveScopedCredentialForHarness(scope, sKey, harnessRef.current, DEFAULT_CREDENTIAL);
+        reloadModels(harnessRef.current, sKey, undefined, currentIdRef.current, DEFAULT_CREDENTIAL);
+      }
+      if (splitCredentialRef.current.kind === 'api_key' && splitCredentialRef.current.key_id === keyId) {
+        saveScopedCredentialForHarness(scope, sKey, splitHarnessRef.current, DEFAULT_CREDENTIAL);
+        reloadSplitModels(splitHarnessRef.current, sKey, undefined, splitIdRef.current, DEFAULT_CREDENTIAL);
+      }
+      setCredRev((n) => n + 1);
+    },
+    [credentialRef, splitCredentialRef, harnessRef, splitHarnessRef, reloadModels, reloadSplitModels],
   );
 
   const setClarify = useCallback((next: boolean) => {
@@ -912,13 +1266,17 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       const selSeq = ++primarySelectSeqRef.current;
       setCurrentId(id);
       currentIdRef.current = id;
-      const sKey = stationOf(accountKeyRef.current);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
       if (id) {
         const s = await loadSessionIfNeeded(id);
         if (selSeq !== primarySelectSeqRef.current || currentIdRef.current !== id) return;
         const sum = summariesRef.current.find((x) => x.id === id);
         const nextHarness = s?.harness ?? sum?.harness ?? harnessRef.current;
-        reloadModels(nextHarness, sKey, s?.model ?? sum?.model, id);
+        const sessCred =
+          credentialFromSession(s ?? sum, nextHarness, validKeyIdsRef.current) ??
+          loadScopedCredentialForHarness(scope, sKey, nextHarness, validKeyIdsRef.current);
+        reloadModels(nextHarness, sKey, s?.model ?? sum?.model, id, sessCred);
       } else {
         const savedHarness = localStorage.getItem(`${HARNESS_KEY}.${sKey}`) || 'builtin';
         newTaskModels(savedHarness, sKey);
@@ -933,13 +1291,17 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       setSplitId(id);
       splitIdRef.current = id;
       setSplitOpen(true);
-      const sKey = stationOf(accountKeyRef.current);
+      const scope = accountKeyRef.current;
+      const sKey = stationOf(scope);
       if (id) {
         const s = await loadSessionIfNeeded(id);
         if (selSeq !== splitSelectSeqRef.current || splitIdRef.current !== id) return;
         const sum = summariesRef.current.find((x) => x.id === id);
         const nextHarness = s?.harness ?? sum?.harness ?? splitHarnessRef.current;
-        reloadSplitModels(nextHarness, sKey, s?.model ?? sum?.model, id);
+        const sessCred =
+          credentialFromSession(s ?? sum, nextHarness, validKeyIdsRef.current) ??
+          loadScopedCredentialForHarness(scope, sKey, nextHarness, validKeyIdsRef.current);
+        reloadSplitModels(nextHarness, sKey, s?.model ?? sum?.model, id, sessCred);
       } else {
         newSplitTaskModels(splitHarnessRef.current, sKey);
       }
@@ -994,6 +1356,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       useModel: string,
       useEffort: Effort,
       useHarness: string,
+      useCredential: CredentialSelection,
       targetWorkdir: string | null,
       wantWorktree: boolean,
       useClarify: boolean,
@@ -1024,6 +1387,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         entry.routing.model,
         entry.routing.effort,
         entry.routing.harness,
+        entry.routing.credential ?? DEFAULT_CREDENTIAL,
         entry.routing.workdir,
         false,
         entry.routing.clarify,
@@ -1051,6 +1415,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       useModel: string,
       useEffort: Effort,
       useHarness: string,
+      useCredential: CredentialSelection,
       targetWorkdir: string | null,
       wantWorktree: boolean,
       useClarify: boolean,
@@ -1068,6 +1433,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         workdir: targetWorkdir,
         clarify: useClarify,
         permissionMode: usePermissionMode,
+        credential: useCredential,
         slot: targetSlot,
       };
       const runToken = queueCtl.current!.startRun(scope, id, routeSnapshot);
@@ -1100,6 +1466,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             workdir: targetWorkdir,
             harness: useHarness,
             model: useModel,
+            credential_kind: useCredential.kind,
+            credential_key_id: useCredential.key_id ?? null,
           };
           // Drop any transient pre-persistence local_only failed turns when starting a real new turn (H-05).
           const cleanPrevTurns = s.turns.filter((t) => !t.local_only);
@@ -1111,6 +1479,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               workdir: s.workdir !== undefined ? s.workdir : targetWorkdir,
               harness: useHarness,
               model: useModel,
+              credential_kind: useCredential.kind,
+              credential_key_id: useCredential.key_id ?? null,
               turns: [...cleanPrevTurns, turn],
             },
           };
@@ -1126,6 +1496,8 @@ export function useAgent(lang: string, accountKey: string | number | null) {
               workdir: prev ? prev.workdir : targetWorkdir,
               harness: useHarness,
               model: useModel,
+              credential_kind: useCredential.kind,
+              credential_key_id: useCredential.key_id ?? null,
             },
             ...list.filter((x) => x.id !== id),
           ];
@@ -1263,6 +1635,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             use_worktree: wantWorktree,
             clarify: useClarify,
             permission_mode: usePermissionMode,
+            ...(useCredential.kind !== 'cloudborne' ? { credential: useCredential } : {}),
           },
           (e) => {
             if (settledOnce) return;
@@ -1323,6 +1696,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                     workdir_is_scratch: e.workdir !== undefined ? nextScratch : s.workdir_is_scratch,
                     harness: e.harness ?? s.harness,
                     model: e.model ?? s.model,
+                    credential_kind: e.credential_kind ?? s.credential_kind,
+                    credential_key_id:
+                      e.credential_key_id !== undefined ? e.credential_key_id : s.credential_key_id,
                   },
                 };
               });
@@ -1337,6 +1713,9 @@ export function useAgent(lang: string, accountKey: string | number | null) {
                         workdir_is_scratch: e.workdir !== undefined ? nextScratch : x.workdir_is_scratch,
                         harness: e.harness ?? x.harness,
                         model: e.model ?? x.model,
+                        credential_kind: e.credential_kind ?? x.credential_kind,
+                        credential_key_id:
+                          e.credential_key_id !== undefined ? e.credential_key_id : x.credential_key_id,
                       }
                     : x,
                 ),
@@ -1382,6 +1761,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
             model: useModel,
             effort: useEffort,
             harness: useHarness,
+            credential: useCredential,
             workdir: targetWorkdir,
             useWorktree: wantWorktree,
             clarify: useClarify,
@@ -1409,6 +1789,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       overrides?: {
         harness?: string;
         model?: string;
+        credential?: CredentialSelection;
         workdir?: string | null;
         useWorktree?: boolean;
         slot?: 'primary' | 'split';
@@ -1432,6 +1813,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         : null;
       const slotHarness = slot === 'split' ? splitHarness : harness;
       const slotModel = slot === 'split' ? splitModel : model;
+      const slotCred = slot === 'split' ? splitCredential : credential;
       const { effectiveHarness, effectiveWorkdir } = resolveTurnRouting({
         existingSession,
         defaultHarness: slotHarness,
@@ -1439,6 +1821,19 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         overrides,
       });
       const effectiveModel = overrides?.model ?? slotModel;
+      const effectiveCredential = normalizeCredentialSelection(
+        overrides?.credential ??
+          (effectiveHarness === slotHarness
+            ? slotCred
+            : credentialFromSession(existingSession, effectiveHarness, validKeyIdsRef.current) ??
+              loadScopedCredentialForHarness(
+                accountKeyRef.current,
+                stationOf(accountKeyRef.current),
+                effectiveHarness,
+                validKeyIdsRef.current,
+              )),
+        { supportsLocal: effectiveHarness !== 'builtin', validKeyIds: validKeyIdsRef.current },
+      );
       const effectiveWorktree = !baseId && Boolean(effectiveWorkdir) && (overrides?.useWorktree ?? useWorktree);
       const effectivePermission = overrides?.permissionMode ?? permissionMode;
       const accepted = await dispatchSend(
@@ -1449,6 +1844,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         effectiveModel,
         effort,
         effectiveHarness,
+        effectiveCredential,
         effectiveWorkdir,
         effectiveWorktree,
         clarify,
@@ -1460,7 +1856,10 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       if (accepted && effectiveWorktree) setUseWorktree(false);
       return accepted;
     },
-    [currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel, effort, harness, splitHarness, workdir, useWorktree, clarify, permissionMode],
+    [
+      currentId, splitId, loadSessionIfNeeded, dispatchSend, model, splitModel,
+      credential, splitCredential, effort, harness, splitHarness, workdir, useWorktree, clarify, permissionMode,
+    ],
   );
 
   const requestBackendCancel = useCallback(
@@ -1503,9 +1902,14 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       const slotHarness = slot === 'split' ? splitHarnessRef.current : harnessRef.current;
       const slotModel = slot === 'split' ? splitModel : model;
       const confirmedHarness = activeRoute?.harness ?? existing?.harness ?? slotHarness;
+      const confirmedCred =
+        activeRoute?.credential ??
+        credentialFromSession(existing, confirmedHarness, validKeyIdsRef.current) ??
+        (slot === 'split' ? splitCredentialRef.current : credentialRef.current);
       const catalogForSteer = slot === 'split' ? splitCatalogForSteer : primaryCatalogForSteer;
-      const catalog = catalogForSteer(confirmedHarness, stationOf(scope));
-      const confirmedModel = catalog && isSessionModelAvailable(catalog, slotModel)
+      const catalog = catalogForSteer(confirmedHarness, stationOf(scope), confirmedCred);
+      const allowArbitrary = confirmedCred.kind === 'api_key' || confirmedCred.kind === 'local';
+      const confirmedModel = catalog && isSessionModelAvailable(catalog, slotModel, allowArbitrary)
         ? slotModel
         : (activeRoute?.model ?? existing?.model ?? '');
 
@@ -1516,6 +1920,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
         workdir: activeRoute ? activeRoute.workdir : existing ? (existing.workdir ?? null) : workdir,
         clarify,
         permissionMode: activeRoute?.permissionMode ?? permissionMode,
+        credential: confirmedCred,
         slot,
       };
 
@@ -1566,6 +1971,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [
       send, splitModel, model, effort, workdir, clarify, permissionMode, syncQueueState, dispatchAutoFollowUp,
       requestBackendCancel, primaryCatalogForSteer, splitCatalogForSteer, harnessRef, splitHarnessRef,
+      credentialRef, splitCredentialRef,
     ],
   );
 
@@ -1679,6 +2085,7 @@ export function useAgent(lang: string, accountKey: string | number | null) {
       req.model,
       req.effort,
       req.harness,
+      req.credential,
       req.workdir,
       req.useWorktree,
       req.clarify,
@@ -1763,9 +2170,18 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     [setWorktreePendingFlag, syncQueueState, setDrafts],
   );
 
-  const reloadModelsNow = useCallback(() => {
-    reloadModels(harnessRef.current, stationOf(accountKeyRef.current));
-  }, [harnessRef, reloadModels]);
+  const reloadModelsNow = useCallback(
+    (opts?: { slot?: 'primary' | 'split'; force?: boolean }) => {
+      const sKey = stationOf(accountKeyRef.current);
+      const force = opts?.force ?? true;
+      if (opts?.slot === 'split') {
+        reloadSplitModels(splitHarnessRef.current, sKey, undefined, splitIdRef.current, splitCredentialRef.current, force);
+      } else {
+        reloadModels(harnessRef.current, sKey, undefined, currentIdRef.current, credentialRef.current, force);
+      }
+    },
+    [harnessRef, splitHarnessRef, credentialRef, splitCredentialRef, reloadModels, reloadSplitModels],
+  );
 
   const retryTurn = useCallback(
     async (
@@ -2010,11 +2426,19 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     recallIntoDraft,
     promoteSteerToInterrupt,
     harnesses,
+    refreshHarnesses,
     harness,
     setHarness,
     splitHarness,
     setSplitHarness,
     setSessionHarness,
+    credential,
+    splitCredential,
+    getCredentialFor,
+    setSessionCredential,
+    customKeys,
+    saveCustomKey,
+    deleteCustomKey,
     workdir,
     recentWorkdirs,
     setWorkdir,
@@ -2030,11 +2454,13 @@ export function useAgent(lang: string, accountKey: string | number | null) {
     setUseWorktree,
     models,
     modelsError,
+    modelsLoading,
     reloadModels: reloadModelsNow,
     model,
     setModel,
     splitModels,
     splitModelsError,
+    splitModelsLoading,
     splitModel,
     setSplitModel,
     effort,

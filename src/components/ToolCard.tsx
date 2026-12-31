@@ -182,8 +182,7 @@ export function ToolCard({
           ? 'bg-ok'
           : null;
 
-  const canLaunchInWorkbench =
-    onOpenWorkbench && (tool.id === 'dsh' || tool.id === 'claude' || tool.id === 'codex' || tool.id === 'antigravity' || tool.id === 'pi');
+  const canLaunchInWorkbench = Boolean(onOpenWorkbench);
 
   return (
     <div
@@ -252,7 +251,7 @@ export function ToolCard({
             <button
               type="button"
               className={`btn h-8 px-3 text-xs ${tool.connected ? 'cb-bento-launch-connected' : 'btn-quiet'}`}
-              onClick={() => onOpenWorkbench(tool.id)}
+              onClick={() => onOpenWorkbench?.(tool.id)}
             >
               <Icon name="code" className="size-3.5" />
               {t('hub.openInWorkbench')}

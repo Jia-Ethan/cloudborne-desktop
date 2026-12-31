@@ -492,28 +492,27 @@ export function WorkbenchView({
                 />
 
                 <div className="rise mt-6 min-w-0" style={{ '--i': 1 } as CSSProperties}>
-                  {agent.modelsError || agent.models?.models.length === 0 ? (
-                    <div className="card p-5 text-center">
-                      <p className="text-[13px] text-ink-3">{agent.modelsError || t('agent.noModels')}</p>
+                  <Composer
+                    agent={agent}
+                    continuing={false}
+                    slot="primary"
+                    workdir={realWorkdir}
+                    onOpenMemory={() => setMemoryOpen(true)}
+                    onNewTask={() => void agent.select(null)}
+                    onToast={onToast}
+                  />
+                  {agent.modelsError && (
+                    <div className="mt-2.5 flex items-center justify-center gap-2 text-[12px] text-ink-3">
+                      <span className="truncate">{agent.modelsError}</span>
                       <button
                         type="button"
-                        className="btn btn-quiet mt-3 h-8 px-3 text-xs"
-                        onClick={agent.reloadModels}
+                        className="inline-flex shrink-0 items-center gap-1 font-medium text-ink-2 hover:text-ink"
+                        onClick={() => agent.reloadModels({ slot: 'primary', force: true })}
                       >
-                        <Icon name="refresh" className="size-3.5" />
+                        <Icon name="refresh" className="size-3" />
                         {t('home.refresh')}
                       </button>
                     </div>
-                  ) : (
-                    <Composer
-                      agent={agent}
-                      continuing={false}
-                      slot="primary"
-                      workdir={realWorkdir}
-                      onOpenMemory={() => setMemoryOpen(true)}
-                      onNewTask={() => void agent.select(null)}
-                      onToast={onToast}
-                    />
                   )}
                 </div>
               </div>

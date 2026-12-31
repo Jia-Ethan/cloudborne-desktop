@@ -230,6 +230,8 @@ export type AgentEvent =
       workdir_is_scratch?: boolean;
       harness?: string | null;
       model?: string | null;
+      credential_kind?: CredentialKind | string | null;
+      credential_key_id?: string | null;
     }
   | {
       type: 'activity';
@@ -307,6 +309,8 @@ export interface Session {
   workdir_is_scratch?: boolean;
   harness?: string | null;
   model?: string | null;
+  credential_kind?: CredentialKind | string | null;
+  credential_key_id?: string | null;
   compacted_summary?: string | null;
   compacted_through_turn?: number | null;
 }
@@ -324,6 +328,8 @@ export type SessionSummary = Pick<
   | 'workdir_is_scratch'
   | 'harness'
   | 'model'
+  | 'credential_kind'
+  | 'credential_key_id'
 >;
 
 const SCRATCH_PATH_RE = /(?:^|[\\/])agent[\\/]projects[\\/][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[\\/]?$/i;
@@ -364,6 +370,161 @@ export interface QueuedSteerItem {
   backendAccepted?: boolean;
 }
 
+export type CustomWireProtocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages' | 'gemini';
+export type CredentialKind = 'cloudborne' | 'local' | 'api_key';
+
+export interface CredentialSelection {
+  kind: CredentialKind;
+  key_id?: string | null;
+}
+
+export const DEFAULT_CREDENTIAL: CredentialSelection = { kind: 'cloudborne' };
+
+export function normalizeCredentialSelection(
+  raw: Partial<CredentialSelection> | null | undefined,
+  opts?: { supportsLocal?: boolean; validKeyIds?: ReadonlySet<string> },
+): CredentialSelection {
+  if (!raw || typeof raw !== 'object') return DEFAULT_CREDENTIAL;
+  if (raw.kind === 'local') {
+    if (opts?.supportsLocal === false) return DEFAULT_CREDENTIAL;
+    return { kind: 'local' };
+  }
+  if (raw.kind === 'api_key' && typeof raw.key_id === 'string' && raw.key_id.trim() !== '') {
+    const keyId = raw.key_id.trim();
+    if (opts?.validKeyIds && !opts.validKeyIds.has(keyId)) return DEFAULT_CREDENTIAL;
+    return { kind: 'api_key', key_id: keyId };
+  }
+  return DEFAULT_CREDENTIAL;
+}
+
+export function credentialCacheKey(cred: CredentialSelection | null | undefined): string {
+  if (!cred || cred.kind === 'cloudborne') return 'cloudborne';
+  if (cred.kind === 'local') return 'local';
+  return `api_key:${cred.key_id ?? ''}`;
+}
+
+export interface CustomApiKeyProfile {
+  id: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  wire: CustomWireProtocol;
+  masked_key: string;
+  models: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SaveCustomApiKeyInput {
+  id?: string | null;
+  name: string;
+  provider: string;
+  base_url: string;
+  wire: CustomWireProtocol;
+  api_key?: string | null;
+  models?: string[];
+}
+
+export interface CustomProviderPreset {
+  id: string;
+  name: string;
+  baseUrl: string;
+  wire: CustomWireProtocol;
+  placeholderModels: string;
+}
+
+export const CUSTOM_PROVIDER_PRESETS: readonly CustomProviderPreset[] = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com',
+    wire: 'openai_chat',
+    placeholderModels: 'deepseek-chat, deepseek-reasoner',
+  },
+  {
+    id: 'kimi',
+    name: 'Kimi (Moonshot)',
+    baseUrl: 'https://api.moonshot.cn',
+    wire: 'openai_chat',
+    placeholderModels: 'kimi-k2.5, moonshot-v1-128k',
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    wire: 'anthropic_messages',
+    placeholderModels: 'claude-opus-4-6, claude-sonnet-4-6',
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com',
+    wire: 'openai_responses',
+    placeholderModels: 'gpt-5.4, o3, o4-mini',
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    wire: 'gemini',
+    placeholderModels: 'gemini-2.5-pro, gemini-2.5-flash',
+  },
+  {
+    id: 'zhipu',
+    name: '智谱 GLM (BigModel)',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    wire: 'openai_chat',
+    placeholderModels: 'glm-5, glm-4-plus',
+  },
+  {
+    id: 'qwen',
+    name: '通义千问 (DashScope)',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode',
+    wire: 'openai_chat',
+    placeholderModels: 'qwen3-max, qwen3-coder-plus',
+  },
+  {
+    id: 'minimax',
+    name: 'MiniMax',
+    baseUrl: 'https://api.minimaxi.com',
+    wire: 'openai_chat',
+    placeholderModels: 'MiniMax-M2.7, MiniMax-Text-01',
+  },
+  {
+    id: 'grok',
+    name: 'xAI Grok',
+    baseUrl: 'https://api.x.ai',
+    wire: 'openai_chat',
+    placeholderModels: 'grok-4, grok-3',
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api',
+    wire: 'openai_chat',
+    placeholderModels: 'anthropic/claude-sonnet-4.6, google/gemini-2.5-pro',
+  },
+  {
+    id: 'siliconflow',
+    name: 'SiliconFlow (硅基流动)',
+    baseUrl: 'https://api.siliconflow.cn',
+    wire: 'openai_chat',
+    placeholderModels: 'deepseek-ai/DeepSeek-V3, Qwen/Qwen3-Coder',
+  },
+  {
+    id: 'custom',
+    name: 'Custom (自定义兼容端点)',
+    baseUrl: '',
+    wire: 'openai_chat',
+    placeholderModels: 'model-id-1, model-id-2',
+  },
+];
+
+export interface LocalAccountStatus {
+  available: boolean;
+  label?: string | null;
+}
+
 export interface HarnessInfo {
   id: string;
   name: string;
@@ -371,6 +532,8 @@ export interface HarnessInfo {
   location?: string | null;
   builtin?: boolean;
   description?: string;
+  supports_local_account?: boolean;
+  local_account?: LocalAccountStatus | null;
 }
 
 export interface AgentModelItem {
@@ -378,12 +541,15 @@ export interface AgentModelItem {
   vendor: string;
   group_id?: number | null;
   is_omni?: boolean;
+  is_flagship?: boolean;
 }
 
 export interface AgentModels {
   models: string[];
   /** Unfiltered compatible chat models available on the user's key/groups, for continuing legacy sessions. */
   all_models?: string[];
+  /** Flagship recommended IDs highlighted at the top of each vendor group. */
+  recommended?: string[];
   default: string | null;
   using_omni_key?: boolean;
   items?: AgentModelItem[];
@@ -391,7 +557,20 @@ export interface AgentModels {
 
 export const agentApi = {
   harnesses: () => invoke<HarnessInfo[]>('agent_harnesses'),
-  models: (harness?: string | null) => invoke<AgentModels>('agent_models', { harness: harness ?? null }),
+  models: (
+    harness?: string | null,
+    credential?: CredentialSelection | null,
+    refresh?: boolean,
+  ) =>
+    invoke<AgentModels>('agent_models', {
+      harness: harness ?? null,
+      credential: credential ?? null,
+      refresh: Boolean(refresh),
+    }),
+  listCustomKeys: () => invoke<CustomApiKeyProfile[]>('agent_list_custom_keys'),
+  saveCustomKey: (input: SaveCustomApiKeyInput) =>
+    invoke<CustomApiKeyProfile>('agent_save_custom_key', { input }),
+  deleteCustomKey: (id: string) => invoke<void>('agent_delete_custom_key', { id }),
   sessions: () => invoke<SessionSummary[]>('agent_sessions'),
   session: (id: string) => invoke<Session>('agent_session', { id }),
   search: (query: string) => invoke<SearchHit[]>('agent_search', { query }),
@@ -456,6 +635,7 @@ export const agentApi = {
       use_worktree?: boolean;
       clarify?: boolean;
       permission_mode?: PermissionMode;
+      credential?: CredentialSelection | null;
     },
     onEvent: (e: AgentEvent) => void,
   ) => {

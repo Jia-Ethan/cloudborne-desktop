@@ -1,21 +1,17 @@
 import {
-  useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
 } from 'react';
-import type { AgentModels, Effort } from '../agent';
+import type { Effort } from '../agent';
 import { EFFORTS } from '../agent';
-import { vendorOf } from '../brands';
-import { canonicalModelLabel, groupCuratedModels, modelTagOf } from '../curatedModels';
+import { canonicalModelLabel } from '../curatedModels';
 import { useI18n, type MessageKey } from '../i18n';
 import type { Agent } from '../useAgent';
 import { FloatingMenu } from './FloatingMenu';
 import { Icon } from './Icon';
-import { Logo } from './Logo';
 
 /** Human-friendly display label for any relay model id (DeepSeek, Claude, GPT, Gemini, Grok, etc.). */
 export function modelName(id: string): string {
@@ -47,16 +43,16 @@ export function effortFromBarRatio(ratio: number): Effort {
   return EFFORTS[EFFORTS.length - 1]!;
 }
 
-export function ModelMenu({
+/**
+ * Standalone Reasoning Depth pill + 7-tier draggable progress bar popover,
+ * positioned right next to the Mira-aligned Agent+Model picker pill.
+ */
+export function EffortPicker({
   agent,
-  modelsOverride,
-  modelOverride,
-  onModelChange,
+  disabled = false,
 }: {
   agent: Agent;
-  modelsOverride?: AgentModels | null;
-  modelOverride?: string;
-  onModelChange?: (m: string) => void;
+  disabled?: boolean;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -64,12 +60,7 @@ export function ModelMenu({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const draggingRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const models = modelsOverride !== undefined ? modelsOverride : agent.models;
-  const model = modelOverride !== undefined ? modelOverride : agent.model;
-  const selectModel = onModelChange ?? agent.setModel;
   const { effort } = agent;
-  const activeVendor = vendorOf(model);
 
   const effortIdx = Math.max(0, EFFORTS.indexOf(effort));
   const effortFillPct = EFFORT_FILL_PCT[effortIdx] ?? EFFORT_FILL_PCT[2]!;
@@ -134,181 +125,107 @@ export function ModelMenu({
     if (next && next !== effort) agent.setEffort(next);
   };
 
-  const vendorGroups = useMemo(
-    () => groupCuratedModels(models?.models ?? []),
-    [models?.models],
-  );
-  const multiVendor = vendorGroups.length > 1;
-
-  useLayoutEffect(() => {
-    if (!open) {
-      draggingRef.current = false;
-      setDragging(false);
-      setHoverIdx(null);
-      return;
-    }
-    const selectedEl = listRef.current?.querySelector<HTMLElement>('.cb-model-option.is-selected');
-    selectedEl?.scrollIntoView({ block: 'nearest' });
-  }, [open, model]);
+  const closeMenu = () => {
+    draggingRef.current = false;
+    setDragging(false);
+    setHoverIdx(null);
+    setOpen(false);
+  };
 
   return (
-    <div className="cb-picker-wrap cb-picker-model">
+    <div className="cb-picker-wrap cb-picker-effort">
       <button
         ref={triggerRef}
         type="button"
-        className="model-trigger"
+        className="model-trigger cb-effort-trigger"
         data-effort={effort}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={t('agent.modelMenu')}
-        title={model ? `${canonicalModelLabel(model)} · ${t(`effort.${effort}` as MessageKey)}` : undefined}
-        disabled={!vendorGroups.length}
+        aria-label={t('effort.heading')}
+        title={`${t('effort.heading')} · ${t(`effort.${effort}` as MessageKey)}`}
+        disabled={disabled}
         onClick={() => setOpen((o) => !o)}
       >
-        {activeVendor.logo ? (
-          <Logo id={activeVendor.logo} className="size-3.5 shrink-0" />
-        ) : (
-          <Icon name="bolt" className="size-[14px] shrink-0" />
-        )}
-        <span className="min-w-0 max-w-[152px] truncate">
-          {model ? canonicalModelLabel(model) : '—'}
+        <Icon name="gauge" className="size-3.5 shrink-0 cb-effort-trigger-icon" />
+        <span className="cb-effort-trigger-label truncate" data-effort={effort}>
+          {t(`effort.${effort}` as MessageKey)}
         </span>
-        <span className="cb-effort-tag shrink-0" data-effort={effort}>
-          · {t(`effort.${effort}` as MessageKey)}
-        </span>
-        <Icon name="chevronDown" className="size-3 shrink-0" />
+        <Icon name="chevronDown" className="size-3 shrink-0 opacity-70" />
       </button>
 
       <FloatingMenu
-        open={open && vendorGroups.length > 0}
+        open={open}
         anchorRef={triggerRef}
-        onClose={() => setOpen(false)}
+        onClose={closeMenu}
         preferredPlacement="top-start"
         topSafe={56}
-        maxHeight={468}
+        maxHeight={220}
         defaultWidth={340}
-        className="model-menu cb-curated-model-menu"
-        ariaLabel={t('agent.modelMenu')}
+        className="model-menu cb-effort-popover"
+        ariaLabel={t('effort.heading')}
       >
-        <div className="cb-model-menu-head">
-          <div className="cb-effort-slider-card" data-effort={effort}>
-            <div
-              className="cb-effort-slider-wrap"
-              data-effort={effort}
-              data-dragging={dragging ? 'true' : undefined}
-              role="slider"
-              tabIndex={0}
-              aria-label={t('effort.heading')}
-              aria-valuemin={0}
-              aria-valuemax={EFFORTS.length - 1}
-              aria-valuenow={effortIdx}
-              aria-valuetext={t(`effort.${effort}` as MessageKey)}
-              style={{ '--effort-fill': `${effortFillPct.toFixed(4)}%` } as CSSProperties}
-              onPointerDown={handleBarPointerDown}
-              onPointerMove={handleBarPointerMove}
-              onPointerUp={endBarDrag}
-              onPointerCancel={endBarDrag}
-              onLostPointerCapture={endBarDrag}
-              onPointerLeave={handleBarPointerLeave}
-              onKeyDown={handleBarKeyDown}
-            >
-              <div className="cb-effort-track" aria-hidden>
-                <div className="cb-effort-track-fill">
-                  {(effort === 'max' || effort === 'ultra') && (
-                    <span className="cb-effort-track-ribbon" />
-                  )}
-                  {effort === 'ultra' && <span className="cb-effort-track-sheen" />}
-                </div>
+        <div className="cb-effort-slider-card" data-effort={effort}>
+          <div
+            className="cb-effort-slider-wrap"
+            data-effort={effort}
+            data-dragging={dragging ? 'true' : undefined}
+            role="slider"
+            tabIndex={0}
+            aria-label={t('effort.heading')}
+            aria-valuemin={0}
+            aria-valuemax={EFFORTS.length - 1}
+            aria-valuenow={effortIdx}
+            aria-valuetext={t(`effort.${effort}` as MessageKey)}
+            style={{ '--effort-fill': `${effortFillPct.toFixed(4)}%` } as CSSProperties}
+            onPointerDown={handleBarPointerDown}
+            onPointerMove={handleBarPointerMove}
+            onPointerUp={endBarDrag}
+            onPointerCancel={endBarDrag}
+            onLostPointerCapture={endBarDrag}
+            onPointerLeave={handleBarPointerLeave}
+            onKeyDown={handleBarKeyDown}
+          >
+            <div className="cb-effort-track" aria-hidden>
+              <div className="cb-effort-track-fill">
+                {(effort === 'max' || effort === 'ultra') && (
+                  <span className="cb-effort-track-ribbon" />
+                )}
+                {effort === 'ultra' && <span className="cb-effort-track-sheen" />}
+              </div>
 
-                {/* Dual-layer tier labels inside the bar: muted ink on track + crisp white clipped to fill */}
-                <div className="cb-effort-bar-stops cb-effort-bar-stops--base">
-                  {EFFORTS.map((tier, i) => (
-                    <span
-                      key={tier}
-                      className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
-                      data-effort={tier}
-                    >
-                      {t(`effort.bar.${tier}` as MessageKey)}
-                    </span>
-                  ))}
-                </div>
-                <div className="cb-effort-bar-stops cb-effort-bar-stops--fill">
-                  {EFFORTS.map((tier, i) => (
-                    <span
-                      key={tier}
-                      className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${i < effortIdx ? 'is-passed' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
-                      data-effort={tier}
-                    >
-                      {t(`effort.bar.${tier}` as MessageKey)}
-                    </span>
-                  ))}
-                </div>
+              <div className="cb-effort-bar-stops cb-effort-bar-stops--base">
+                {EFFORTS.map((tier, i) => (
+                  <span
+                    key={tier}
+                    className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
+                    data-effort={tier}
+                  >
+                    {t(`effort.bar.${tier}` as MessageKey)}
+                  </span>
+                ))}
+              </div>
+              <div className="cb-effort-bar-stops cb-effort-bar-stops--fill">
+                {EFFORTS.map((tier, i) => (
+                  <span
+                    key={tier}
+                    className={`cb-effort-stop-label ${i === effortIdx ? 'is-current' : ''} ${i < effortIdx ? 'is-passed' : ''} ${hoverIdx === i ? 'is-hovered' : ''}`}
+                    data-effort={tier}
+                  >
+                    {t(`effort.bar.${tier}` as MessageKey)}
+                  </span>
+                ))}
               </div>
             </div>
-
-            <p className="cb-effort-desc">{t(`effort.desc.${effort}` as MessageKey)}</p>
-            {isHighCompute && (
-              <p className="cb-effort-cost-note">{t('effort.ultraCostNote')}</p>
-            )}
           </div>
-          <div className="menu-sep" />
-        </div>
 
-        <div ref={listRef} className="cb-model-groups">
-          {vendorGroups.map((group, gi) => (
-            <div key={group.vendorId} className="cb-model-group">
-              {gi > 0 && <div className="menu-sep" />}
-              {multiVendor ? (
-                <div className="cb-model-vendor-head">
-                  {group.logo ? (
-                    <Logo id={group.logo} className="size-3 shrink-0" />
-                  ) : (
-                    <Icon name="sparkle" className="size-3 shrink-0" />
-                  )}
-                  <span>{group.vendorName}</span>
-                </div>
-              ) : (
-                <div className="menu-label">{t('agent.model')}</div>
-              )}
-              {group.models.map((m) => {
-                const selected = m === model;
-                const tag = modelTagOf(m);
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`menu-item cb-model-option ${selected ? 'is-selected' : ''}`}
-                    role="menuitemradio"
-                    aria-checked={selected}
-                    onClick={() => {
-                      selectModel(m);
-                      setOpen(false);
-                    }}
-                  >
-                    {!multiVendor &&
-                      (group.logo ? (
-                        <Logo id={group.logo} className="size-3.5 shrink-0" />
-                      ) : (
-                        <Icon name="sparkle" className="size-3.5 shrink-0" />
-                      ))}
-                    <span className="min-w-0 flex-1 truncate">
-                      {canonicalModelLabel(m, { compact: multiVendor })}
-                    </span>
-                    {tag && (
-                      <span className={`cb-model-tag cb-model-tag--${tag}`}>
-                        {t(`model.tag.${tag}` as MessageKey)}
-                      </span>
-                    )}
-                    <span className="cb-model-check" aria-hidden>
-                      {selected && <Icon name="check" className="size-3.5" />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+          <p className="cb-effort-desc">{t(`effort.desc.${effort}` as MessageKey)}</p>
+          {isHighCompute && (
+            <p className="cb-effort-cost-note">{t('effort.ultraCostNote')}</p>
+          )}
         </div>
       </FloatingMenu>
     </div>
   );
 }
+
+export { EffortPicker as ModelMenu };

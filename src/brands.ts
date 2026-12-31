@@ -66,7 +66,7 @@ export interface Vendor {
 const MODEL_VENDORS: [RegExp, Vendor][] = [
   [/^claude/, { id: 'anthropic', name: 'Claude', logo: 'claude' }],
   [/^(gpt|o\d|codex|chatgpt)/, { id: 'openai', name: 'GPT', logo: 'openai' }],
-  [/^gemini/, { id: 'gemini', name: 'Gemini', logo: 'gemini' }],
+  [/^(gemini|orchestrator)/, { id: 'gemini', name: 'Gemini', logo: 'gemini' }],
   [/^grok/, { id: 'grok', name: 'Grok', logo: 'grok' }],
   [/^deepseek/, { id: 'deepseek', name: 'DeepSeek', logo: 'deepseek' }],
   [/^(glm|chatglm)/, { id: 'zhipu', name: 'GLM', logo: 'zhipu' }],
@@ -76,6 +76,21 @@ const MODEL_VENDORS: [RegExp, Vendor][] = [
   [/^(hy\d|hunyuan)/, { id: 'hunyuan', name: '混元', logo: 'hunyuan' }],
   [/^mimo/, { id: 'mimo', name: 'MiMo', logo: 'mimo' }],
 ];
+
+/** Canonical harness icon aligned with Mira's multi-agent switcher. */
+export const HARNESS_LOGO_MAP: Record<string, LogoId> = {
+  builtin: 'cloudborne',
+  claude: 'claude',
+  codex: 'openai',
+  antigravity: 'antigravity',
+  dsh: 'deepseek',
+  grok: 'grok',
+  kimi: 'kimi',
+  pi: 'pi',
+  qwen: 'qwen',
+  zcode: 'zai',
+  opencode: 'opencode',
+};
 
 const OTHER_VENDOR: Vendor = { id: 'other', name: '', logo: null };
 

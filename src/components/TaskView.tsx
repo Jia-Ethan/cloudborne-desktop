@@ -33,10 +33,9 @@ export function TaskView({ agent, onSignIn }: { agent: Agent; onSignIn: () => vo
             ))}
           </div>
           <div className="rise mt-6" style={{ '--i': 4 } as CSSProperties}>
-            {agent.modelsError || agent.models?.models.length === 0 ? (
-              <p className="text-center text-[13px] text-ink-3">{agent.modelsError || t('agent.noModels')}</p>
-            ) : (
-              <Composer agent={agent} continuing={false} />
+            <Composer agent={agent} continuing={false} />
+            {agent.modelsError && (
+              <p className="mt-2 text-center text-[12px] text-ink-3">{agent.modelsError}</p>
             )}
           </div>
         </div>
