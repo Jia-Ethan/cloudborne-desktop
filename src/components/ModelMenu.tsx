@@ -94,7 +94,7 @@ export function ModelMenu({
         preferredPlacement="top-start"
         topSafe={56}
         maxHeight={468}
-        defaultWidth={302}
+        defaultWidth={316}
         className="model-menu cb-curated-model-menu"
         ariaLabel={t('agent.modelMenu')}
       >

@@ -280,12 +280,12 @@ export const v2Zh = {
 
   // 7-Tier Fine-Grained Reasoning Effort Ladder
   'effort.heading': '推理深度',
-  'effort.desc.minimal': '跳过深度思考，秒回快答与轻量问答',
-  'effort.desc.low': '轻度推演，适合单文件快修与小改',
-  'effort.desc.medium': '速度与深度兼得，日常开发默认推荐',
-  'effort.desc.high': '严谨分析与跨文件排障，兼顾稳健',
-  'effort.desc.xhigh': '复杂架构重构与边界攻坚（80 轮工具预算）',
-  'effort.desc.max': '单轮深度推演拉满，主动自检反例（96 轮）',
+  'effort.desc.minimal': '免去冗余推演，立等直答与轻量速改',
+  'effort.desc.low': '轻度梳理脉络，适合单文件快修与微调',
+  'effort.desc.medium': '不疾不徐、快慢得宜，日常开发默认推荐',
+  'effort.desc.high': '细密查勘与跨文件排障，兼顾严谨稳健',
+  'effort.desc.xhigh': '潜心攻坚复杂架构与边界重构（80 轮工具预算）',
+  'effort.desc.max': '单轮推理算力拉满，主动反证边界（96 轮）',
   'effort.desc.ultra': 'Cloudborne Code 独占长程自治 · 160 轮续航、自动压缩与验证闭环',
   'effort.ultraCostNote': '高能长程模式 · 消耗额度相对较高',
   'effort.badge.ultra': 'Cloudborne 独占',
