@@ -5258,25 +5258,6 @@
     min-height: 34px;
     font-size: 13.5px;
   }
-  .cb-nav-health-dot {
-    margin-left: auto;
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-  .cb-nav-health-dot.is-degraded {
-    background: #d97706;
-  }
-  .cb-nav-health-dot.is-disrupted {
-    background: #dc2626;
-  }
-  .sidebar.collapsed .cb-nav-health-dot {
-    position: absolute;
-    top: 7px;
-    right: 9px;
-    margin-left: 0;
-  }
   .cb-sidebar-balance {
     display: flex;
     flex-direction: column;

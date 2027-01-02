@@ -1,12 +1,10 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   displayName,
   errorText,
   type ApiKey,
   type PublicSettings,
-  type PublicStatusLevel,
-  type PublicStatusV2,
   type SavedAccount,
   type StationInfo,
   type User,
@@ -58,12 +56,6 @@ function saveFlag(key: string, on: boolean) {
   }
 }
 
-function normalizeStatusLevel(value: string | null | undefined): PublicStatusLevel {
-  if (value === 'disrupted') return 'disrupted';
-  if (value === 'degraded') return 'degraded';
-  return 'operational';
-}
-
 function ViewFallback() {
   return (
     <div className="main-scroll">
@@ -83,7 +75,6 @@ function NavButton({
   rail,
   selected,
   onClick,
-  children,
 }: {
   icon: IconName;
   label: string;
@@ -91,7 +82,6 @@ function NavButton({
   rail: boolean;
   selected: boolean;
   onClick: () => void;
-  children?: ReactNode;
 }) {
   return (
     <button
@@ -102,7 +92,6 @@ function NavButton({
     >
       <Icon name={icon} className="size-[17px]" />
       <span className="nav-label">{label}</span>
-      {children}
     </button>
   );
 }
@@ -119,7 +108,6 @@ export function App() {
 
   const [user, setUser] = useState<User | null | undefined>(undefined);
   const [keys, setKeys] = useState<ApiKey[]>([]);
-  const [statusV2, setStatusV2] = useState<PublicStatusV2 | null>(null);
   const [toast, setToast] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [about, setAbout] = useState(false);
@@ -194,28 +182,6 @@ export function App() {
     } catch {
       /* keys remain as-is */
     }
-  }, []);
-
-  const loadStatusSummary = useCallback(() => {
-    const g = gen.current;
-    api
-      .serviceStatusV2()
-      .then((data) => {
-        if (g !== gen.current) return;
-        setStatusV2({
-          overall: normalizeStatusLevel(data.overall),
-          updated_at: data.updated_at || '',
-          providers: (data.providers ?? []).map((p) => ({
-            provider: p.provider,
-            status: normalizeStatusLevel(p.status),
-            slots: (p.slots ?? []).map((s) => ({
-              bucket_start: s.bucket_start,
-              status: normalizeStatusLevel(s.status),
-            })),
-          })),
-        });
-      })
-      .catch(() => {});
   }, []);
 
   const loadAccounts = useCallback(() => {
@@ -293,21 +259,19 @@ export function App() {
       setUser(u);
       setView('task');
       setKeys([]);
-      setStatusV2(null);
       setMembership(null);
       setAdding(false);
       setPrefill('');
       setLoginOpts({});
       if (u) {
         void loadKeys();
-        loadStatusSummary();
         loadMembership(u.id, overrideStation ?? stationKey);
       } else {
         loadAuthCapabilities();
       }
       loadAccounts();
     },
-    [loadKeys, loadStatusSummary, loadMembership, loadAccounts, loadAuthCapabilities, stationKey],
+    [loadKeys, loadMembership, loadAccounts, loadAuthCapabilities, stationKey],
   );
 
   const handleSwitchStation = useCallback(
@@ -399,7 +363,6 @@ export function App() {
       }
       setUser(u);
       if (u) {
-        loadStatusSummary();
         loadMembership(u.id, stationKey);
       }
     } catch (e) {
@@ -407,7 +370,7 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadKeys, loadStatusSummary, loadStationAndSettings, loadMembership, enter, user?.id, stationKey, t]);
+  }, [loadKeys, loadStationAndSettings, loadMembership, enter, user?.id, stationKey, t]);
 
   useEffect(() => {
     let stop = false;
@@ -442,7 +405,6 @@ export function App() {
           setUser(u);
           if (u) {
             void loadKeys();
-            loadStatusSummary();
             loadMembership(u.id, currentStationId);
           }
           return;
@@ -592,13 +554,6 @@ export function App() {
       />
     );
 
-  const healthAlert =
-    statusV2?.overall === 'disrupted'
-      ? 'is-disrupted'
-      : statusV2?.overall === 'degraded'
-        ? 'is-degraded'
-        : null;
-
   return (
     <div className={`workspace ${rail ? 'rail' : ''}`}>
       <div className="drag-strip" data-tauri-drag-region />
@@ -687,9 +642,7 @@ export function App() {
               rail={rail}
               selected={view === 'usage'}
               onClick={() => setView('usage')}
-            >
-              {healthAlert && <span className={`cb-nav-health-dot ${healthAlert}`} aria-hidden />}
-            </NavButton>
+            />
             <NavButton
               icon="key"
               label={t('nav.apiKeys')}

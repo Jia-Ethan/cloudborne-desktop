@@ -25,12 +25,10 @@ import {
   type Range,
   type Vendor,
 } from '../usage';
-import { openWebConsole } from '../webConsole';
 import { Icon } from './Icon';
 import { Logo } from './Logo';
 import { StatusView } from './StatusView';
 import { UsageChart, type Metric } from './UsageChart';
-import { UsageRecordsView } from './UsageRecordsView';
 
 export function UsageView({
   user,
@@ -48,7 +46,7 @@ export function UsageView({
   const { t } = useI18n();
   const perks = useMemo(() => getEffectiveUserPerks(membership, user?.role), [membership, user?.role]);
 
-  const [tab, setTab] = useState<'summary' | 'records' | 'status'>('summary');
+  const [tab, setTab] = useState<'summary' | 'status'>('summary');
   const [range, setRange] = useState<Range>('week');
   const [apiKeyId, setApiKeyId] = useState<string>('');
   const [metric, setMetric] = useState<Metric>('tokens');
@@ -135,12 +133,6 @@ export function UsageView({
     setRange(r);
   }
 
-  function handleOpenWebStatements() {
-    openWebConsole('usage', { publicSettings, user }).catch((e) =>
-      onToast?.(errorText(e, t('common.genericError'))),
-    );
-  }
-
   return (
     <div className="main-scroll">
       <div className="main-column">
@@ -149,78 +141,55 @@ export function UsageView({
             <button role="tab" aria-selected={tab === 'summary'} className={tab === 'summary' ? 'on' : ''} onClick={() => setTab('summary')}>
               {t('usage.summary')}
             </button>
-            <button role="tab" aria-selected={tab === 'records'} className={tab === 'records' ? 'on' : ''} onClick={() => setTab('records')}>
-              {t('usage.records')}
-            </button>
             <button role="tab" aria-selected={tab === 'status'} className={tab === 'status' ? 'on' : ''} onClick={() => setTab('status')}>
               {t('usage.tabStatus')}
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {tab === 'summary' && (
-              <>
-                <div className="seg" role="tablist">
-                  {ALL_USER_RANGES.map((r) => {
-                    const unlocked = rangeUnlockedForDays(r, perks.usage_history_days);
-                    return (
-                      <button
-                        key={r}
-                        role="tab"
-                        aria-selected={range === r}
-                        className={`${range === r ? 'on' : ''} ${unlocked ? '' : 'opacity-60'}`}
-                        onClick={() => handleSelectRange(r)}
-                      >
-                        {!unlocked && <Icon name="lock" className="mr-1 inline size-3" />}
-                        {t(`usage.range.${r}`)}
-                      </button>
-                    );
-                  })}
-                </div>
+          {tab === 'summary' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="seg" role="tablist">
+                {ALL_USER_RANGES.map((r) => {
+                  const unlocked = rangeUnlockedForDays(r, perks.usage_history_days);
+                  return (
+                    <button
+                      key={r}
+                      role="tab"
+                      aria-selected={range === r}
+                      className={`${range === r ? 'on' : ''} ${unlocked ? '' : 'opacity-60'}`}
+                      onClick={() => handleSelectRange(r)}
+                    >
+                      {!unlocked && <Icon name="lock" className="mr-1 inline size-3" />}
+                      {t(`usage.range.${r}`)}
+                    </button>
+                  );
+                })}
+              </div>
 
-                {keys.length > 0 && (
-                  <select
-                    className="field h-8 max-w-[168px] py-0 text-xs"
-                    value={apiKeyId}
-                    aria-label={t('usage.apiKey')}
-                    onChange={(e) => setApiKeyId(e.target.value)}
-                  >
-                    <option value="">{t('usage.apiKeyAll')}</option>
-                    {keys.map((k) => (
-                      <option key={k.id} value={String(k.id)}>
-                        {k.name || `#${k.id}`}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </>
-            )}
+              {keys.length > 0 && (
+                <select
+                  className="field h-8 max-w-[168px] py-0 text-xs"
+                  value={apiKeyId}
+                  aria-label={t('usage.apiKey')}
+                  onChange={(e) => setApiKeyId(e.target.value)}
+                >
+                  <option value="">{t('usage.apiKeyAll')}</option>
+                  {keys.map((k) => (
+                    <option key={k.id} value={String(k.id)}>
+                      {k.name || `#${k.id}`}
+                    </option>
+                  ))}
+                </select>
+              )}
 
-            <button
-              type="button"
-              className="btn btn-quiet h-8 px-2.5 text-xs"
-              onClick={handleOpenWebStatements}
-            >
-              <span>{t('usage.webStatements')}</span>
-              <Icon name="externalLink" className="size-3.5 text-ink-3" />
-            </button>
-
-            {tab === 'summary' && (
               <button className="usage-refresh" title={t('usage.refresh')} aria-label={t('usage.refresh')} disabled={busy} onClick={() => void load()}>
                 <Icon name="refresh" className={`size-[15px] ${busy ? 'animate-spin' : ''}`} />
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
-        {tab === 'records' ? (
-          <UsageRecordsView
-            embedded
-            usageHistoryDays={perks.usage_history_days}
-            allowErrors={Boolean(publicSettings?.allow_user_view_error_requests)}
-            onUpgrade={onOpenWebBilling}
-          />
-        ) : tab === 'status' ? (
+        {tab === 'status' ? (
           <StatusView publicSettings={publicSettings ?? null} embedded />
         ) : (
           <>

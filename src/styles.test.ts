@@ -67,7 +67,7 @@ describe('stylesheet structural invariants', () => {
     expect(allViolations).toEqual([]);
   });
 
-  it('defines critical sidebar balance, account menu, login picker, and usage record rules', async () => {
+  it('defines critical sidebar balance, account menu, and login picker rules', async () => {
     const entries = await loadStylesheets();
     const combined = entries.map(([, css]) => css).join('\n');
     expect(combined.length).toBeGreaterThan(50_000);
@@ -89,8 +89,6 @@ describe('stylesheet structural invariants', () => {
       '.login-suggest',
       '.field-eye',
       '.remember',
-      '.pager',
-      '.user-status',
     ]) {
       expect(combined).toContain(selector);
     }

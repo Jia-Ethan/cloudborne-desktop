@@ -1681,57 +1681,6 @@ html[data-theme='dark'][data-member-tier='L3'][data-glass='mica'] {
     font-size: 14px;
     font-weight: 600;
   }
-  .usage-records-embedded {
-    min-width: 0;
-  }
-  .usage-record-filters {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-    align-items: center;
-    gap: 8px;
-  }
-  .usage-record-filters .field {
-    min-width: 0;
-    height: 36px;
-    font-size: 13px;
-  }
-  .usage-records {
-    min-width: 820px;
-  }
-  .usage-records tbody tr {
-    cursor: pointer;
-    transition: background-color 0.12s ease;
-  }
-  .usage-records tbody tr:hover,
-  .usage-records tbody tr:focus-visible {
-    background: var(--quiet);
-    outline: none;
-  }
-  .detail-list {
-    display: grid;
-    gap: 1px;
-    overflow: hidden;
-    background: var(--line);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-  }
-  .detail-list > div {
-    display: grid;
-    grid-template-columns: minmax(112px, 0.45fr) minmax(0, 1fr);
-    gap: 12px;
-    padding: 10px 12px;
-    background: var(--surface);
-  }
-  .detail-list dt {
-    color: var(--ink-3);
-    font-size: 12px;
-  }
-  .detail-list dd {
-    min-width: 0;
-    overflow-wrap: anywhere;
-    font-size: 13px;
-    font-variant-numeric: tabular-nums;
-  }
   .usage-chart {
     --chart-cache: #b9c9ff;
     --chart-input: #7f9cff;
@@ -3795,39 +3744,6 @@ html[data-theme='dark'][data-member-tier='L3'][data-glass='mica'] {
     font-style: normal;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* Usage records table pagination & status badge. */
-  .pager {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    margin-top: 12px;
-    color: var(--ink-2);
-    font-size: 13px;
-    font-variant-numeric: tabular-nums;
-  }
-  .pager .icon-button {
-    width: 30px;
-    height: 30px;
-  }
-  .user-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--danger);
-    font-weight: 500;
-  }
-  .user-status::before {
-    content: '';
-    width: 6px;
-    height: 6px;
-    background: currentColor;
-    border-radius: 50%;
-  }
-  .user-status.on {
-    color: var(--color-ok);
   }
 }
 
