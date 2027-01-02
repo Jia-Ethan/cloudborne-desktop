@@ -4,7 +4,11 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.3.0 为当前公开 Latest 版本（2027-01-02；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.270`+）。已完成：
+v2.3.1 为当前公开 Latest 版本（2027-01-02；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.270`+）。已完成：
+
+- 侧栏余额卡片、底部贴底定位与账户菜单防裁切修复（v2.3.1）：
+  - **修复侧栏底部样式丢失与升级双行余额卡（`src/styles/v2-workbench.css`、`src/App.tsx`、`src/format.ts`）**：将 v2.3.0 中误嵌套在 `@keyframes cb-thumb-halo` 内的 `.cb-sidebar-bottom` / `.cb-sidebar-util-nav` / `.cb-sidebar-balance*` 移回 `@layer components`，底部区域稳定贴底；余额区改为双行卡片（上行「余额 + 充值 ↗」，下行千分位分组完整金额 `dollarsGrouped` + 刷新按钮），消除大额余额与英文标签截断。
+  - **恢复账户菜单与登录选号样式并加固视口防遮挡（`src/styles/core.css`、`src/components/AccountMenu.tsx`、`src/styles.test.ts`）**：补回随 `lottery.css` 误删的账户菜单、登录选号卡片、密码眼睛、记住密码及用量记录分页/状态样式；多账号列表支持独立滚动并在矮窗口自动侧边停靠（`data-dock="side"`），避免与 macOS 红绿灯重叠或顶部裁切；补充样式结构单测防止 `@keyframes` 误嵌套回归。
 
 - 双端职责分离、轻量化 Cloudborne Code 开发工作台与网页端卡包一键外跳（v2.3.0，对齐中转站 `.270`）：
   - **聚焦 Cloudborne Code 工作台**：移除客户端内充值、礼品卡、卡包、月度对账单、CSV 用量导出与外部 CLI 配置改写页，专注内置与 11 项外部智能体并行编程体验，完整保留 API 密钥与全模型通用密钥（Omni Key）增删改、用量与缓存命中分析、请求记录及通道健康状态。
