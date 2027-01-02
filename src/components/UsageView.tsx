@@ -136,7 +136,7 @@ export function UsageView({
   return (
     <div className="main-scroll">
       <div className="main-column">
-        <div className="usage-head rise flex-wrap gap-2" style={{ '--i': 0 } as CSSProperties}>
+        <div className="usage-head rise" style={{ '--i': 0 } as CSSProperties}>
           <div className="usage-tabs seg" role="tablist">
             <button role="tab" aria-selected={tab === 'summary'} className={tab === 'summary' ? 'on' : ''} onClick={() => setTab('summary')}>
               {t('usage.summary')}
@@ -147,7 +147,7 @@ export function UsageView({
           </div>
 
           {tab === 'summary' && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="usage-controls">
               <div className="seg" role="tablist">
                 {ALL_USER_RANGES.map((r) => {
                   const unlocked = rangeUnlockedForDays(r, perks.usage_history_days);
@@ -168,7 +168,7 @@ export function UsageView({
 
               {keys.length > 0 && (
                 <select
-                  className="field h-8 max-w-[168px] py-0 text-xs"
+                  className="field usage-key-select"
                   value={apiKeyId}
                   aria-label={t('usage.apiKey')}
                   onChange={(e) => setApiKeyId(e.target.value)}
@@ -314,7 +314,7 @@ function Stat({ label, value, sub }: { label: string; value: string; sub?: strin
     <div className="usage-stat">
       <span>{label}</span>
       <b>{value}</b>
-      {sub && <small className="mt-0.5 block text-[11px] font-normal text-ink-3 tabular-nums">{sub}</small>}
+      {sub && <small className="usage-stat-sub">{sub}</small>}
     </div>
   );
 }

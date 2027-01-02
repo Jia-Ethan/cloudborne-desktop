@@ -255,26 +255,6 @@ export function AccountMenu({
           </button>
           <div className="menu-sep" />
 
-          <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('wallet')}>
-            <Icon name="wallet" />
-            <span className="flex-1">{t('menu.webBilling')}</span>
-            <Icon name="externalLink" className="size-3.5 text-ink-3" />
-          </button>
-
-          {!user.managed_by_partner && (
-            <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('packs')}>
-              <Icon name="pack" />
-              <span className="flex-1">{t('menu.webPacks')}</span>
-              <Icon name="externalLink" className="size-3.5 text-ink-3" />
-            </button>
-          )}
-
-          <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('profile')}>
-            <Icon name="user" />
-            <span className="flex-1">{t('menu.webAccount')}</span>
-            <Icon name="externalLink" className="size-3.5 text-ink-3" />
-          </button>
-
           <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('console')}>
             <Icon name="console" />
             <span className="flex-1">{t('menu.console')}</span>

@@ -89,6 +89,8 @@ describe('stylesheet structural invariants', () => {
       '.login-suggest',
       '.field-eye',
       '.remember',
+      '.usage-controls',
+      '.usage-key-select',
     ]) {
       expect(combined).toContain(selector);
     }
