@@ -28,7 +28,7 @@ import { TaskSearch } from './components/TaskSearch';
 import { UpdateButton } from './components/UpdateButton';
 import { UsageView } from './components/UsageView';
 import { WorkbenchView } from './components/WorkbenchView';
-import { dollars } from './format';
+import { dollarsGrouped } from './format';
 import { useI18n } from './i18n';
 import { resolveDisplayMembership } from './membership';
 import { LatestSeqGuard, runScopedLatestRefresh } from './paymentAccess';
@@ -709,10 +709,24 @@ export function App() {
           <div className="sidebar-footer">
             {!rail && (
               <div className="cb-sidebar-balance">
-                <div className="cb-sidebar-balance-left">
+                <div className="cb-sidebar-balance-head">
                   <span className="cb-sidebar-balance-label">{t('sidebar.balance')}</span>
-                  <strong className={`cb-sidebar-balance-val ${user.balance < 0 ? 'is-neg' : ''}`}>
-                    {dollars(user.balance)}
+                  <button
+                    type="button"
+                    className="cb-sidebar-topup-btn"
+                    disabled={switchingStation}
+                    onClick={openWebTopUp}
+                  >
+                    <span>{t('sidebar.topUpWeb')}</span>
+                    <Icon name="externalLink" className="size-2.5" />
+                  </button>
+                </div>
+                <div className="cb-sidebar-balance-body">
+                  <strong
+                    className={`cb-sidebar-balance-val ${user.balance < 0 ? 'is-neg' : ''}`}
+                    title={dollarsGrouped(user.balance)}
+                  >
+                    {dollarsGrouped(user.balance)}
                   </strong>
                   <button
                     type="button"
@@ -722,18 +736,9 @@ export function App() {
                     disabled={refreshing}
                     onClick={() => void refresh()}
                   >
-                    <Icon name="refresh" className={`size-3 ${refreshing ? 'animate-spin' : ''}`} />
+                    <Icon name="refresh" className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="cb-sidebar-topup-btn"
-                  disabled={switchingStation}
-                  onClick={openWebTopUp}
-                >
-                  <span>{t('sidebar.topUpWeb')}</span>
-                  <Icon name="externalLink" className="size-3" />
-                </button>
               </div>
             )}
 

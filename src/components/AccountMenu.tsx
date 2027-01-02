@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { displayName, errorText, type PublicSettings, type SavedAccount, type User, type UserMembershipInfo } from '../api';
 import { LANGS, useI18n } from '../i18n';
 import { getTierDisplayName, normalizeTierCode } from '../membership';
@@ -66,11 +66,66 @@ export function AccountMenu({
   const isZh = lang.startsWith('zh');
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [menuDock, setMenuDock] = useState<'top' | 'side'>('top');
+  const [listMaxH, setListMaxH] = useState<number | null>(null);
   const { mode: theme, setMode: setThemeMode } = useTheme();
   const wrap = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const { state } = updater;
   const badgeOffer = updateLabel(state, t);
   const menuOffer = updateLabel(state, t, { includeBackgroundDownload: true });
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuDock('top');
+      setListMaxH(null);
+      return;
+    }
+    const measure = () => {
+      const wrapEl = wrap.current;
+      const menuEl = menuRef.current;
+      if (!wrapEl || !menuEl || typeof window === 'undefined') return;
+      const anchor = wrapEl.getBoundingClientRect();
+      const topSafe = document.documentElement.dataset.glass === 'vibrancy' ? 44 : 12;
+      const availAbove = Math.max(0, anchor.top - 8 - topSafe);
+      const listEl = listRef.current;
+      const listNatural = listEl ? listEl.scrollHeight : 0;
+      const fixedHeight = menuEl.offsetHeight - (listEl ? listEl.offsetHeight : 0);
+      const minListH = listEl ? Math.min(44, listNatural) : 0;
+
+      if (fixedHeight + minListH + (listEl ? 4 : 0) > availAbove) {
+        const sideTopSafe = document.documentElement.dataset.glass === 'vibrancy' ? 32 : 12;
+        const availSide = Math.max(0, anchor.bottom - sideTopSafe);
+        setMenuDock('side');
+        if (listEl) {
+          setListMaxH(Math.max(44, Math.min(176, Math.floor(availSide - fixedHeight - 4))));
+        } else {
+          setListMaxH(null);
+        }
+        return;
+      }
+
+      setMenuDock('top');
+      if (listEl) {
+        const roomForList = Math.floor(availAbove - fixedHeight - 4);
+        if (listNatural > roomForList) {
+          setListMaxH(Math.max(44, Math.min(176, roomForList)));
+        } else {
+          setListMaxH(Math.min(176, listNatural));
+        }
+      } else {
+        setListMaxH(null);
+      }
+    };
+    measure();
+    const raf = window.requestAnimationFrame(measure);
+    window.addEventListener('resize', measure);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', measure);
+    };
+  }, [open, accounts.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -122,7 +177,13 @@ export function AccountMenu({
   return (
     <div ref={wrap} className="relative">
       {open && (
-        <div className="menu account-menu" role="menu" aria-label={t('menu.account')}>
+        <div
+          ref={menuRef}
+          className="menu account-menu"
+          data-dock={menuDock}
+          role="menu"
+          aria-label={t('menu.account')}
+        >
           <button
             className="menu-identity"
             title={t('menu.copyEmail')}
@@ -145,34 +206,42 @@ export function AccountMenu({
           </button>
 
           {others.length > 0 && <span className="menu-label">{t('menu.switchAccount')}</span>}
-          {others.map((a) => (
-            <div key={a.user_id} className="menu-account">
-              <button
-                className="menu-item"
-                role="menuitem"
-                title={a.signed_in || a.has_password ? t('menu.switchTo', { email: a.email }) : t('menu.signInAs', { email: a.email })}
-                onClick={() => {
-                  setOpen(false);
-                  onSwitch(a);
-                }}
-              >
-                <Avatar name={displayName(a)} seed={a.user_id} />
-                <span className="menu-account-text">
-                  <b className="truncate">{displayName(a)}</b>
-                  <span className="truncate">{a.email}</span>
-                </span>
-                {!a.signed_in && !a.has_password && <span className="menu-meta">{t('login.needsPassword')}</span>}
-              </button>
-              <button
-                className="menu-account-remove"
-                aria-label={t('menu.removeAccount', { email: a.email })}
-                title={t('menu.removeAccount', { email: a.email })}
-                onClick={() => onRemove(a)}
-              >
-                <Icon name="close" className="size-3" />
-              </button>
+          {others.length > 0 && (
+            <div
+              ref={listRef}
+              className="menu-account-list"
+              style={listMaxH !== null ? ({ maxHeight: `${listMaxH}px` } as CSSProperties) : undefined}
+            >
+              {others.map((a) => (
+                <div key={a.user_id} className="menu-account">
+                  <button
+                    className="menu-item"
+                    role="menuitem"
+                    title={a.signed_in || a.has_password ? t('menu.switchTo', { email: a.email }) : t('menu.signInAs', { email: a.email })}
+                    onClick={() => {
+                      setOpen(false);
+                      onSwitch(a);
+                    }}
+                  >
+                    <Avatar name={displayName(a)} seed={a.user_id} />
+                    <span className="menu-account-text">
+                      <b className="truncate">{displayName(a)}</b>
+                      <span className="truncate">{a.email}</span>
+                    </span>
+                    {!a.signed_in && !a.has_password && <span className="menu-meta">{t('login.needsPassword')}</span>}
+                  </button>
+                  <button
+                    className="menu-account-remove"
+                    aria-label={t('menu.removeAccount', { email: a.email })}
+                    title={t('menu.removeAccount', { email: a.email })}
+                    onClick={() => onRemove(a)}
+                  >
+                    <Icon name="close" className="size-3" />
+                  </button>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
           <button
             className="menu-item"
             role="menuitem"

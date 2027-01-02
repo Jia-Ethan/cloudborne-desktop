@@ -84,6 +84,17 @@ export function dollars(n: number): string {
   return `${sign}$${Math.abs(n).toFixed(2)}`;
 }
 
+/** Fixed 2-decimal USD amount with thousands grouping (e.g. $99,989,610.45). */
+export function dollarsGrouped(n: number): string {
+  if (!Number.isFinite(n) || Object.is(n, -0) || n === 0) return '$0.00';
+  const fixed = Math.abs(n).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (fixed === '0.00') return '$0.00';
+  return `${n < 0 ? '-' : ''}$${fixed}`;
+}
+
 /** Signed USD delta (+$1.25 / -$1.25 / $0.00). */
 export function signedDollars(n: number): string {
   if (!Number.isFinite(n) || n === 0) return '$0.00';

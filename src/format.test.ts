@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cny, compact, computeRechargeFee, dollars, money, percent, signedDollars } from './format';
+import { cny, compact, computeRechargeFee, dollars, dollarsGrouped, money, percent, signedDollars } from './format';
 
 describe('format', () => {
   it('preserves trailing integer zeros in compact()', () => {
@@ -40,6 +40,13 @@ describe('format', () => {
     expect(dollars(0)).toBe('$0.00');
     expect(dollars(-0)).toBe('$0.00');
     expect(dollars(-5.5)).toBe('-$5.50');
+    expect(dollarsGrouped(0)).toBe('$0.00');
+    expect(dollarsGrouped(-0)).toBe('$0.00');
+    expect(dollarsGrouped(-0.001)).toBe('$0.00');
+    expect(dollarsGrouped(48.2)).toBe('$48.20');
+    expect(dollarsGrouped(-5.5)).toBe('-$5.50');
+    expect(dollarsGrouped(99989610.45)).toBe('$99,989,610.45');
+    expect(dollarsGrouped(-1234567.89)).toBe('-$1,234,567.89');
     expect(signedDollars(2.5)).toBe('+$2.50');
     expect(signedDollars(-2.5)).toBe('−$2.50');
     expect(cny(500, true)).toBe('¥500');
