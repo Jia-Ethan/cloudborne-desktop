@@ -4,7 +4,11 @@ Cloudborne（栖云）多智能体编程工作台与中转站桌面客户端：�
 
 ## 状态
 
-v2.3.2 为当前公开 Latest 版本（2027-01-02；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.270`+）。已完成：
+v2.3.3 为当前公开 Latest 版本（2027-01-02；未做 Apple 公证和 Windows 代码签名；应用内更新包有独立签名；对齐中转站 `.270`+）。已完成：
+
+- 用量页排版精修与账号菜单精简（v2.3.3）：
+  - **优化用量页顶部单行对齐与指标卡基线（`src/components/UsageView.tsx`、`src/styles/core.css`、`src/styles.test.ts`）**：新增 `.usage-controls` 与 `.usage-key-select` 覆写 `.field` 的全宽样式，统一左侧页签、时间分段、API Key 下拉框与刷新按钮高度（`38px`）、圆角（`11px`）与控件表面质感；给 `.usage-stat` 补充 `align-content: start` 与统一行高，对齐 4 张核心 KPI 卡片数字基线并收紧间距节奏。
+  - **精简左下角账号菜单（`src/components/AccountMenu.tsx`、`src/locales/v2.ts`）**：移除冗余网页外跳项（「充值与账单」「卡包」「账户与安全设置」），仅保留「控制台 ↗」，弹窗更紧凑清爽。
 
 - 用量与缓存页精简及移除侧栏状态红点（v2.3.2）：
   - **移除侧栏「用量与缓存」红点（`src/App.tsx`、`src/styles/v2-workbench.css`）**：恢复 v2.0.1 干净侧栏设计，移除 v2.3.0 回归引入的侧栏通道健康红点及多余轮询；「通道健康」页签内保持实时轮询与柔和琥珀态展示。
