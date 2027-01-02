@@ -209,7 +209,7 @@ v2.3.1 为当前公开 Latest 版本（2027-01-02；未做 Apple 公证和 Windo
 - 登录状态不随网络变化失效：首次启动生成一个随机设备 ID，和令牌存在一起，放进 User-Agent（`CloudborneDesktop/<版本> (<系统>; device=<ID>)`）。中转站的会话绑定对这种 UA 只校验设备 ID，不校验 IP 和版本号；其他客户端仍按 IP + UA 校验。需要中转站 `0.2.8-cloudborne.8-devicebind` 及以上，旧版中转站上换网络仍会被要求重新登录。
 - 更新后不掉登录（v0.7）：刷新令牌是一次性的，中转站用过就作废。两个请求同时遇到 401 时只刷新一次，另一个直接用新令牌；刷新成功但存盘失败时新令牌仍留在内存里；中转站说旧令牌无效时，先看文件里是否已有别的进程存下的新令牌，有就接着用。设备 ID 读不出来时这次运行临时用一个，不覆盖已存的那个，免得会话绑定对不上。启动时检查登录失败（比如更新重启后网络还没好）会自动重试，不再直接显示登录页。
 - 窗口：macOS 用系统侧边栏材质做毛玻璃，标题栏隐藏、红绿灯嵌在侧边栏上；Windows 11 用 Mica；Windows 10 及更早是实心背景。页面从 `window.__CB_GLASS__`（`vibrancy` / `mica` / `none`）得知拿到的是哪种，见 `src-tauri/src/window.rs`。
-- 布局：左侧边栏（`v2.3.0` 起精简为：顶部国际站/大陆站切换器、新建任务 [默认主入口]、搜索任务 [`⌘K`]、API 密钥、用量与状态、设置，再往下是任务列表 [置顶、最近、已封存]；`⌘B` 可收起成图标栏；底部显示只读实时余额、宋韵会员等级标识与当前账号菜单：当前账号 [点击复制邮箱]、切换/添加账号、网页控制台一键外跳 [`充值 / 礼品卡`、`卡包`、`月度账单与导出`、`账户与安全设置`]、语言、检查更新、关于、退出账号），右侧主页面顶部一抹晨光渐变，工作台新建空态与会话态统一采用底部沉底输入栏（`.composer-dock`）；外观支持跟随系统 / 浅色 / 深色三态切换并按会员等级联动四阶宋韵色板。
+- 布局：左侧边栏（`v2.3.0` 起精简为：顶部国际站/大陆站切换器、新建任务 [默认主入口]、搜索任务 [`⌘K`]，中间为可滚动任务列表 [置顶、最近、已封存]，底部固定工具导航 [用量与缓存、API 密钥、设置]、紧凑双行只读实时余额卡 [`v2.3.1` 起：上行「余额 + 充值 ↗」，下行千分位分组金额与刷新按钮] 与当前账号菜单 [点击复制邮箱、独立滚动多账号切换、添加账号、网页控制台一键外跳、主题、语言、检查更新、关于、退出账号；矮窗口自动侧边停靠防撞红绿灯]；`⌘B` 可收起成图标栏），右侧主页面顶部一抹晨光渐变，工作台新建空态与会话态统一采用底部沉底输入栏（`.composer-dock`）；外观支持跟随系统 / 浅色 / 深色三态切换并按会员等级联动四阶宋韵色板。
 - 语言：简体中文和英文，首次按系统语言选择，可在登录页右上角或头像菜单里切换，不用重启。Rust 侧的报错和安装窗口提示通过 `set_language` 跟着切换。
 - 应用内更新：启动 3 秒后和每 6 小时静默检查一次，「设置 → 通用与外观」支持开关「自动更新」（默认开启：后台静默预下载并校验 minisign 签名，客户端完全空闲且过 45 秒交互冷却期后自动安装重启；有运行任务、草稿或未保存改动时自动推迟并在顶栏提示「重启更新至 vX」；关闭自动更新时退化为手动点击下载安装）。更新源是本仓库 Latest Release 里的 `latest.json`，客户端只装签名对得上的包。v0.9.4 起 macOS 上原地替换 `Cloudborne.app` 里的 `Contents`，不再整个换掉应用目录，所以更新后程序坞里不会多出第二个图标（从 v0.9.4 往后的更新生效；装 v0.9.4 本身仍由旧版完成，可能还会出现一次）。
 - 登录页左边是品牌面板（渐变缓慢流动，各工具标签绕图标转），首页各块依次淡入上移，连接时工具图标外圈转动，连上后状态点弹一下。系统开了「减少动态效果」时动画都关掉。
@@ -308,6 +308,6 @@ brand/render.sh          # 用本机 Chrome 渲染 app-icon-1024.png 和 preview
 3. CI 构建 macOS 通用包和 Windows 安装包，生成 `.app.tar.gz` / `-setup.exe` 的签名和 `latest.json`，挂到一个 draft Release 上。
 4. 检查 draft 没问题后点 Publish（不要勾 pre-release，保持 Latest）。发布那一刻起，已安装的客户端在下次检查时就会看到更新。
 
-当前公开版本：[`v2.3.0`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.3.0)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
+当前公开版本：[`v2.3.1`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/tag/v2.3.1)，macOS 通用安装包：[`Cloudborne-macOS.dmg`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-macOS.dmg)，Windows 安装包：[`Cloudborne-Windows-setup.exe`](https://github.com/Jia-Ethan/cloudborne-desktop/releases/latest/download/Cloudborne-Windows-setup.exe)。
 
 更新私钥在本机 `~/.cloudborne-desktop-signing/`（权限 700），CI 里是 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 secret。私钥丢了，已装的客户端就收不到后续更新，只能手动重装，所以要另外备份。0.2.0 及更早的版本没有更新功能，需要手动装一次 0.2.1。
