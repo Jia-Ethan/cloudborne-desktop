@@ -30,7 +30,13 @@ function v2Class(level: PublicStatusLevel): 'up' | 'slow' | 'down' {
   return 'up';
 }
 
-export function StatusView({ publicSettings }: { publicSettings: PublicSettings | null }) {
+export function StatusView({
+  publicSettings,
+  embedded = false,
+}: {
+  publicSettings: PublicSettings | null;
+  embedded?: boolean;
+}) {
   const { t, lang } = useI18n();
   const preferV1 = publicSettings?.channel_monitor_mode === 'v1';
   const pollMs = Math.max(
@@ -44,13 +50,15 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const alive = useRef(true);
+  const reqSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     setBusy(true);
     try {
       if (preferV1) {
         const r = await api.serviceStatus();
-        if (!alive.current) return;
+        if (!alive.current || seq !== reqSeq.current) return;
         setMode('v1');
         setV1Items(r.items ?? []);
         setV2(null);
@@ -58,7 +66,7 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
       } else {
         try {
           const data = await api.serviceStatusV2();
-          if (!alive.current) return;
+          if (!alive.current || seq !== reqSeq.current) return;
           setMode('v2');
           setV2({
             overall: normalizeV2Level(data.overall),
@@ -79,7 +87,7 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
           // and is NOT configured as a V2-privacy station. Never match arbitrary error text.
           if (errorCode(err) === 'NOT_FOUND' && publicSettings?.channel_monitor_mode !== 'v2') {
             const r = await api.serviceStatus();
-            if (!alive.current) return;
+            if (!alive.current || seq !== reqSeq.current) return;
             setMode('v1');
             setV1Items(r.items ?? []);
             setV2(null);
@@ -90,9 +98,9 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
         }
       }
     } catch (e) {
-      if (alive.current) setError(errorText(e, t('status.v2.loadFailed')));
+      if (alive.current && seq === reqSeq.current) setError(errorText(e, t('status.v2.loadFailed')));
     } finally {
-      if (alive.current) setBusy(false);
+      if (alive.current && seq === reqSeq.current) setBusy(false);
     }
   }, [preferV1, publicSettings?.channel_monitor_mode, t]);
 
@@ -148,10 +156,9 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
 
   const headerTone = mode === 'v2' ? v2Tone : v1Overall;
 
-  return (
-    <div className="main-scroll">
-      <div className="main-column">
-        <div className={`cb-status-banner s-${headerTone} rise`} style={{ '--i': 0 } as CSSProperties}>
+  const content = (
+    <>
+      <div className={`cb-status-banner s-${headerTone} rise`} style={{ '--i': 0 } as CSSProperties}>
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="cb-status-badge-icon" aria-hidden>
               <Icon name={headerTone === 'up' ? 'check' : 'pulse'} className="size-3.5" />
@@ -274,7 +281,14 @@ export function StatusView({ publicSettings }: { publicSettings: PublicSettings 
             ))}
           </section>
         )}
-      </div>
+      </>
+    );
+
+  if (embedded) return content;
+
+  return (
+    <div className="main-scroll">
+      <div className="main-column">{content}</div>
     </div>
   );
 }

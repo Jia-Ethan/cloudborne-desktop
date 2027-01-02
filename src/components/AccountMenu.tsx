@@ -1,16 +1,12 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, displayName, errorText, type SavedAccount, type User, type UserMembershipInfo } from '../api';
+import { displayName, errorText, type PublicSettings, type SavedAccount, type User, type UserMembershipInfo } from '../api';
 import { LANGS, useI18n } from '../i18n';
 import { getTierDisplayName, normalizeTierCode } from '../membership';
 import { useTheme, type ThemeMode } from '../theme';
 import type { Updater } from '../update';
+import { openWebConsole, type WebConsoleTarget } from '../webConsole';
 import { Icon } from './Icon';
 import { updateLabel } from './UpdateButton';
-
-// The relay's own home is a landing page; the account pages start at /keys.
-const CONSOLE_PATH = '/keys';
-const PROFILE_PATH = '/profile';
 
 // Each account keeps its own wash, so the avatars tell accounts apart at a glance.
 const WASHES = [
@@ -36,7 +32,7 @@ export function Avatar({ name, seed = 0, size }: { name: string; seed?: number; 
 
 /**
  * Sidebar footer: avatar and username; clicking opens a glass menu upward
- * with this account, the other saved accounts (one click to switch), console,
+ * with this account, saved accounts, web console shortcuts (billing, security, console),
  * theme, language, updates, about and sign out.
  */
 export function AccountMenu({
@@ -44,8 +40,8 @@ export function AccountMenu({
   accounts,
   updater,
   membership,
-  passkeyEnabled = false,
-  onOpenProfile,
+  publicSettings,
+  switchingStation = false,
   onToast,
   onAbout,
   onSwitch,
@@ -57,8 +53,8 @@ export function AccountMenu({
   accounts: SavedAccount[];
   updater: Updater;
   membership?: UserMembershipInfo | null;
-  passkeyEnabled?: boolean;
-  onOpenProfile?: () => void;
+  publicSettings?: PublicSettings | null;
+  switchingStation?: boolean;
   onToast?: (message: string) => void;
   onAbout: () => void;
   onSwitch: (a: SavedAccount) => void;
@@ -111,6 +107,16 @@ export function AccountMenu({
 
   function pickTheme(mode: ThemeMode, e: MouseEvent<HTMLButtonElement>) {
     setThemeMode(mode, { x: e.clientX, y: e.clientY });
+  }
+
+  async function jumpWeb(target: WebConsoleTarget) {
+    if (switchingStation) return;
+    setOpen(false);
+    try {
+      await openWebConsole(target, { publicSettings, user });
+    } catch (err) {
+      onToast?.(errorText(err, t('common.genericError')));
+    }
   }
 
   return (
@@ -180,53 +186,33 @@ export function AccountMenu({
           </button>
           <div className="menu-sep" />
 
-          {onOpenProfile && (
-            <button
-              className="menu-item"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                onOpenProfile();
-              }}
-            >
-              <Icon name="user" />
-              <span className="flex-1">{t('nav.profile')}</span>
-            </button>
-          )}
-
-          <button
-            className="menu-item"
-            role="menuitem"
-            onClick={async () => {
-              setOpen(false);
-              try {
-                await openUrl((await api.relayOrigin()) + CONSOLE_PATH);
-              } catch (err) {
-                onToast?.(errorText(err, t('common.genericError')));
-              }
-            }}
-          >
-            <Icon name="console" />
-            <span className="flex-1">{t('menu.console')}</span>
+          <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('wallet')}>
+            <Icon name="wallet" />
+            <span className="flex-1">{t('menu.webBilling')}</span>
+            <Icon name="externalLink" className="size-3.5 text-ink-3" />
           </button>
 
-          {passkeyEnabled && (
-            <button
-              className="menu-item"
-              role="menuitem"
-              onClick={async () => {
-                setOpen(false);
-                try {
-                  await openUrl((await api.relayOrigin()) + PROFILE_PATH);
-                } catch (err) {
-                  onToast?.(errorText(err, t('common.genericError')));
-                }
-              }}
-            >
-              <Icon name="key" />
-              <span className="flex-1">{t('menu.passkeys')}</span>
+          {!user.managed_by_partner && (
+            <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('packs')}>
+              <Icon name="pack" />
+              <span className="flex-1">{t('menu.webPacks')}</span>
+              <Icon name="externalLink" className="size-3.5 text-ink-3" />
             </button>
           )}
+
+          <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('profile')}>
+            <Icon name="user" />
+            <span className="flex-1">{t('menu.webAccount')}</span>
+            <Icon name="externalLink" className="size-3.5 text-ink-3" />
+          </button>
+
+          <button className="menu-item" role="menuitem" disabled={switchingStation} onClick={() => void jumpWeb('console')}>
+            <Icon name="console" />
+            <span className="flex-1">{t('menu.console')}</span>
+            <Icon name="externalLink" className="size-3.5 text-ink-3" />
+          </button>
+
+          <div className="menu-sep" />
 
           <div className="submenu-wrap">
             <button className="menu-item" role="menuitem" aria-haspopup="menu">

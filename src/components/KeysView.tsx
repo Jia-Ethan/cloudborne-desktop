@@ -15,9 +15,6 @@ type Sheet = { kind: 'create'; groupId?: number | null } | { kind: 'edit'; key: 
 export function KeysView({
   user,
   membership,
-  publicSettings,
-  initialGroupId,
-  onInitialGroupConsumed,
   onUpgrade,
   onToast,
   headerSlot,
@@ -26,8 +23,6 @@ export function KeysView({
   user?: User | null;
   membership?: UserMembershipInfo | null;
   publicSettings?: PublicSettings | null;
-  initialGroupId?: number | null;
-  onInitialGroupConsumed?: () => void;
   onUpgrade?: () => void;
   onToast: (msg: string) => void;
   headerSlot?: ReactNode;
@@ -60,13 +55,6 @@ export function KeysView({
   useEffect(() => {
     load();
   }, [load]);
-
-  useEffect(() => {
-    if (initialGroupId && groups.length > 0) {
-      setSheet({ kind: 'create', groupId: initialGroupId });
-      onInitialGroupConsumed?.();
-    }
-  }, [initialGroupId, groups.length, onInitialGroupConsumed]);
 
   // The available list carries this account's own rates; the key's copy only the group's.
   const groupOf = useCallback((k: ApiKey) => groups.find((g) => g.id === k.group_id) ?? k.group ?? null, [groups]);
@@ -261,9 +249,7 @@ export function KeysView({
         <KeyUse
           apiKey={sheet.key}
           group={groupOf(sheet.key)}
-          hideCcSwitch={Boolean(publicSettings?.hide_ccs_import_button)}
           onClose={() => setSheet(null)}
-          onToast={onToast}
         />
       )}
     </div>

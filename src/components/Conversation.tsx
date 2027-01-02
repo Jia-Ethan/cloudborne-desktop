@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { parseAnsiSegments } from '../ansi';
-import { api, errorText } from '../api';
+import { errorText } from '../api';
 import {
   extractThinkingSummary,
   toBlocks,
@@ -13,6 +13,7 @@ import {
 } from '../agent';
 import { useI18n, type MessageKey } from '../i18n';
 import { findTranscriptMatches } from '../transcriptSearch';
+import { openWebConsole } from '../webConsole';
 import { AgentStatusLine, formatElapsed } from './AgentStatusLine';
 import { Icon, type IconName } from './Icon';
 import { Markdown } from './Markdown';
@@ -915,8 +916,12 @@ function Failure({
         <Icon name="alert" className="size-[18px]" />
         <b className="flex-1">{t(`fail.${f.kind}` as MessageKey)}</b>
         {f.kind === 'balance' && (
-          <button className="btn btn-quiet h-8 px-3 text-[13px]" onClick={async () => openUrl((await api.relayOrigin()) + '/keys')}>
-            {t('menu.console')}
+          <button
+            className="btn btn-quiet h-8 px-3 text-[13px]"
+            onClick={() => void openWebConsole('wallet').catch(() => {})}
+          >
+            <span>{t('sidebar.topUpWeb')}</span>
+            <Icon name="externalLink" className="size-3.5" />
           </button>
         )}
         {f.kind === 'auth' && (

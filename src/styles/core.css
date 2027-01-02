@@ -1002,7 +1002,7 @@ html[data-theme='dark'][data-member-tier='L3'][data-glass='mica'] {
     justify-content: center;
     padding: 6px 0;
   }
-  .sidebar.collapsed .account-button > :not(.avatar):not(.update-dot) {
+  .sidebar.collapsed .account-button > :not(.avatar):not(.avatar-wrap):not(.update-dot) {
     display: none;
   }
   .nav-item {

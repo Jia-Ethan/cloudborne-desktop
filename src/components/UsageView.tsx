@@ -2,17 +2,16 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSPr
 import {
   api,
   errorText,
-  type ExportedFile,
   type PublicSettings,
-  type ToolId,
   type UsageKey,
   type UsageQuery,
   type UsageSnapshot,
   type UsageStats,
+  type User,
   type UserMembershipInfo,
 } from '../api';
 import { useI18n } from '../i18n';
-import { getEffectiveUserPerks, getTierDisplayName, normalizeTierCode } from '../membership';
+import { getEffectiveUserPerks } from '../membership';
 import {
   ALL_USER_RANGES,
   byVendor,
@@ -26,31 +25,32 @@ import {
   type Range,
   type Vendor,
 } from '../usage';
+import { openWebConsole } from '../webConsole';
 import { Icon } from './Icon';
 import { Logo } from './Logo';
-import { MonthlyStatementModal } from './MonthlyStatementModal';
-import { ToolGlyph } from './ToolGlyph';
+import { StatusView } from './StatusView';
 import { UsageChart, type Metric } from './UsageChart';
 import { UsageRecordsView } from './UsageRecordsView';
 
 export function UsageView({
+  user,
   membership,
   publicSettings,
-  onOpenMembership,
+  onOpenWebBilling,
   onToast,
 }: {
+  user?: User | null;
   membership?: UserMembershipInfo | null;
   publicSettings?: PublicSettings | null;
-  onOpenMembership?: () => void;
+  onOpenWebBilling?: () => void;
   onToast?: (msg: string) => void;
 }) {
-  const { t, lang } = useI18n();
-  const isZh = lang.startsWith('zh');
-  const perks = useMemo(() => getEffectiveUserPerks(membership), [membership]);
+  const { t } = useI18n();
+  const perks = useMemo(() => getEffectiveUserPerks(membership, user?.role), [membership, user?.role]);
 
-  const [tab, setTab] = useState<'summary' | 'records'>('summary');
+  const [tab, setTab] = useState<'summary' | 'records' | 'status'>('summary');
   const [range, setRange] = useState<Range>('week');
-  const [tool, setTool] = useState<ToolId | 'all'>('all');
+  const [apiKeyId, setApiKeyId] = useState<string>('');
   const [metric, setMetric] = useState<Metric>('tokens');
   const [keys, setKeys] = useState<UsageKey[]>([]);
   const [stats, setStats] = useState<UsageStats | null>(null);
@@ -58,10 +58,6 @@ export function UsageView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [expandedVendors, setExpandedVendors] = useState<Record<string, boolean>>({});
-  const [csvBusy, setCsvBusy] = useState(false);
-  const [csvFile, setCsvFile] = useState<ExportedFile | null>(null);
-  const [statementOpen, setStatementOpen] = useState(false);
-  // Drops responses from a filter the user has already moved away from.
   const generation = useRef(0);
 
   useEffect(() => {
@@ -75,28 +71,20 @@ export function UsageView({
     }
   }, [range, perks.usage_history_days]);
 
-  const toolKey = keys.find((k) => k.tool === tool);
-  const query = useMemo((): UsageQuery | null => {
-    if (tool !== 'all' && !toolKey) return null;
+  const query = useMemo((): UsageQuery => {
     const { start, end } = rangeDates(range);
     return {
       start_date: start,
       end_date: end,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      ...(toolKey ? { api_key_id: toolKey.id } : {}),
+      ...(apiKeyId ? { api_key_id: apiKeyId } : {}),
     };
-  }, [range, tool, toolKey]);
+  }, [range, apiKeyId]);
 
   const load = useCallback(async () => {
     const g = ++generation.current;
     setBusy(true);
     setError('');
-    if (!query) {
-      setStats(null);
-      setSnap(null);
-      setBusy(false);
-      return;
-    }
     try {
       const [s, sn] = await Promise.all([
         api.usageStats(query),
@@ -119,10 +107,6 @@ export function UsageView({
   const trend = useMemo(() => fillTrend(snap?.trend ?? [], range), [snap, range]);
   const vendors = useMemo(() => byVendor(snap?.models ?? []), [snap]);
   const totalVendorCost = useMemo(() => vendors.reduce((sum, v) => sum + v.actual_cost, 0), [vendors]);
-  const tools = useMemo(
-    () => keys.flatMap((k) => (k.tool ? [k.tool] : [])).filter((x, i, a) => a.indexOf(x) === i),
-    [keys],
-  );
 
   const hit = stats
     ? hitRate({
@@ -133,39 +117,29 @@ export function UsageView({
       })
     : null;
 
-  async function handleExportCsv() {
-    if (!perks.usage_export_csv) {
-      onToast?.(t('usage.csvLockedHint'));
-      onOpenMembership?.();
-      return;
-    }
-    const { start, end } = rangeDates(range);
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    setCsvBusy(true);
-    try {
-      const file = await api.usageExportCsv(start, end, tz, toolKey?.id ?? null);
-      setCsvFile(file);
-      onToast?.(t('usage.csvSaved', { name: file.filename }));
-    } catch (e) {
-      onToast?.(errorText(e, t('common.genericError')));
-    } finally {
-      setCsvBusy(false);
-    }
-  }
+  const cacheSubtitle =
+    stats && (stats.total_cache_read_tokens > 0 || stats.total_cache_creation_tokens > 0)
+      ? t('usage.cacheSub', {
+          read: compact(stats.total_cache_read_tokens),
+          write: compact(stats.total_cache_creation_tokens),
+        })
+      : undefined;
 
   function handleSelectRange(r: Range) {
     if (!rangeUnlockedForDays(r, perks.usage_history_days)) {
       const needTier = r === 'quarter' ? t('member.tier.L3') : t('member.tier.L1');
       onToast?.(t('usage.rangeLockedHint', { tier: needTier }));
-      onOpenMembership?.();
+      onOpenWebBilling?.();
       return;
     }
     setRange(r);
   }
 
-  const savingsTotal = membership?.member_savings_total_usd ?? 0;
-  const savings30d = membership?.member_savings_30d_usd ?? 0;
-  const tierCode = normalizeTierCode(membership?.current_tier?.code);
+  function handleOpenWebStatements() {
+    openWebConsole('usage', { publicSettings, user }).catch((e) =>
+      onToast?.(errorText(e, t('common.genericError'))),
+    );
+  }
 
   return (
     <div className="main-scroll">
@@ -178,79 +152,65 @@ export function UsageView({
             <button role="tab" aria-selected={tab === 'records'} className={tab === 'records' ? 'on' : ''} onClick={() => setTab('records')}>
               {t('usage.records')}
             </button>
+            <button role="tab" aria-selected={tab === 'status'} className={tab === 'status' ? 'on' : ''} onClick={() => setTab('status')}>
+              {t('usage.tabStatus')}
+            </button>
           </div>
 
-          {tab === 'summary' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="seg" role="tablist">
-                {ALL_USER_RANGES.map((r) => {
-                  const unlocked = rangeUnlockedForDays(r, perks.usage_history_days);
-                  return (
-                    <button
-                      key={r}
-                      role="tab"
-                      aria-selected={range === r}
-                      className={`${range === r ? 'on' : ''} ${unlocked ? '' : 'opacity-60'}`}
-                      onClick={() => handleSelectRange(r)}
-                    >
-                      {!unlocked && <Icon name="lock" className="mr-1 inline size-3" />}
-                      {t(`usage.range.${r}`)}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {tools.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {tab === 'summary' && (
+              <>
                 <div className="seg" role="tablist">
-                  <button role="tab" aria-selected={tool === 'all'} className={tool === 'all' ? 'on' : ''} onClick={() => setTool('all')}>
-                    {t('usage.allTools')}
-                  </button>
-                  {tools.map((id) => (
-                    <button
-                      key={id}
-                      role="tab"
-                      aria-selected={tool === id}
-                      className={tool === id ? 'on' : ''}
-                      title={keys.find((k) => k.tool === id)?.name}
-                      onClick={() => setTool(id)}
-                    >
-                      <ToolGlyph id={id} size="xs" />
-                    </button>
-                  ))}
+                  {ALL_USER_RANGES.map((r) => {
+                    const unlocked = rangeUnlockedForDays(r, perks.usage_history_days);
+                    return (
+                      <button
+                        key={r}
+                        role="tab"
+                        aria-selected={range === r}
+                        className={`${range === r ? 'on' : ''} ${unlocked ? '' : 'opacity-60'}`}
+                        onClick={() => handleSelectRange(r)}
+                      >
+                        {!unlocked && <Icon name="lock" className="mr-1 inline size-3" />}
+                        {t(`usage.range.${r}`)}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
 
-              <button
-                className="btn btn-quiet h-8 px-2.5 text-xs"
-                disabled={csvBusy}
-                title={perks.usage_export_csv ? t('usage.exportCsv') : t('usage.csvLockedHint')}
-                onClick={handleExportCsv}
-              >
-                <Icon name={perks.usage_export_csv ? 'download' : 'lock'} className="size-3.5" />
-                {csvBusy ? t('usage.exportingCsv') : t('usage.exportCsv')}
-              </button>
+                {keys.length > 0 && (
+                  <select
+                    className="field h-8 max-w-[168px] py-0 text-xs"
+                    value={apiKeyId}
+                    aria-label={t('usage.apiKey')}
+                    onChange={(e) => setApiKeyId(e.target.value)}
+                  >
+                    <option value="">{t('usage.apiKeyAll')}</option>
+                    {keys.map((k) => (
+                      <option key={k.id} value={String(k.id)}>
+                        {k.name || `#${k.id}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </>
+            )}
 
-              <button
-                className="btn btn-quiet h-8 px-2.5 text-xs"
-                title={perks.monthly_statement_export ? t('usage.monthlyStatement') : t('usage.statementLockedHint')}
-                onClick={() => {
-                  if (!perks.monthly_statement_export) {
-                    onToast?.(t('usage.statementLockedHint'));
-                    onOpenMembership?.();
-                    return;
-                  }
-                  setStatementOpen(true);
-                }}
-              >
-                <Icon name={perks.monthly_statement_export ? 'receipt' : 'lock'} className="size-3.5" />
-                {t('usage.monthlyStatement')}
-              </button>
+            <button
+              type="button"
+              className="btn btn-quiet h-8 px-2.5 text-xs"
+              onClick={handleOpenWebStatements}
+            >
+              <span>{t('usage.webStatements')}</span>
+              <Icon name="externalLink" className="size-3.5 text-ink-3" />
+            </button>
 
+            {tab === 'summary' && (
               <button className="usage-refresh" title={t('usage.refresh')} aria-label={t('usage.refresh')} disabled={busy} onClick={() => void load()}>
                 <Icon name="refresh" className={`size-[15px] ${busy ? 'animate-spin' : ''}`} />
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
         {tab === 'records' ? (
@@ -258,52 +218,19 @@ export function UsageView({
             embedded
             usageHistoryDays={perks.usage_history_days}
             allowErrors={Boolean(publicSettings?.allow_user_view_error_requests)}
-            onUpgrade={onOpenMembership}
+            onUpgrade={onOpenWebBilling}
           />
+        ) : tab === 'status' ? (
+          <StatusView publicSettings={publicSettings ?? null} embedded />
         ) : (
           <>
-            {csvFile && (
-              <div className="usage-savings-strip rise">
-                <span className="text-[13px] text-ink-2">{t('usage.csvSaved', { name: csvFile.filename })}</span>
-                <button
-                  className="btn btn-quiet h-7 px-2.5 text-xs"
-                  onClick={() => api.openExportedFile(csvFile.path).catch((e) => onToast?.(errorText(e, t('common.genericError'))))}
-                >
-                  <Icon name="externalLink" className="size-3.5" />
-                  {t('usage.openFile')}
-                </button>
-              </div>
-            )}
-
-            {membership?.eligible && savingsTotal >= 0.01 && (
-              <div className="usage-savings-strip rise" style={{ '--i': 0 } as CSSProperties}>
-                <div className="flex items-center gap-2.5">
-                  <span className="cb-tier-tag cb-tier-tag--compact" data-tier={tierCode}>
-                    {isZh ? getTierDisplayName(membership.current_tier, true) : tierCode}
-                  </span>
-                  <div className="text-[13px]">
-                    <span className="text-ink-2">{t('member.savingsStripTitle')}</span>{' '}
-                    <strong className="font-bold tabular-nums text-ok">{money(savingsTotal)}</strong>
-                    {savings30d >= 0.01 && (
-                      <span className="ml-2 text-xs text-ink-3 tabular-nums">· {t('member.savings30d', { amount: money(savings30d) })}</span>
-                    )}
-                  </div>
-                </div>
-                {onOpenMembership && (
-                  <button className="btn btn-quiet h-7 px-2.5 text-xs" onClick={onOpenMembership}>
-                    {t('member.viewPerks')}
-                  </button>
-                )}
-              </div>
-            )}
-
             {error && <div className="usage-error rise">{error}</div>}
 
             <div className="usage-stats rise" style={{ '--i': 1 } as CSSProperties}>
-              <Stat label={t('usage.cost')} value={stats ? money(stats.total_actual_cost) : '—'} />
-              <Stat label={t('usage.requests')} value={stats ? compact(stats.total_requests) : '—'} />
               <Stat label={t('usage.tokens')} value={stats ? compact(stats.total_tokens) : '—'} />
-              <Stat label={t('usage.hitRate')} value={percent(hit)} />
+              <Stat label={t('usage.hitRate')} value={percent(hit)} sub={cacheSubtitle} />
+              <Stat label={t('usage.requests')} value={stats ? compact(stats.total_requests) : '—'} />
+              <Stat label={t('usage.cost')} value={stats ? money(stats.total_actual_cost) : '—'} />
             </div>
 
             <section className="card usage-card rise" style={{ '--i': 2 } as CSSProperties}>
@@ -392,8 +319,6 @@ export function UsageView({
           </>
         )}
       </div>
-
-      {statementOpen && <MonthlyStatementModal onClose={() => setStatementOpen(false)} onToast={onToast} />}
     </div>
   );
 }
@@ -415,11 +340,12 @@ function VendorName({ vendor, fallback }: { vendor: Vendor; fallback: string }) 
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
     <div className="usage-stat">
       <span>{label}</span>
       <b>{value}</b>
+      {sub && <small className="mt-0.5 block text-[11px] font-normal text-ink-3 tabular-nums">{sub}</small>}
     </div>
   );
 }

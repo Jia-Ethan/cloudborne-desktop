@@ -475,6 +475,21 @@ export const v2Zh = {
   'picker.wireOpenaiResponses': 'OpenAI Responses · /v1/responses',
   'picker.wireAnthropic': 'Anthropic · /v1/messages',
   'picker.wireGemini': 'Google Gemini · /v1beta',
+
+  // CB Code-Focused Simplified Client & Web Console Handoffs
+  'nav.usageCache': '用量与缓存',
+  'nav.apiKeys': 'API 密钥',
+  'sidebar.balance': '余额',
+  'sidebar.topUpWeb': '充值',
+  'menu.webBilling': '充值与账单',
+  'menu.webPacks': '卡包',
+  'menu.webAccount': '账户与安全设置',
+  'usage.tabStatus': '通道健康',
+  'usage.webStatements': '账单与导出',
+  'usage.cacheSub': '读 {read} · 写 {write}',
+  'settings.webAccountCardTitle': '账户、充值与账单管理',
+  'settings.webAccountCardDesc': '在线充值、礼笺与卡包、财务对账单导出、密码/Passkey 及余额告警均统一在网页端管理。',
+  'settings.webAccountCardAction': '打开网页控制台',
 } as const;
 
 export const v2En: Record<keyof typeof v2Zh, string> = {
@@ -954,4 +969,19 @@ export const v2En: Record<keyof typeof v2Zh, string> = {
   'picker.wireOpenaiResponses': 'OpenAI Responses · /v1/responses',
   'picker.wireAnthropic': 'Anthropic · /v1/messages',
   'picker.wireGemini': 'Google Gemini · /v1beta',
+
+  // CB Code-Focused Simplified Client & Web Console Handoffs
+  'nav.usageCache': 'Usage & Cache',
+  'nav.apiKeys': 'API Keys',
+  'sidebar.balance': 'Balance',
+  'sidebar.topUpWeb': 'Top Up',
+  'menu.webBilling': 'Billing & Top-Up',
+  'menu.webPacks': 'Card Packs',
+  'menu.webAccount': 'Account & Security',
+  'usage.tabStatus': 'Channel Health',
+  'usage.webStatements': 'Statements & Export',
+  'usage.cacheSub': 'Read {read} · Write {write}',
+  'settings.webAccountCardTitle': 'Account, Billing & Security',
+  'settings.webAccountCardDesc': 'Top-ups, gift cards, packs, statements, CSV exports, Passkeys, and balance alerts are managed on the web.',
+  'settings.webAccountCardAction': 'Open Web Console',
 };

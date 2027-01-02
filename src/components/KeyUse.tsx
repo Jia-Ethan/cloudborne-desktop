@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { api, errorText, type ApiKey, type Group } from '../api';
+import { api, type ApiKey, type Group } from '../api';
 import { useI18n } from '../i18n';
-import { canImportToCcSwitch, ccSwitchLink, exampleModel, snippet, type SnippetLang } from '../keys';
+import { exampleModel, snippet, type SnippetLang } from '../keys';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 
@@ -14,15 +14,11 @@ const LANGS: { id: SnippetLang; name: string }[] = [
 export function KeyUse({
   apiKey,
   group,
-  hideCcSwitch,
   onClose,
-  onToast,
 }: {
   apiKey: ApiKey;
   group: Group | null;
-  hideCcSwitch?: boolean;
   onClose: () => void;
-  onToast: (msg: string) => void;
 }) {
   const { t } = useI18n();
   const [origin, setOrigin] = useState('');
@@ -60,17 +56,6 @@ export function KeyUse({
           </div>
           {origin && <CodeBlock code={snippet(lang, platform, origin, apiKey.key, model)} />}
         </div>
-
-        {origin && !hideCcSwitch && canImportToCcSwitch(platform) && (
-          <button
-            className="btn btn-quiet justify-self-start"
-            onClick={() =>
-              api.openCcSwitch(ccSwitchLink(platform, origin, apiKey.key, model)).catch((e) => onToast(errorText(e, t('common.genericError'))))
-            }
-          >
-            {t('keys.ccswitch')}
-          </button>
-        )}
       </div>
     </Dialog>
   );
